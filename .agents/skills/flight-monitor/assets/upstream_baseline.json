@@ -1,0 +1,75 @@
+{
+  "updated_utc": "2026-12-21T07:53:39+00:00",
+  "kiwi": {
+    "schema_sha256": "983d50446598e166",
+    "properties": [
+      "adults",
+      "adults_hand_bags",
+      "adults_hold_bags",
+      "allow_diff_airport_connection",
+      "allow_overnight_stopovers",
+      "allow_self_transfer",
+      "atime_from",
+      "atime_to",
+      "cabinClass",
+      "children",
+      "children_hand_bags",
+      "children_hold_bags",
+      "currency",
+      "departureDate",
+      "departureDateFlexDays",
+      "departureDateTo",
+      "dtime_from",
+      "dtime_to",
+      "exclude_airlines",
+      "exclude_stopover_airports",
+      "exclude_stopover_countries",
+      "flyFrom",
+      "flyTo",
+      "fly_days",
+      "infants",
+      "locale",
+      "max_fly_duration",
+      "max_sector_stopovers",
+      "nights_in_dst_from",
+      "nights_in_dst_to",
+      "one_for_city",
+      "price_from",
+      "price_to",
+      "ret_atime_from",
+      "ret_atime_to",
+      "ret_dtime_from",
+      "ret_dtime_to",
+      "ret_fly_days",
+      "returnDate",
+      "returnDateFlexDays",
+      "returnDateTo",
+      "select_airlines",
+      "sort",
+      "stopover_airports",
+      "stopover_countries",
+      "stopover_from",
+      "stopover_to"
+    ]
+  },
+  "wizzair": {
+    "version": "29.33.0"
+  },
+  "ecosystem": {
+    "fast-flights": {
+      "repo": "AWeirdDev/flights",
+      "latest_sha": "5fd011e34da5",
+      "commit_date": "2026-11-15"
+    },
+    "ryanair-py": {
+      "repo": "cohaolain/ryanair-py",
+      "latest_sha": "cc56552fd70a",
+      "commit_date": "2023-09-18"
+    },
+    "fli": {
+      "repo": "punitarani/fli",
+      "latest_sha": "f43a92d85fca",
+      "commit_date": "2026-11-25"
+    }
+  }
+}

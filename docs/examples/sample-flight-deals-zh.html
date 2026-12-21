@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>机票比价交互看板 · Shanghai-Europe-OpenJaw</title>
+<style>
+  :root {
+    --bg: #f1f5f9; --card: #ffffff; --ink: #0f172a; --muted: #64748b; --line: #e2e8f0;
+    --brand: #1d4ed8; --brand-soft: #eff6ff; --ok: #047857; --ok-bg: #ecfdf5;
+    --warn: #b45309; --warn-bg: #fffbeb; --danger: #b91c1c; --danger-bg: #fef2f2;
+    --navy: #0f172a;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif; background: var(--bg); color: var(--ink); line-height: 1.5; }
+  .hero { background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%); color: #fff; padding: 24px 20px 28px; }
+  .wrap { max-width: 1220px; margin: 0 auto; }
+  .hero h1 { font-size: 22px; font-weight: 800; letter-spacing: -0.01em; }
+  .hero .sub { font-size: 13px; color: #cbd5e1; margin-top: 4px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin-top: 18px; }
+  .kpi { background: rgba(255,255,255,.10); border: 1px solid rgba(255,255,255,.16); border-radius: 12px; padding: 12px 14px; backdrop-filter: blur(6px); }
+  .kpi .lbl { font-size: 11.5px; color: #cbd5e1; }
+  .kpi .val { font-size: 21px; font-weight: 800; margin-top: 2px; color: #fff; }
+  .kpi .val.green { color: #6ee7b7; }
+  .kpi .val.amber { color: #fde68a; }
+  .main { padding: 18px 20px 44px; }
+  .banner { border-radius: 12px; padding: 12px 16px; margin-bottom: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 13.5px; border: 1px solid transparent; }
+  .adv-buy { background: var(--ok-bg); color: #065f46; border-color: #a7f3d0; }
+  .adv-soon { background: var(--warn-bg); color: #92400e; border-color: #fde68a; }
+  .adv-wait { background: var(--brand-soft); color: #1e40af; border-color: #bfdbfe; }
+  .adv-flex { background: #f5f3ff; color: #5b21b6; border-color: #ddd6fe; }
+  .badge-act { font-weight: 800; padding: 3px 9px; border-radius: 999px; background: rgba(0,0,0,.07); font-size: 12px; }
+  .controls { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; margin-bottom: 16px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; box-shadow: 0 2px 8px rgba(15,23,42,.04); }
+  .tabs, .toggles { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .btn { border: 1px solid var(--line); background: #fff; color: #334155; padding: 7px 13px; border-radius: 999px; font-size: 12.5px; font-weight: 600; cursor: pointer; transition: all .15s; }
+  .btn:hover { border-color: var(--brand); color: var(--brand); }
+  .btn.active { background: var(--brand); color: #fff; border-color: var(--brand); }
+  .btn.tog.active { background: #0f172a; color: #fff; border-color: #0f172a; }
+  .search-box { flex: 1 1 240px; min-width: 220px; border: 1px solid var(--line); border-radius: 10px; padding: 8px 12px; font-size: 13px; outline: none; }
+  .search-box:focus { border-color: var(--brand); box-shadow: 0 0 0 3px rgba(29,78,216,.12); }
+  .chart-card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px 18px; margin-bottom: 16px; }
+  .chart-card h2 { font-size: 14px; font-weight: 700; color: #1e3a8a; margin-bottom: 8px; }
+  .cards { display: grid; gap: 12px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px 18px; box-shadow: 0 2px 8px rgba(15,23,42,.04); transition: border-color .15s; }
+  .card:hover { border-color: #93c5fd; }
+  .card-top { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-start; gap: 12px; }
+  .left-meta { flex: 1 1 480px; }
+  .pills { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; align-items: center; }
+  .pill { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; }
+  .p-main { background: #dbeafe; color: #1d4ed8; }
+  .p-zero { background: #d1fae5; color: #047857; }
+  .p-bag { background: #fef3c7; color: #b45309; }
+  .p-l3 { background: #dcfce7; color: #15803d; }
+  .p-disc { background: #f1f5f9; color: #475569; }
+  .route-title { font-size: 16.5px; font-weight: 800; color: var(--ink); }
+  .struct { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+  .price-col { text-align: right; min-width: 170px; }
+  .price-big { font-size: 24px; font-weight: 900; color: #b91c1c; letter-spacing: -0.02em; }
+  .price-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .tags { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; font-size: 12px; }
+  .tag-ok { background: var(--ok-bg); color: var(--ok); padding: 3px 9px; border-radius: 8px; font-weight: 600; }
+  .tag-warn { background: var(--danger-bg); color: var(--danger); padding: 3px 9px; border-radius: 8px; font-weight: 600; }
+  .tag-info { background: #f8fafc; color: #334155; border: 1px solid var(--line); padding: 3px 9px; border-radius: 8px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+  .link-btn { display: inline-block; text-decoration: none; background: var(--brand); color: #fff; font-size: 12.5px; font-weight: 700; padding: 7px 14px; border-radius: 9px; }
+  .link-btn:hover { background: #1e40af; }
+  .link-btn.sec { background: #f1f5f9; color: #1e293b; border: 1px solid #cbd5e1; }
+  .seg-box { margin-top: 12px; border-top: 1px dashed var(--line); padding-top: 10px; overflow-x: auto; }
+  .seg-table { width: 100%; border-collapse: collapse; font-size: 12.2px; }
+  .seg-table th { text-align: left; color: var(--muted); font-weight: 700; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  .seg-table td { padding: 6px 8px; border-bottom: 1px solid #f1f5f9; }
+  .mono { font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace; font-size: 11.8px; }
+  .empty { text-align: center; padding: 36px; color: var(--muted); background: var(--card); border-radius: 14px; border: 1px dashed var(--line); }
+  footer { text-align: center; font-size: 12px; color: var(--muted); margin-top: 28px; }
+</style>
+</head>
+<body>
+  <header class="hero">
+    <div class="wrap">
+      <h1>✈️ 机票比价交互看板 · Shanghai-Europe-OpenJaw</h1>
+      <div class="sub">更新时间 2026-12-21 08:00 (北京时间) · 纯只读确定性核价结果</div>
+      <div class="kpis">
+        <div class="kpi"><div class="lbl">本轮最低价</div><div class="val">¥4,155</div></div>
+        <div class="kpi"><div class="lbl">预订页 L3 实核最低</div><div class="val green">¥4,286</div></div>
+        <div class="kpi"><div class="lbl">预估含托运最低</div><div class="val amber">¥4,286</div></div>
+        <div class="kpi"><div class="lbl">零待核过境签最优</div><div class="val">¥4,286</div></div>
+        <div class="kpi"><div class="lbl">含免费托运最优</div><div class="val">¥4,286</div></div>
+        <div class="kpi"><div class="lbl">距出发剩余</div><div class="val">46 天</div></div>
+      </div>
+    </div>
+  </header>
+  <main class="main">
+    <div class="wrap">
+      <div class="banner adv-buy"><span class="badge-act">购票时机建议: BUY_NOW · MEDIUM</span><span>当前价格处于历史低位区间（或 Google Price Insights 判定偏低），性价比高，建议尽快核价入手。</span></div>
+      <div class="banner adv-flex"><strong>📅</strong> <span>错峰省钱提示：2027-02-03（提前 2 天）低至 ¥3719.00，可再省约 ¥436（-10.5%）</span></div>
+      <section id="chartWrap" class="chart-card" style="display:none">
+        <h2>📈 历史最低价走势图（CNY）</h2>
+        <div id="chartSvg"></div>
+      </section>
+      <section class="controls">
+        <div class="tabs" id="boardTabs">
+          <button class="btn active" data-board="main">主榜 TOP10</button>
+          <button class="btn" data-board="zero_transit">零待核过境签 TOP5</button>
+          <button class="btn" data-board="checked_bag">含托运行李 TOP5</button>
+          <button class="btn" data-board="all">全部榜单</button>
+        </div>
+        <div class="toggles">
+          <button class="btn tog" id="togL3">仅看 L3 实核</button>
+          <button class="btn tog" id="togDir">仅看航司直出</button>
+          <button class="btn tog" id="togEst">按预估含托运总价排序</button>
+        </div>
+        <input class="search-box" id="qInput" type="search" placeholder="搜索机场、航司或航班号（如 MAD、CX、BCN、直飞）..." />
+      </section>
+      <section id="cards" class="cards"></section>
+      <footer>由 Flight Monitor 本地生成 · 严格只查不订不付款，所有价格均以航司/平台实时结算页为准。</footer>
+    </div>
+  </main>
+<script>
+const ITEMS = [{"board": "main", "board_label": "主榜 TOP10", "rank": 1, "itinerary_id": "oj-lon-swap-mad", "route": "PVG⇄MAD (同城往返)", "structure": "2张单独出票(单独票1/2(去程含自转·2段) + 单独票2/2(返程单独段·1段))", "price_cny": 4155.0, "est_with_bag_cny": 5133.65, "bag_fee_status": "ESTIMATED", "bag_fee_note": "预估加托运≈+¥979 (MU CNY 650/23kg+FR EUR 42/20kg，待L3实核)", "baggage": "单独票1/2(去程含自转·2段): 仅手提，托运付费\n单独票2/2(返程单独段·1段): 全程含1×23kg免费托运", "has_bag": false, "tier": "DISCOVERED", "is_l3": false, "seller": "Kiwi.com + Trip.com", "seller_type": "OTA", "is_direct": false, "direct_note": "", "visa_note": "⚠需英国签(LHR/STN)", "has_visa_warn": true, "primary_url": "https://www.kiwi.com/en/", "ticket_links": [{"label": "票1：Kiwi.com", "url": "https://www.kiwi.com/en/", "price": "CNY 1960"}, {"label": "票2：Trip.com", "url": "https://www.trip.com/flights/", "price": "CNY 2195"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "MU551", "dep": "PVG", "arr": "LHR", "dep_local": "2027-02-06 12:20", "arr_local": "2027-02-06 17:45", "duration": "13h25m", "layover": "⚠跨机场自转等待 12h55m (LHR→STN·需换机场/重挂)"}, {"ticket_no": "1", "direction": "去程", "flight_no": "FR5995", "dep": "STN", "arr": "MAD", "dep_local": "2027-02-07 06:40", "arr_local": "2027-02-07 10:10", "duration": "2h30m", "layover": "终点落地"}, {"ticket_no": "2", "direction": "返程", "flight_no": "IB6889", "dep": "MAD", "arr": "PVG", "dep_local": "2027-02-12 12:00", "arr_local": "2027-02-13 07:15", "duration": "12h15m", "layover": "终点落地"}]}, {"board": "main", "board_label": "主榜 TOP10", "rank": 2, "itinerary_id": "oj-cx-mad-ey-bcn", "route": "PVG→MAD // BCN→PVG (异地开口程)", "structure": "2张单独出票(单独票1/2(去程联程·2段) + 单独票2/2(返程联程·2段))", "price_cny": 4286.02, "est_with_bag_cny": 4286.02, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "单独票1/2(去程联程·2段): 全程含1×23kg免费托运\n单独票2/2(返程联程·2段): 全程含1×23kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Cathay Pacific Direct + Etihad Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.cathaypacific.com/", "ticket_links": [{"label": "票1：Cathay Pacific Direct", "url": "https://www.cathaypacific.com/", "price": "CNY 2180"}, {"label": "票2：Etihad Direct", "url": "https://www.etihad.com/", "price": "EUR 269.14"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "CX369", "dep": "PVG", "arr": "HKG", "dep_local": "2027-02-05 17:30", "arr_local": "2027-02-05 20:25", "duration": "2h55m", "layover": "HKG同票中转等待 4h25m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "CX297", "dep": "HKG", "arr": "MAD", "dep_local": "2027-02-06 00:50", "arr_local": "2027-02-06 08:15", "duration": "14h25m", "layover": "终点落地"}, {"ticket_no": "2", "direction": "返程", "flight_no": "EY114", "dep": "BCN", "arr": "AUH", "dep_local": "2027-02-12 10:15", "arr_local": "2027-02-12 19:40", "duration": "6h25m", "layover": "AUH同票中转等待 2h45m"}, {"ticket_no": "2", "direction": "返程", "flight_no": "EY862", "dep": "AUH", "arr": "PVG", "dep_local": "2027-02-12 22:25", "arr_local": "2027-02-13 10:35", "duration": "8h10m", "layover": "终点落地"}]}, {"board": "main", "board_label": "主榜 TOP10", "rank": 3, "itinerary_id": "us-jfk-bcn-promo", "route": "PVG⇄BCN (同城往返)", "structure": "单一联程往返票(1张票·1 PNR·含3段)", "price_cny": 4420.02, "est_with_bag_cny": 5720.02, "bag_fee_status": "ESTIMATED", "bag_fee_note": "预估加托运≈+¥1300 (MU CNY 1300/23kg，待L3实核)", "baggage": "不含免费托运", "has_bag": false, "tier": "DISCOVERED", "is_l3": false, "seller": "Google Flights (OTA)", "seller_type": "OTA", "is_direct": false, "direct_note": "", "visa_note": "⚠需美国签(JFK)", "has_visa_warn": true, "primary_url": "https://www.google.com/travel/flights", "ticket_links": [{"label": "票1：Google Flights (OTA)", "url": "https://www.google.com/travel/flights", "price": "USD 613.04"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "MU587", "dep": "PVG", "arr": "JFK", "dep_local": "2027-02-05 11:30", "arr_local": "2027-02-05 13:30", "duration": "15h00m", "layover": "JFK同票中转等待 4h40m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "AA66", "dep": "JFK", "arr": "BCN", "dep_local": "2027-02-05 18:10", "arr_local": "2027-02-06 08:05", "duration": "7h55m", "layover": "终点落地"}, {"ticket_no": "1", "direction": "返程", "flight_no": "CA846", "dep": "BCN", "arr": "PVG", "dep_local": "2027-02-12 11:30", "arr_local": "2027-02-13 06:20", "duration": "11h50m", "layover": "终点落地"}]}, {"board": "main", "board_label": "主榜 TOP10", "rank": 4, "itinerary_id": "tk-ist-prg-rt", "route": "PVG⇄PRG (同城往返)", "structure": "单一联程往返票(1张票·1 PNR·含4段)", "price_cny": 4560.0, "est_with_bag_cny": 4560.0, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "全程含1×30kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Turkish Airlines Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.turkishairlines.com/", "ticket_links": [{"label": "票1：Turkish Airlines Direct", "url": "https://www.turkishairlines.com/", "price": "CNY 4560"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "TK27", "dep": "PVG", "arr": "IST", "dep_local": "2027-02-05 22:25", "arr_local": "2027-02-06 05:15", "duration": "11h50m", "layover": "IST同票中转等待 2h40m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "TK1767", "dep": "IST", "arr": "PRG", "dep_local": "2027-02-06 07:55", "arr_local": "2027-02-06 08:40", "duration": "2h45m", "layover": "终点落地"}, {"ticket_no": "1", "direction": "返程", "flight_no": "TK1768", "dep": "PRG", "arr": "IST", "dep_local": "2027-02-12 15:10", "arr_local": "2027-02-12 19:50", "duration": "2h40m", "layover": "IST同票中转等待 5h40m"}, {"ticket_no": "1", "direction": "返程", "flight_no": "TK26", "dep": "IST", "arr": "PVG", "dep_local": "2027-02-13 01:30", "arr_local": "2027-02-13 16:45", "duration": "10h15m", "layover": "终点落地"}]}, {"board": "main", "board_label": "主榜 TOP10", "rank": 5, "itinerary_id": "oj-cx-ams-mu-bud", "route": "PVG→AMS // BUD→PVG (异地开口程)", "structure": "2张单独出票(单独票1/2(去程联程·2段) + 单独票2/2(返程单独段·1段))", "price_cny": 4990.02, "est_with_bag_cny": 4990.02, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "单独票1/2(去程联程·2段): 全程含1×23kg免费托运\n单独票2/2(返程单独段·1段): 全程含1×23kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Cathay Pacific Direct + China Eastern Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.cathaypacific.com/", "ticket_links": [{"label": "票1：Cathay Pacific Direct", "url": "https://www.cathaypacific.com/", "price": "EUR 364.22"}, {"label": "票2：China Eastern Direct", "url": "https://www.ceair.com/", "price": "CNY 2140"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "CX365", "dep": "PVG", "arr": "HKG", "dep_local": "2027-02-06 09:30", "arr_local": "2027-02-06 12:40", "duration": "3h10m", "layover": "HKG同票中转等待 10h50m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "CX271", "dep": "HKG", "arr": "AMS", "dep_local": "2027-02-06 23:30", "arr_local": "2027-02-07 06:40", "duration": "14h10m", "layover": "终点落地"}, {"ticket_no": "2", "direction": "返程", "flight_no": "MU8640", "dep": "BUD", "arr": "PVG", "dep_local": "2027-02-12 11:30", "arr_local": "2027-02-13 05:25", "duration": "10h55m", "layover": "终点落地"}]}, {"board": "main", "board_label": "主榜 TOP10", "rank": 6, "itinerary_id": "ca-pvg-bcn-direct", "route": "PVG⇄BCN (同城往返)", "structure": "单一联程往返票(1张票·1 PNR·含2段)", "price_cny": 5180.0, "est_with_bag_cny": 5180.0, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "全程含1×23kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Air China Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.airchina.com.cn/", "ticket_links": [{"label": "票1：Air China Direct", "url": "https://www.airchina.com.cn/", "price": "CNY 5180"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "CA845", "dep": "PVG", "arr": "BCN", "dep_local": "2027-02-05 00:35", "arr_local": "2027-02-05 07:55", "duration": "14h20m", "layover": "终点落地"}, {"ticket_no": "1", "direction": "返程", "flight_no": "CA846", "dep": "BCN", "arr": "PVG", "dep_local": "2027-02-12 11:30", "arr_local": "2027-02-13 06:20", "duration": "11h50m", "layover": "终点落地"}]}, {"board": "zero_transit", "board_label": "零待核过境签最优 TOP5", "rank": 1, "itinerary_id": "oj-cx-mad-ey-bcn", "route": "PVG→MAD // BCN→PVG (异地开口程)", "structure": "2张单独出票(单独票1/2(去程联程·2段) + 单独票2/2(返程联程·2段))", "price_cny": 4286.02, "est_with_bag_cny": 4286.02, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "单独票1/2(去程联程·2段): 全程含1×23kg免费托运\n单独票2/2(返程联程·2段): 全程含1×23kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Cathay Pacific Direct + Etihad Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.cathaypacific.com/", "ticket_links": [{"label": "票1：Cathay Pacific Direct", "url": "https://www.cathaypacific.com/", "price": "CNY 2180"}, {"label": "票2：Etihad Direct", "url": "https://www.etihad.com/", "price": "EUR 269.14"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "CX369", "dep": "PVG", "arr": "HKG", "dep_local": "2027-02-05 17:30", "arr_local": "2027-02-05 20:25", "duration": "2h55m", "layover": "HKG同票中转等待 4h25m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "CX297", "dep": "HKG", "arr": "MAD", "dep_local": "2027-02-06 00:50", "arr_local": "2027-02-06 08:15", "duration": "14h25m", "layover": "终点落地"}, {"ticket_no": "2", "direction": "返程", "flight_no": "EY114", "dep": "BCN", "arr": "AUH", "dep_local": "2027-02-12 10:15", "arr_local": "2027-02-12 19:40", "duration": "6h25m", "layover": "AUH同票中转等待 2h45m"}, {"ticket_no": "2", "direction": "返程", "flight_no": "EY862", "dep": "AUH", "arr": "PVG", "dep_local": "2027-02-12 22:25", "arr_local": "2027-02-13 10:35", "duration": "8h10m", "layover": "终点落地"}]}, {"board": "zero_transit", "board_label": "零待核过境签最优 TOP5", "rank": 2, "itinerary_id": "tk-ist-prg-rt", "route": "PVG⇄PRG (同城往返)", "structure": "单一联程往返票(1张票·1 PNR·含4段)", "price_cny": 4560.0, "est_with_bag_cny": 4560.0, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "全程含1×30kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Turkish Airlines Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.turkishairlines.com/", "ticket_links": [{"label": "票1：Turkish Airlines Direct", "url": "https://www.turkishairlines.com/", "price": "CNY 4560"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "TK27", "dep": "PVG", "arr": "IST", "dep_local": "2027-02-05 22:25", "arr_local": "2027-02-06 05:15", "duration": "11h50m", "layover": "IST同票中转等待 2h40m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "TK1767", "dep": "IST", "arr": "PRG", "dep_local": "2027-02-06 07:55", "arr_local": "2027-02-06 08:40", "duration": "2h45m", "layover": "终点落地"}, {"ticket_no": "1", "direction": "返程", "flight_no": "TK1768", "dep": "PRG", "arr": "IST", "dep_local": "2027-02-12 15:10", "arr_local": "2027-02-12 19:50", "duration": "2h40m", "layover": "IST同票中转等待 5h40m"}, {"ticket_no": "1", "direction": "返程", "flight_no": "TK26", "dep": "IST", "arr": "PVG", "dep_local": "2027-02-13 01:30", "arr_local": "2027-02-13 16:45", "duration": "10h15m", "layover": "终点落地"}]}, {"board": "zero_transit", "board_label": "零待核过境签最优 TOP5", "rank": 3, "itinerary_id": "oj-cx-ams-mu-bud", "route": "PVG→AMS // BUD→PVG (异地开口程)", "structure": "2张单独出票(单独票1/2(去程联程·2段) + 单独票2/2(返程单独段·1段))", "price_cny": 4990.02, "est_with_bag_cny": 4990.02, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "单独票1/2(去程联程·2段): 全程含1×23kg免费托运\n单独票2/2(返程单独段·1段): 全程含1×23kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Cathay Pacific Direct + China Eastern Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.cathaypacific.com/", "ticket_links": [{"label": "票1：Cathay Pacific Direct", "url": "https://www.cathaypacific.com/", "price": "EUR 364.22"}, {"label": "票2：China Eastern Direct", "url": "https://www.ceair.com/", "price": "CNY 2140"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "CX365", "dep": "PVG", "arr": "HKG", "dep_local": "2027-02-06 09:30", "arr_local": "2027-02-06 12:40", "duration": "3h10m", "layover": "HKG同票中转等待 10h50m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "CX271", "dep": "HKG", "arr": "AMS", "dep_local": "2027-02-06 23:30", "arr_local": "2027-02-07 06:40", "duration": "14h10m", "layover": "终点落地"}, {"ticket_no": "2", "direction": "返程", "flight_no": "MU8640", "dep": "BUD", "arr": "PVG", "dep_local": "2027-02-12 11:30", "arr_local": "2027-02-13 05:25", "duration": "10h55m", "layover": "终点落地"}]}, {"board": "zero_transit", "board_label": "零待核过境签最优 TOP5", "rank": 4, "itinerary_id": "ca-pvg-bcn-direct", "route": "PVG⇄BCN (同城往返)", "structure": "单一联程往返票(1张票·1 PNR·含2段)", "price_cny": 5180.0, "est_with_bag_cny": 5180.0, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "全程含1×23kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Air China Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.airchina.com.cn/", "ticket_links": [{"label": "票1：Air China Direct", "url": "https://www.airchina.com.cn/", "price": "CNY 5180"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "CA845", "dep": "PVG", "arr": "BCN", "dep_local": "2027-02-05 00:35", "arr_local": "2027-02-05 07:55", "duration": "14h20m", "layover": "终点落地"}, {"ticket_no": "1", "direction": "返程", "flight_no": "CA846", "dep": "BCN", "arr": "PVG", "dep_local": "2027-02-12 11:30", "arr_local": "2027-02-13 06:20", "duration": "11h50m", "layover": "终点落地"}]}, {"board": "checked_bag", "board_label": "含托运行李最优 TOP5", "rank": 1, "itinerary_id": "oj-cx-mad-ey-bcn", "route": "PVG→MAD // BCN→PVG (异地开口程)", "structure": "2张单独出票(单独票1/2(去程联程·2段) + 单独票2/2(返程联程·2段))", "price_cny": 4286.02, "est_with_bag_cny": 4286.02, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "单独票1/2(去程联程·2段): 全程含1×23kg免费托运\n单独票2/2(返程联程·2段): 全程含1×23kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Cathay Pacific Direct + Etihad Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.cathaypacific.com/", "ticket_links": [{"label": "票1：Cathay Pacific Direct", "url": "https://www.cathaypacific.com/", "price": "CNY 2180"}, {"label": "票2：Etihad Direct", "url": "https://www.etihad.com/", "price": "EUR 269.14"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "CX369", "dep": "PVG", "arr": "HKG", "dep_local": "2027-02-05 17:30", "arr_local": "2027-02-05 20:25", "duration": "2h55m", "layover": "HKG同票中转等待 4h25m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "CX297", "dep": "HKG", "arr": "MAD", "dep_local": "2027-02-06 00:50", "arr_local": "2027-02-06 08:15", "duration": "14h25m", "layover": "终点落地"}, {"ticket_no": "2", "direction": "返程", "flight_no": "EY114", "dep": "BCN", "arr": "AUH", "dep_local": "2027-02-12 10:15", "arr_local": "2027-02-12 19:40", "duration": "6h25m", "layover": "AUH同票中转等待 2h45m"}, {"ticket_no": "2", "direction": "返程", "flight_no": "EY862", "dep": "AUH", "arr": "PVG", "dep_local": "2027-02-12 22:25", "arr_local": "2027-02-13 10:35", "duration": "8h10m", "layover": "终点落地"}]}, {"board": "checked_bag", "board_label": "含托运行李最优 TOP5", "rank": 2, "itinerary_id": "tk-ist-prg-rt", "route": "PVG⇄PRG (同城往返)", "structure": "单一联程往返票(1张票·1 PNR·含4段)", "price_cny": 4560.0, "est_with_bag_cny": 4560.0, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "全程含1×30kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Turkish Airlines Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.turkishairlines.com/", "ticket_links": [{"label": "票1：Turkish Airlines Direct", "url": "https://www.turkishairlines.com/", "price": "CNY 4560"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "TK27", "dep": "PVG", "arr": "IST", "dep_local": "2027-02-05 22:25", "arr_local": "2027-02-06 05:15", "duration": "11h50m", "layover": "IST同票中转等待 2h40m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "TK1767", "dep": "IST", "arr": "PRG", "dep_local": "2027-02-06 07:55", "arr_local": "2027-02-06 08:40", "duration": "2h45m", "layover": "终点落地"}, {"ticket_no": "1", "direction": "返程", "flight_no": "TK1768", "dep": "PRG", "arr": "IST", "dep_local": "2027-02-12 15:10", "arr_local": "2027-02-12 19:50", "duration": "2h40m", "layover": "IST同票中转等待 5h40m"}, {"ticket_no": "1", "direction": "返程", "flight_no": "TK26", "dep": "IST", "arr": "PVG", "dep_local": "2027-02-13 01:30", "arr_local": "2027-02-13 16:45", "duration": "10h15m", "layover": "终点落地"}]}, {"board": "checked_bag", "board_label": "含托运行李最优 TOP5", "rank": 3, "itinerary_id": "oj-cx-ams-mu-bud", "route": "PVG→AMS // BUD→PVG (异地开口程)", "structure": "2张单独出票(单独票1/2(去程联程·2段) + 单独票2/2(返程单独段·1段))", "price_cny": 4990.02, "est_with_bag_cny": 4990.02, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "单独票1/2(去程联程·2段): 全程含1×23kg免费托运\n单独票2/2(返程单独段·1段): 全程含1×23kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Cathay Pacific Direct + China Eastern Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.cathaypacific.com/", "ticket_links": [{"label": "票1：Cathay Pacific Direct", "url": "https://www.cathaypacific.com/", "price": "EUR 364.22"}, {"label": "票2：China Eastern Direct", "url": "https://www.ceair.com/", "price": "CNY 2140"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "CX365", "dep": "PVG", "arr": "HKG", "dep_local": "2027-02-06 09:30", "arr_local": "2027-02-06 12:40", "duration": "3h10m", "layover": "HKG同票中转等待 10h50m"}, {"ticket_no": "1", "direction": "去程", "flight_no": "CX271", "dep": "HKG", "arr": "AMS", "dep_local": "2027-02-06 23:30", "arr_local": "2027-02-07 06:40", "duration": "14h10m", "layover": "终点落地"}, {"ticket_no": "2", "direction": "返程", "flight_no": "MU8640", "dep": "BUD", "arr": "PVG", "dep_local": "2027-02-12 11:30", "arr_local": "2027-02-13 05:25", "duration": "10h55m", "layover": "终点落地"}]}, {"board": "checked_bag", "board_label": "含托运行李最优 TOP5", "rank": 4, "itinerary_id": "ca-pvg-bcn-direct", "route": "PVG⇄BCN (同城往返)", "structure": "单一联程往返票(1张票·1 PNR·含2段)", "price_cny": 5180.0, "est_with_bag_cny": 5180.0, "bag_fee_status": "INCLUDED", "bag_fee_note": "已含免费托运", "baggage": "全程含1×23kg免费托运", "has_bag": true, "tier": "BOOKING_CHECKED", "is_l3": true, "seller": "Air China Direct", "seller_type": "DIRECT_AIRLINE", "is_direct": true, "direct_note": "", "visa_note": "", "has_visa_warn": false, "primary_url": "https://www.airchina.com.cn/", "ticket_links": [{"label": "票1：Air China Direct", "url": "https://www.airchina.com.cn/", "price": "CNY 5180"}], "segments": [{"ticket_no": "1", "direction": "去程", "flight_no": "CA845", "dep": "PVG", "arr": "BCN", "dep_local": "2027-02-05 00:35", "arr_local": "2027-02-05 07:55", "duration": "14h20m", "layover": "终点落地"}, {"ticket_no": "1", "direction": "返程", "flight_no": "CA846", "dep": "BCN", "arr": "PVG", "dep_local": "2027-02-12 11:30", "arr_local": "2027-02-13 06:20", "duration": "11h50m", "layover": "终点落地"}]}];
+const HIST = [{"ts": "2026-12-19 08:00", "lowest": 4849.0, "l3": 4979.98}, {"ts": "2026-12-20 08:00", "lowest": 4539.0, "l3": 4669.97}, {"ts": "2026-12-21 08:00", "lowest": 4155.0, "l3": 4286.02}];
+const I18N = {"title": "机票比价交互看板 · Shanghai-Europe-OpenJaw", "subtitle": "更新时间 2026-12-21 08:00 (北京时间) · 纯只读确定性核价结果", "kpi_lowest": "本轮最低价", "kpi_l3": "预订页 L3 实核最低", "kpi_est_bag": "预估含托运最低", "kpi_zero": "零待核过境签最优", "kpi_bag": "含免费托运最优", "kpi_days": "距出发剩余", "advice_lbl": "购票时机建议", "tab_all": "全部榜单", "tab_main": "主榜 TOP10", "tab_zero": "零待核过境签 TOP5", "tab_bag": "含托运行李 TOP5", "tog_l3": "仅看 L3 实核", "tog_dir": "仅看航司直出", "tog_est": "按预估含托运总价排序", "search_ph": "搜索机场、航司或航班号（如 MAD、CX、BCN、直飞）...", "chart_title": "历史最低价走势图（CNY）", "btn_book": "直达购票页", "btn_segs": "展开逐段明细", "visa_clear": "无过境签提示", "bare_lbl": "机票总价", "est_lbl": "预估含托运", "no_match": "当前筛选条件下暂无匹配方案。", "footer": "由 Flight Monitor 本地生成 · 严格只查不订不付款，所有价格均以航司/平台实时结算页为准。", "col_dir": "航向", "col_fno": "航班号", "col_rt": "航段", "col_tm": "当地起降", "col_dur": "航程", "col_lay": "中途等待与衔接", "leg_low": "最低价", "leg_l3": "L3 实核"};
+const state = { board: 'main', l3: false, direct: false, estBag: false, q: '' };
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtCny(v) {
+  return '¥' + Number(v || 0).toLocaleString(undefined, { maximumFractionDigits: 0 });
+}
+function renderChart() {
+  if (!HIST || HIST.length < 2) return;
+  document.getElementById('chartWrap').style.display = 'block';
+  const W = 920, H = 180, padL = 62, padR = 46, padT = 24, padB = 34;
+  const allVals = HIST.flatMap(p => p.l3 != null ? [p.lowest, p.l3] : [p.lowest]);
+  const minV = Math.min(...allVals) * 0.96, maxV = Math.max(...allVals) * 1.04;
+  const span = Math.max(1, maxV - minV);
+  const px = i => padL + (i / Math.max(1, HIST.length - 1)) * (W - padL - padR);
+  const py = v => H - padB - ((v - minV) / span) * (H - padT - padB);
+  const poly = HIST.map((p, i) => px(i).toFixed(1) + ',' + py(p.lowest).toFixed(1)).join(' ');
+  const l3Pts = HIST.map((p, i) => p.l3 != null ? { i, v: p.l3, ts: p.ts } : null).filter(Boolean);
+  const l3Poly = l3Pts.length >= 2
+    ? `<polyline fill="none" stroke="#10b981" stroke-width="2.2" stroke-dasharray="5,4" points="${l3Pts.map(q => px(q.i).toFixed(1) + ',' + py(q.v).toFixed(1)).join(' ')}"/>`
+      + l3Pts.map(q => `<circle cx="${px(q.i).toFixed(1)}" cy="${py(q.v).toFixed(1)}" r="3.8" fill="#10b981" stroke="#fff" stroke-width="1.5"><title>L3 ${esc(q.ts)}: ${fmtCny(q.v)}</title></circle>`).join('')
+    : '';
+  const step = Math.max(1, Math.ceil(HIST.length / 9));
+  const dots = HIST.map((p, i) => {
+    const x = px(i).toFixed(1), y = py(p.lowest).toFixed(1);
+    const showLbl = (i === 0 || i === HIST.length - 1 || i % step === 0);
+    const lblY = (p.l3 != null && p.l3 > p.lowest) ? (Number(y) + 17).toFixed(1) : (Number(y) - 10).toFixed(1);
+    return `<circle cx="${x}" cy="${y}" r="5" fill="#2563eb" stroke="#fff" stroke-width="2"><title>${esc(p.ts)}: ${fmtCny(p.lowest)}</title></circle>` +
+      (showLbl ? `<text x="${x}" y="${lblY}" text-anchor="middle" font-size="11" font-weight="700" fill="#1e3a8a">${fmtCny(p.lowest)}</text>` : '') +
+      (showLbl ? `<text x="${x}" y="${H - 10}" text-anchor="middle" font-size="10.5" fill="#64748b">${esc(p.ts.slice(0, 10))}</text>` : '');
+  }).join('');
+  const legend = l3Pts.length >= 2
+    ? `<g font-size="10.5" font-weight="600"><line x1="${W - 220}" y1="12" x2="${W - 200}" y2="12" stroke="#2563eb" stroke-width="3"/><text x="${W - 195}" y="15" fill="#1e3a8a">${esc(I18N.leg_low)}</text><line x1="${W - 135}" y1="12" x2="${W - 115}" y2="12" stroke="#10b981" stroke-width="2.2" stroke-dasharray="4,3"/><text x="${W - 110}" y="15" fill="#047857">${esc(I18N.leg_l3)}</text></g>`
+    : '';
+  document.getElementById('chartSvg').innerHTML =
+    `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;max-height:195px">` +
+    `${legend}<line x1="${padL}" y1="${padT}" x2="${padL}" y2="${H - padB}" stroke="#cbd5e1"/>` +
+    `<line x1="${padL}" y1="${H - padB}" x2="${W - padR}" y2="${H - padB}" stroke="#cbd5e1"/>` +
+    `${l3Poly}<polyline fill="none" stroke="#2563eb" stroke-width="3" points="${poly}"/>${dots}</svg>`;
+}
+function renderCards() {
+  let list = ITEMS.filter(it => {
+    if (state.board !== 'all' && it.board !== state.board) return false;
+    if (state.l3 && !it.is_l3) return false;
+    if (state.direct && !it.is_direct) return false;
+    if (state.q) {
+      const hay = (it.route + ' ' + it.seller + ' ' + it.structure + ' ' + it.visa_note + ' ' + it.segments.map(s => s.flight_no + ' ' + s.dep + ' ' + s.arr).join(' ')).toLowerCase();
+      if (!hay.includes(state.q)) return false;
+    }
+    return true;
+  });
+  if (state.estBag) {
+    list = [...list].sort((a, b) => a.est_with_bag_cny - b.est_with_bag_cny);
+  }
+  const root = document.getElementById('cards');
+  if (!list.length) {
+    root.innerHTML = `<div class="empty">${esc(I18N.no_match)}</div>`;
+    return;
+  }
+  root.innerHTML = list.map((it, idx) => {
+    const pCls = it.board === 'main' ? 'p-main' : (it.board === 'zero_transit' ? 'p-zero' : 'p-bag');
+    const tCls = it.is_l3 ? 'p-l3' : 'p-disc';
+    const shownPrice = state.estBag ? it.est_with_bag_cny : it.price_cny;
+    const altPriceLine = state.estBag
+      ? `${esc(I18N.bare_lbl)}: ${fmtCny(it.price_cny)}`
+      : (it.bag_fee_status === 'ESTIMATED' ? `${esc(I18N.est_lbl)}: ${fmtCny(it.est_with_bag_cny)}` : esc(it.bag_fee_note));
+    const visaHtml = it.has_visa_warn
+      ? `<span class="tag-warn">${esc(it.visa_note)}</span>`
+      : `<span class="tag-ok">✓ ${esc(it.visa_note || I18N.visa_clear)}</span>`;
+    const linksHtml = it.ticket_links.map(lk => `<a class="link-btn" href="${esc(lk.url)}" target="_blank" rel="noopener noreferrer">${esc(lk.label)} · ${esc(lk.price)}</a>`).join('');
+    const segRows = it.segments.map(s =>
+      `<tr><td>${esc(s.direction)}</td><td class="mono"><strong>${esc(s.flight_no)}</strong></td><td>${esc(s.dep)} → ${esc(s.arr)}</td><td class="mono">${esc(s.dep_local)} → ${esc(s.arr_local)}</td><td>${esc(s.duration)}</td><td>${esc(s.layover)}</td></tr>`
+    ).join('');
+    return `<article class="card">
+      <div class="card-top">
+        <div class="left-meta">
+          <div class="pills">
+            <span class="pill ${pCls}">${esc(it.board_label)} #${it.rank}</span>
+            <span class="pill ${tCls}">${esc(it.tier)} · ${esc(it.seller_type)}</span>
+          </div>
+          <div class="route-title">${esc(it.route)}</div>
+          <div class="struct">${esc(it.structure)} · ${esc(it.seller)}</div>
+        </div>
+        <div class="price-col">
+          <div class="price-big">${fmtCny(shownPrice)}</div>
+          <div class="price-sub">${altPriceLine}</div>
+        </div>
+      </div>
+      <div class="tags">
+        ${visaHtml}
+        <span class="tag-info">🧳 ${esc(it.baggage)}</span>
+        ${it.bag_fee_status === 'ESTIMATED' ? `<span class="tag-info">⚖️ ${esc(it.bag_fee_note)}</span>` : ''}
+        ${it.direct_note ? `<span class="tag-info">✈️ ${esc(it.direct_note)}</span>` : ''}
+      </div>
+      <div class="actions">
+        ${linksHtml}
+        <button class="btn" onclick="const b=document.getElementById('seg-${idx}');b.style.display=b.style.display==='none'?'block':'none';">${esc(I18N.btn_segs)} (${it.segments.length})</button>
+      </div>
+      <div class="seg-box" id="seg-${idx}" style="display:${idx < 2 ? 'block' : 'none'}">
+        <table class="seg-table">
+          <thead><tr><th>${esc(I18N.col_dir)}</th><th>${esc(I18N.col_fno)}</th><th>${esc(I18N.col_rt)}</th><th>${esc(I18N.col_tm)}</th><th>${esc(I18N.col_dur)}</th><th>${esc(I18N.col_lay)}</th></tr></thead>
+          <tbody>${segRows}</tbody>
+        </table>
+      </div>
+    </article>`;
+  }).join('');
+}
+
+document.querySelectorAll('#boardTabs .btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('#boardTabs .btn').forEach(b => b.classList.remove('active'));
+    btn.classList.add('active');
+    state.board = btn.dataset.board;
+    renderCards();
+  });
+});
+document.getElementById('togL3').addEventListener('click', e => { state.l3 = !state.l3; e.target.classList.toggle('active', state.l3); renderCards(); });
+document.getElementById('togDir').addEventListener('click', e => { state.direct = !state.direct; e.target.classList.toggle('active', state.direct); renderCards(); });
+document.getElementById('togEst').addEventListener('click', e => { state.estBag = !state.estBag; e.target.classList.toggle('active', state.estBag); renderCards(); });
+document.getElementById('qInput').addEventListener('input', e => { state.q = e.target.value.trim().toLowerCase(); renderCards(); });
+renderChart();
+renderCards();
+</script>
+</body>
+</html>

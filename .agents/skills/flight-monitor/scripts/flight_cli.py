@@ -1,0 +1,3473 @@
+"""Unified deterministic CLI for Flight Monitor."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+ASSETS_DIR = SCRIPT_DIR.parent / "assets"
+_IS_WHEEL_RUNTIME = (
+    SCRIPT_DIR.parent.name == "_runtime"
+    and len(SCRIPT_DIR.parents) >= 2
+    and SCRIPT_DIR.parents[1].name == "flight_monitor"
+)
+PROJECT_ROOT = Path.cwd() if _IS_WHEEL_RUNTIME else SCRIPT_DIR.parents[3]
+MONITORS_DIR = Path(os.environ["FLIGHT_MONITOR_DATA_DIR"]) if os.environ.get("FLIGHT_MONITOR_DATA_DIR") else (PROJECT_ROOT / "monitors")
+_TASK_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+_PROTECTED_CONFIG_KEYS = {"task_key", "workspace_dir", "sidecar_id"}
+_EVIDENCE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+
+
+def _validate_task_key(task_key: str) -> str:
+    if not task_key or ".." in task_key or not _TASK_KEY_RE.fullmatch(task_key):
+        raise ValueError(f"Invalid task_key (must be safe identifier without path traversal): {task_key!r}")
+    return task_key
+
+
+def _validate_run_id(run_id: str) -> str:
+    if not run_id or ".." in run_id or not _TASK_KEY_RE.fullmatch(run_id):
+        raise ValueError(f"Invalid run_id (must be safe path segment without colons/slashes): {run_id!r}")
+    return run_id
+
+
+def _resolve_active_cycle_id(
+    cfg: dict[str, Any],
+    now_utc: datetime,
+    explicit_cycle_id: str | None = None,
+) -> tuple[str, bool]:
+    """Return (cycle_id, is_auto_calendar_day). Auto-rotates past expired cycle.deadline."""
+    if explicit_cycle_id and str(explicit_cycle_id).strip():
+        return str(explicit_cycle_id).strip(), False
+    from time_gate import _zone, parse_dt_to_utc
+
+    sched_tz = str((cfg.get("schedule") or {}).get("tz") or "Asia/Shanghai")
+    cyc = cfg.get("cycle") or {}
+    cfg_cid = str(cyc.get("id") or "").strip()
+    deadline_s = cyc.get("deadline")
+    if cfg_cid:
+        if deadline_s:
+            try:
+                dl_utc = parse_dt_to_utc(str(deadline_s), sched_tz)
+                if now_utc < dl_utc:
+                    return cfg_cid, False
+            except Exception:
+                return cfg_cid, False
+        else:
+            return cfg_cid, False
+    local_day = now_utc.astimezone(_zone(sched_tz)).strftime("%Y-%m-%d")
+    return local_day, True
+
+
+def _task_dir(task_key: str) -> Path:
+    return MONITORS_DIR / _validate_task_key(task_key)
+
+
+def _load_config(task_key: str) -> dict[str, Any]:
+    import yaml
+
+    cfg_path = _task_dir(task_key) / "config.yaml"
+    if not cfg_path.exists():
+        raise FileNotFoundError(f"Config not found: {cfg_path}")
+    return yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+
+
+def _save_config(task_key: str, cfg: dict[str, Any]) -> Path:
+    import yaml
+
+    cfg_path = _task_dir(task_key) / "config.yaml"
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = cfg_path.with_suffix(".yaml.tmp")
+    tmp_path.write_text(yaml.safe_dump(cfg, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    os.replace(tmp_path, cfg_path)
+    return cfg_path
+
+
+def _parse_now(now_str: str | None) -> datetime:
+    from datetime import datetime, timezone
+
+    if not now_str:
+        return datetime.now(timezone.utc)
+    from time_gate import parse_dt_to_utc
+
+    return parse_dt_to_utc(now_str, "UTC")
+
+
+def _deep_merge(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = _deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def _parse_cli_value(raw_val: str) -> Any:
+    """Parse CLI --set value strictly via JSON (avoiding YAML 1.1 date/16:00/NO coercions).
+
+    Also cleanly handles PowerShell unquoted bracket lists such as `[SCHENGEN,JP]` or `[08:00,16:00]`.
+    """
+    trimmed = raw_val.strip()
+    if trimmed == "":
+        return ""
+    try:
+        return json.loads(trimmed)
+    except Exception:
+        if trimmed.startswith("[") and trimmed.endswith("]"):
+            inner = trimmed[1:-1].strip()
+            if not inner:
+                return []
+            items: list[Any] = []
+            for tok in inner.split(","):
+                t = tok.strip()
+                if not t:
+                    continue
+                if (len(t) >= 2) and ((t[0] == '"' and t[-1] == '"') or (t[0] == "'" and t[-1] == "'")):
+                    t = t[1:-1]
+                items.append(t)
+            return items
+        return raw_val
+
+
+def _set_dotted_key(cfg: dict[str, Any], expr: str) -> None:
+    if "=" not in expr:
+        raise ValueError(f"Invalid --set expression (expected key=value): {expr!r}")
+    key_path, raw_val = expr.split("=", 1)
+    parts = [p.strip() for p in key_path.split(".") if p.strip()]
+    if not parts:
+        raise ValueError(f"Empty key path in --set: {expr!r}")
+    if parts[0] in _PROTECTED_CONFIG_KEYS:
+        raise ValueError(f"Cannot modify protected identity field via update: {parts[0]!r}")
+    val = _parse_cli_value(raw_val)
+    cur: Any = cfg
+    for part in parts[:-1]:
+        if isinstance(cur, list):
+            if not part.isdigit():
+                raise ValueError(f"Expected integer index for list segment {part!r} in {key_path!r}")
+            idx = int(part)
+            if idx < 0 or idx >= len(cur):
+                raise ValueError(f"List index {idx} out of range in {key_path!r}")
+            cur = cur[idx]
+        elif isinstance(cur, dict):
+            nxt = cur.get(part)
+            if nxt is None:
+                nxt = {}
+                cur[part] = nxt
+            elif not isinstance(nxt, (dict, list)):
+                raise ValueError(f"Cannot traverse scalar field {part!r} in {key_path!r}")
+            cur = nxt
+        else:
+            raise ValueError(f"Cannot traverse non-container at {part!r} in {key_path!r}")
+
+    last = parts[-1]
+    if isinstance(cur, list):
+        if not last.isdigit():
+            raise ValueError(f"Expected integer index for list target {last!r} in {key_path!r}")
+        idx = int(last)
+        if idx < 0 or idx >= len(cur):
+            raise ValueError(f"List index {idx} out of range in {key_path!r}")
+        cur[idx] = val
+    elif isinstance(cur, dict):
+        existing_val = cur.get(last)
+        norm_key = ".".join(parts)
+        if norm_key in ("user_visas.passport", "user_visas.passports", "passport_country"):
+            if val is None:
+                pass
+            elif isinstance(val, str):
+                val = val.strip()
+                if not val:
+                    raise ValueError(f"Field {norm_key!r} cannot be an empty string")
+            elif isinstance(val, list) and all(isinstance(x, str) and x.strip() for x in val):
+                val = [x.strip() for x in val]
+            else:
+                raise ValueError(
+                    f"Field {norm_key!r} expects a country-code string, list of country-code strings, or null; got {val!r}"
+                )
+        else:
+            if isinstance(existing_val, list) and not isinstance(val, list):
+                raise ValueError(f"Field {key_path!r} is a list; pass a JSON/bracket list value instead of {val!r}")
+            if isinstance(existing_val, dict) and val is not None and not isinstance(val, dict):
+                raise ValueError(f"Field {key_path!r} is a mapping; pass a JSON object or dotted subkey instead of {val!r}")
+        cur[last] = val
+    else:
+        raise ValueError(f"Cannot set {last!r} on non-container in {key_path!r}")
+
+
+def _build_coverage_units_from_config(
+    cfg: dict[str, Any],
+    *,
+    force_region_granularity: bool = False,
+) -> tuple[list[str], set[str]]:
+    pool = cfg.get("airport_pool") or {}
+    airports = list(pool.get("airports") or [])
+    dest_airports = list(pool.get("destination_airports") or [])
+    gran = str(cfg.get("coverage_granularity") or "").strip().upper()
+    use_dest_airports = bool(dest_airports) and (not force_region_granularity) and (gran != "REGION")
+    mandatory_airports = set(pool.get("mandatory") or [])
+    has_explicit_mandatory_dests = "mandatory_destinations" in pool and pool.get("mandatory_destinations") is not None
+    mandatory_dests = (
+        set(pool.get("mandatory_destinations") or [])
+        if has_explicit_mandatory_dests
+        else set(dest_airports[: min(3, len(dest_airports))])
+    )
+    sources = list((cfg.get("sources") or {}).get("l1_primary") or ["Google_Flights", "Trip.com"])
+    dest = str((cfg.get("legs") or [{}])[0].get("destination") or "DEST")
+    dep_wins = (cfg.get("legs") or [{}])[0].get("departure_windows") or [{}]
+    d_start = str(dep_wins[0].get("start") or "WINDOW")[:10]
+    d_end = str(dep_wins[-1].get("end") or "")[:10]
+    date_cond = f"{d_start}..{d_end}" if (d_end and d_end != d_start and use_dest_airports) else d_start
+
+    all_units: list[str] = []
+    mandatory_units: set[str] = set()
+    if use_dest_airports:
+        for src in sources:
+            for ap in airports:
+                for dap in dest_airports:
+                    u = f"{src}|BASE|{ap}|{dap}|{date_cond}"
+                    all_units.append(u)
+                    if ap in mandatory_airports and dap in mandatory_dests:
+                        mandatory_units.add(u)
+    else:
+        for src in sources:
+            for ap in airports:
+                u = f"{src}|BASE|{ap}|{dest}|{date_cond}"
+                all_units.append(u)
+                if ap in mandatory_airports:
+                    mandatory_units.add(u)
+    return all_units, mandatory_units
+
+
+def _which_fast(cmd: str) -> str | None:
+    """Lightweight executable lookup on PATH without importing shutil/bz2/lzma."""
+    if os.path.dirname(cmd):
+        return cmd if os.path.isfile(cmd) and os.access(cmd, os.X_OK) else None
+    path_env = os.environ.get("PATH") or os.defpath
+    exts = [""]
+    if os.name == "nt":
+        pathext = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+        ext_list = [e.lower() for e in pathext.split(os.pathsep) if e]
+        cmd_lower = cmd.lower()
+        exts = [""] if any(cmd_lower.endswith(e) for e in ext_list) else ext_list
+    for directory in path_env.split(os.pathsep):
+        d = directory.strip('"')
+        if not d:
+            continue
+        for ext in exts:
+            cand = os.path.join(d, cmd + ext)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+
+def cmd_doctor(_args: argparse.Namespace) -> int:
+    airports_path = ASSETS_DIR / "airports.min.json"
+    visa_path = ASSETS_DIR / "cn_passport_visa_policy.json"
+    airports_loaded = 0
+    if airports_path.is_file():
+        raw_airports = json.loads(airports_path.read_text(encoding="utf-8"))
+        if isinstance(raw_airports, dict):
+            airports_loaded = sum(1 for k in raw_airports if k != "_meta")
+    visa_db: dict[str, Any] = (
+        json.loads(visa_path.read_text(encoding="utf-8"))
+        if visa_path.is_file()
+        else {"_meta": {}, "countries": {}}
+    )
+    visa_meta = visa_db.get("_meta") or {}
+    visa_countries = visa_db.get("countries") or {}
+    bag_path = ASSETS_DIR / "airline_baggage_fees.min.json"
+    mp_path = ASSETS_DIR / "multi_passport_visa_policy.min.json"
+    bag_carriers = len((json.loads(bag_path.read_text(encoding="utf-8")).get("carriers") or {})) if bag_path.is_file() else 0
+    mp_profiles = len((json.loads(mp_path.read_text(encoding="utf-8")).get("passports") or {})) if mp_path.is_file() else 0
+    info = {
+        "python": sys.version.split()[0],
+        "project_root": str(PROJECT_ROOT),
+        "airports_loaded": airports_loaded,
+        "airports_path": str(airports_path),
+        "visa_policy_countries_loaded": len(visa_countries),
+        "visa_policy_schengen_count": sum(1 for v in visa_countries.values() if isinstance(v, dict) and v.get("schengen")),
+        "visa_policy_verified_date": str(visa_meta.get("verified_date") or ""),
+        "visa_policy_path": str(visa_path),
+        "multi_passport_profiles_loaded": mp_profiles,
+        "baggage_carriers_loaded": bag_carriers,
+        "uv_found": _which_fast("uv") is not None,
+        "ffmpeg_found": (_which_fast("ffmpeg") or _which_fast("ffmpeg.exe")) is not None,
+        "browser_policy": "BUILTIN_BROWSER_ONLY_FLIGHT_MONITOR",
+        "recommended_browser_driver": "BUILTIN_BROWSER",
+        "max_parallel_browser_workers": 2,
+        "status": "OK" if (airports_loaded > 0 and len(visa_countries) >= 190) else "DEGRADED",
+    }
+    print(json.dumps(info, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_init(args: argparse.Namespace) -> int:
+    import yaml
+
+    from ledger_db import connect_db, record_config_version
+    from time_gate import _zone, compute_conditions_key, compute_switch_at_utc, resolve_anchor
+
+    task_key = _validate_task_key(args.task_key)
+    tdir = _task_dir(task_key)
+    existing_cfg = tdir / "config.yaml"
+    if existing_cfg.exists() and not getattr(args, "force", False):
+        raise FileExistsError(f"Monitor already exists: {existing_cfg}. Use `update` to modify or pass --force to re-init.")
+
+    src_cfg = Path(args.config)
+    cfg = yaml.safe_load(src_cfg.read_text(encoding="utf-8")) or {}
+    cfg["task_key"] = task_key
+    cfg["sidecar_id"] = f"flight-monitor-{task_key}"
+    cfg["workspace_dir"] = str(tdir).replace("\\", "/")
+    anchor_date, anchor_tz = resolve_anchor(cfg)
+    cfg.setdefault("schedule", {})
+    sched_tz = str(cfg["schedule"].get("tz") or "Asia/Shanghai")
+    switch_days = int((cfg["schedule"].get("far") or {}).get("days_gt", 90))
+    cfg["schedule"]["anchor_date"] = anchor_date.isoformat()
+    cfg["schedule"]["anchor_tz"] = anchor_tz
+    cfg["schedule"]["switch_at"] = compute_switch_at_utc(anchor_date, anchor_tz, switch_days=switch_days).astimezone(_zone(sched_tz)).isoformat()
+    ckey = compute_conditions_key(cfg)
+    cfg["conditions_key"] = ckey
+    if not cfg.get("task_state") or str(cfg.get("task_state")).upper() == "PLANNED":
+        cfg["task_state"] = "ACTIVE"
+
+    tdir.mkdir(parents=True, exist_ok=True)
+    (tdir / "evidence").mkdir(exist_ok=True)
+    (tdir / "exports").mkdir(exist_ok=True)
+
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        record_config_version(conn, task_key=task_key, conditions_key=ckey, config=cfg, reason="INITIAL_CREATE")
+    finally:
+        conn.close()
+    cfg_path = _save_config(task_key, cfg)
+
+    print(
+        json.dumps(
+            {
+                "task_key": task_key,
+                "config_path": str(cfg_path),
+                "sqlite_path": str(tdir / "ledger.sqlite"),
+                "conditions_key": ckey,
+                "anchor_date": anchor_date.isoformat(),
+                "anchor_tz": anchor_tz,
+                "switch_at": cfg["schedule"]["switch_at"],
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    from ledger_db import connect_db, record_config_version
+    from time_gate import _zone, compute_conditions_key, compute_switch_at_utc, resolve_anchor
+
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    old_ckey = compute_conditions_key(cfg)
+    old_dep_wins_json = json.dumps((cfg.get("legs") or [{}])[0].get("departure_windows"), sort_keys=True, default=str)
+
+    if not args.patch_json and not args.set_items:
+        raise ValueError("update requires --patch-json and/or at least one --set key=value")
+
+    explicit_anchor_set = False
+    if args.patch_json:
+        p = Path(args.patch_json)
+        raw_text = p.read_text(encoding="utf-8") if p.exists() else args.patch_json
+        patch_obj = json.loads(raw_text)
+        if not isinstance(patch_obj, dict):
+            raise ValueError("--patch-json must decode to a JSON object")
+        bad_keys = _PROTECTED_CONFIG_KEYS & set(patch_obj.keys())
+        if bad_keys:
+            raise ValueError(f"Cannot modify protected identity fields via update: {sorted(bad_keys)}")
+        if isinstance(patch_obj.get("schedule"), dict) and "anchor_date" in patch_obj["schedule"]:
+            explicit_anchor_set = True
+        cfg = _deep_merge(cfg, patch_obj)
+
+    for expr in args.set_items or []:
+        if expr.split("=", 1)[0].strip() == "schedule.anchor_date":
+            explicit_anchor_set = True
+        _set_dotted_key(cfg, expr)
+
+    # Recompute anchor only if --recompute-anchor, missing, or Leg 0 departure_windows changed without explicit anchor_date
+    dep_wins_changed = (
+        json.dumps((cfg.get("legs") or [{}])[0].get("departure_windows"), sort_keys=True, default=str) != old_dep_wins_json
+    )
+    cfg.setdefault("schedule", {})
+    if args.recompute_anchor or (dep_wins_changed and not explicit_anchor_set) or not cfg["schedule"].get("anchor_date"):
+        cfg["schedule"]["anchor_date"] = None
+        cfg["schedule"]["anchor_tz"] = None
+    anchor_date, anchor_tz = resolve_anchor(cfg)
+    sched_tz = str(cfg["schedule"].get("tz") or "Asia/Shanghai")
+    switch_days = int((cfg["schedule"].get("far") or {}).get("days_gt", 90))
+    cfg["schedule"]["anchor_date"] = anchor_date.isoformat()
+    cfg["schedule"]["anchor_tz"] = anchor_tz
+    cfg["schedule"]["switch_at"] = compute_switch_at_utc(anchor_date, anchor_tz, switch_days=switch_days).astimezone(_zone(sched_tz)).isoformat()
+
+    new_ckey = compute_conditions_key(cfg)
+    cfg["conditions_key"] = new_ckey
+    reason = str(args.reason or "CONFIG_UPDATE")
+
+    # Write SQLite audit record FIRST so any serialization/DB failure leaves config.yaml untouched
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        record_config_version(conn, task_key=args.task_key, conditions_key=new_ckey, config=cfg, reason=reason)
+    finally:
+        conn.close()
+    cfg_path = _save_config(args.task_key, cfg)
+
+    print(
+        json.dumps(
+            {
+                "task_key": args.task_key,
+                "config_path": str(cfg_path),
+                "old_conditions_key": old_ckey,
+                "new_conditions_key": new_ckey,
+                "conditions_changed": old_ckey != new_ckey,
+                "task_state": cfg.get("task_state"),
+                "anchor_date": anchor_date.isoformat(),
+                "reason": reason,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _set_task_state(
+    task_key: str,
+    new_state: str,
+    reason: str,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    from ledger_db import connect_db, record_config_version
+    from time_gate import compute_conditions_key
+
+    cfg = _load_config(task_key)
+    tdir = _task_dir(task_key)
+    old_state = str(cfg.get("task_state") or "ACTIVE").upper()
+    terminal_states = {"STOPPED", "PURCHASED", "CANCELLED"}
+    if not force and old_state in terminal_states and new_state in ("PAUSED", "ACTIVE"):
+        raise ValueError(
+            f"Cannot transition task {task_key!r} from terminal state {old_state} to {new_state} without --force"
+        )
+    cfg["task_state"] = new_state
+    ckey = compute_conditions_key(cfg)
+    cfg["conditions_key"] = ckey
+
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        record_config_version(conn, task_key=task_key, conditions_key=ckey, config=cfg, reason=reason)
+    finally:
+        conn.close()
+    cfg_path = _save_config(task_key, cfg)
+
+    return {
+        "task_key": task_key,
+        "old_state": old_state,
+        "new_state": new_state,
+        "conditions_key": ckey,
+        "config_path": str(cfg_path),
+        "reason": reason,
+        "ledger_preserved": True,
+    }
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    res = _set_task_state(args.task_key, "PAUSED", str(args.reason or "USER_PAUSED"), force=bool(getattr(args, "force", False)))
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    res = _set_task_state(args.task_key, "ACTIVE", str(args.reason or "USER_RESUMED"), force=bool(getattr(args, "force", False)))
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_stop(args: argparse.Namespace) -> int:
+    res = _set_task_state(args.task_key, "STOPPED", str(args.reason or "USER_STOPPED"), force=True)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_gate(args: argparse.Namespace) -> int:
+    from ledger_db import connect_db, get_last_run_utc, get_sent_reminder_thresholds
+    from time_gate import evaluate_schedule_gate, resolve_anchor
+
+    cfg = _load_config(args.task_key)
+    now_utc = _parse_now(args.now)
+    tdir = _task_dir(args.task_key)
+    anchor_date, _ = resolve_anchor(cfg)
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        sent = get_sent_reminder_thresholds(conn, args.task_key, anchor_date.isoformat())
+        last_run_utc = get_last_run_utc(conn, args.task_key, scheduled_only=True)
+    finally:
+        conn.close()
+    res = evaluate_schedule_gate(
+        cfg,
+        now_utc,
+        sent_thresholds=sent,
+        manual=bool(args.manual),
+        slot_minutes=args.slot_minutes,
+        last_run_utc=last_run_utc,
+    )
+    # Section 03/11: auto-lock task_state=STOPPED on expiry/stop_at and emit first_stop_notice once (skipped on --dry-run)
+    if res.get("decision") == "STOPPED":
+        cur_state = str(cfg.get("task_state") or "ACTIVE").upper()
+        if cur_state not in ("STOPPED", "CANCELLED", "PURCHASED"):
+            if not getattr(args, "dry_run", False):
+                _set_task_state(args.task_key, "STOPPED", f"AUTO_STOPPED:{res.get('reason')}", force=True)
+            res["first_stop_notice"] = True
+            if getattr(args, "dry_run", False):
+                res["dry_run"] = True
+        else:
+            res["first_stop_notice"] = False
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_fx(args: argparse.Namespace) -> int:
+    from fx_engine import FxRate, cny_identity_rate, fetch_live_fx
+    from ledger_db import connect_db, load_fx_snapshot, save_fx_snapshot
+
+    _validate_run_id(args.run_id)
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    ev_dir = tdir / "evidence" / args.run_id / "fx"
+
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        existing_snap = load_fx_snapshot(conn, args.run_id)
+        if args.offline_json:
+            raw = json.loads(Path(args.offline_json).read_text(encoding="utf-8"))
+            snapshot: dict[str, FxRate] = dict(existing_snap)
+            snapshot.setdefault("CNY", cny_identity_rate())
+            for k, v in raw.items():
+                snapshot[k.upper()] = FxRate(**v)
+            errors: list[str] = []
+        else:
+            force_refresh = bool(getattr(args, "force_refresh", False))
+            ccys = list((cfg.get("fx") or {}).get("prefetch") or ["HKD", "USD", "EUR"])
+            disp_c_cfg = str(cfg.get("display_currency") or "").strip().upper()
+            if disp_c_cfg and disp_c_cfg != "CNY":
+                ccys.append(disp_c_cfg)
+            if args.currencies:
+                ccys.extend([c.strip().upper() for c in args.currencies.split(",") if c.strip()])
+            wanted = {c.strip().upper() for c in ccys if c and c.strip()} | {"CNY"}
+            if force_refresh or not existing_snap:
+                snapshot, errors = fetch_live_fx(sorted(wanted), evidence_dir=ev_dir)
+            else:
+                missing_ccys = sorted(wanted - set(existing_snap.keys()))
+                snapshot = dict(existing_snap)
+                errors = []
+                if missing_ccys:
+                    supp_dir = ev_dir / "supplement" if ev_dir.exists() else ev_dir
+                    fetched, errors = fetch_live_fx(missing_ccys, evidence_dir=supp_dir)
+                    for k, v in fetched.items():
+                        if k not in snapshot:
+                            snapshot[k] = v
+
+        save_fx_snapshot(conn, args.run_id, snapshot)
+    finally:
+        conn.close()
+
+    print(
+        json.dumps(
+            {
+                "run_id": args.run_id,
+                "currencies": {k: v.to_dict() for k, v in snapshot.items()},
+                "errors": errors,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_plan_coverage(args: argparse.Namespace) -> int:
+    from datetime import timedelta, timezone
+
+    from ledger_db import connect_db
+    from ranking_engine import plan_coverage_units
+    from time_gate import _zone
+
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    now_utc = _parse_now(getattr(args, "now", None))
+    all_units, mandatory_units = _build_coverage_units_from_config(cfg)
+
+    completed: set[str] = set()
+    effective_cycle_id, is_auto_day = _resolve_active_cycle_id(cfg, now_utc, explicit_cycle_id=args.cycle_id)
+    sched_tz = str((cfg.get("schedule") or {}).get("tz") or "Asia/Shanghai")
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        if not is_auto_day:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT ca.unit_key
+                FROM coverage_anomalies ca
+                JOIN run_summary rs ON rs.run_id = ca.run_id
+                WHERE rs.task_key = ? AND ca.cycle_id = ? AND ca.planned = 1
+                  AND ca.status IN ('PRICED','NO_FARE','OK')
+                """,
+                (args.task_key, effective_cycle_id),
+            ).fetchall()
+            completed = {str(r["unit_key"]) for r in rows}
+        else:
+            # Strict local calendar day window in schedule.tz (never collides with yesterday's 08:02 finish!)
+            local_now = now_utc.astimezone(_zone(sched_tz))
+            day_start_utc = local_now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat(timespec="seconds")
+            day_end_utc = (local_now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).astimezone(timezone.utc).isoformat(timespec="seconds")
+            rows = conn.execute(
+                """
+                SELECT DISTINCT ca.unit_key
+                FROM coverage_anomalies ca
+                JOIN run_summary rs ON rs.run_id = ca.run_id
+                WHERE rs.task_key = ? AND ca.planned = 1
+                  AND ca.status IN ('PRICED','NO_FARE','OK')
+                  AND (ca.cycle_id = ? OR (COALESCE(ca.cycle_id, '') = '' AND rs.run_utc >= ? AND rs.run_utc < ?))
+                """,
+                (args.task_key, effective_cycle_id, day_start_utc, day_end_utc),
+            ).fetchall()
+            completed = {str(r["unit_key"]) for r in rows}
+    finally:
+        conn.close()
+
+    plan = plan_coverage_units(
+        all_units,
+        completed,
+        mandatory_units,
+        remaining_runs_including_current=int(args.remaining_runs),
+        coverage_mode=str(cfg.get("coverage_mode") or "SMART"),
+    )
+    plan["cycle_id"] = effective_cycle_id
+    print(json.dumps(plan, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_ingest(args: argparse.Namespace) -> int:
+    from decimal import Decimal
+
+    from fx_engine import cny_identity_rate
+    from ledger_db import (
+        compute_history_analytics,
+        connect_db,
+        evaluate_price_triggers,
+        get_sent_reminder_thresholds,
+        load_completed_units_for_run,
+        load_fx_snapshot,
+        record_run_atomic,
+        save_fx_snapshot,
+    )
+    from ranking_engine import (
+        compose_open_jaw_itineraries,
+        effective_basis_cny_exact,
+        evaluate_itinerary,
+        itinerary_flight_set_key,
+        rank_itineraries,
+        rank_specialty_lists,
+        resolve_display_currency,
+    )
+    from time_gate import _zone, compute_conditions_key, evaluate_alert_threshold, normalize_search_mode, resolve_anchor
+
+    _validate_run_id(args.run_id)
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    # Portable workspace_dir fallback if monitor directory was moved
+    ws_raw = str(cfg.get("workspace_dir") or "").strip()
+    if not ws_raw or not Path(ws_raw).exists():
+        cfg = dict(cfg)
+        cfg["workspace_dir"] = str(tdir).replace("\\", "/")
+    payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    eff_search_mode = _resolve_search_mode(args, cfg, payload)
+    if cfg.get("search_mode") != eff_search_mode:
+        cfg = dict(cfg)
+        cfg["search_mode"] = eff_search_mode
+    now_utc = _parse_now(payload.get("run_utc") or args.now)
+    run_utc = now_utc.isoformat(timespec="seconds")
+    bj_str = now_utc.astimezone(_zone("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
+
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        fx_snap = load_fx_snapshot(conn, args.run_id)
+        if "CNY" not in fx_snap:
+            fx_snap["CNY"] = cny_identity_rate(run_utc)
+            save_fx_snapshot(conn, args.run_id, fx_snap)
+
+        raw_itineraries = list(payload.get("itineraries") or [])
+        already_composed = bool(raw_itineraries and isinstance(payload.get("query"), dict) and payload["query"].get("open_jaw"))
+        if payload.get("outbound_oneways") and payload.get("inbound_oneways") and not already_composed:
+            existing_ids = {str(it.get("itinerary_id") or "").strip() for it in raw_itineraries if it.get("itinerary_id")}
+            for comp in compose_open_jaw_itineraries(
+                list(payload.get("outbound_oneways") or []),
+                list(payload.get("inbound_oneways") or []),
+                max_pairs=int(payload.get("max_openjaw_pairs") or 80),
+            ):
+                cid = str(comp.get("itinerary_id") or "").strip()
+                if cid and cid in existing_ids:
+                    continue
+                if cid:
+                    existing_ids.add(cid)
+                raw_itineraries.append(comp)
+        partial_retry = bool(getattr(args, "partial_retry", False) or payload.get("partial_retry", False))
+        if partial_retry:
+            # Preserve ALL prior attempt's non-overlapping eligible quotes (main TOP10 + specialty TOP5 + non-top L3/direct quotes!)
+            # using quote-identity dedup (itinerary_id, seller_summary, fare_class) so alternate sellers on same flight are never dropped.
+            def _raw_quote_sig(it_obj: dict[str, Any]) -> tuple[str, str, str, str]:
+                tks_o = it_obj.get("tickets") or []
+                iid_o = str(it_obj.get("itinerary_id") or "").strip()
+                sell_o = " + ".join(str(t.get("seller") or "UNKNOWN") for t in tks_o)
+                fc_o = " + ".join(str(t.get("fare_class") or "STD") for t in tks_o)
+                bag_o = " + ".join(str(t.get("baggage_summary") or "") for t in tks_o)
+                return (iid_o, sell_o, fc_o, bag_o)
+
+            incoming_sigs: set[tuple[str, str, str, str]] = set()
+            incoming_fkey_sigs: set[tuple[str, str, str, str]] = set()
+            incoming_id_sellers: dict[str, set[str]] = {}
+            for it_in in raw_itineraries:
+                sig = _raw_quote_sig(it_in)
+                incoming_sigs.add(sig)
+                fkey_in = itinerary_flight_set_key(it_in)
+                if fkey_in:
+                    incoming_fkey_sigs.add((fkey_in, sig[1], sig[2], sig[3]))
+                if sig[0]:
+                    incoming_id_sellers.setdefault(sig[0], set()).add(sig[1])
+
+            seen_restored_sigs: set[tuple[str, str, str, str]] = set()
+            seen_restored_fkeys: set[tuple[str, str, str, str]] = set()
+            seen_restored_iids: set[str] = set()
+
+            # 1. Restore all eligible candidate_quotes with raw_itinerary_json (captures non-top L3/Direct/Checked-Bag variants!)
+            prev_cqs = conn.execute(
+                """
+                SELECT itinerary_id, flight_set_key, seller_summary, fare_class, coverage_unit, raw_itinerary_json
+                FROM candidate_quotes
+                WHERE run_id = ? AND eligible = 1 AND COALESCE(raw_itinerary_json, '') != ''
+                ORDER BY in_ranked_top DESC,
+                         CASE WHEN effective_tier = 'BOOKING_CHECKED' THEN 0 ELSE 1 END ASC,
+                         CAST(COALESCE(ticket_total_cny, '9999999') AS REAL) ASC
+                """,
+                (args.run_id,),
+            ).fetchall()
+            for cq in prev_cqs:
+                cq_iid = str(cq["itinerary_id"])
+                cq_fkey = str(cq["flight_set_key"] or "")
+                cq_sell = str(cq["seller_summary"] or "")
+                cq_fc = str(cq["fare_class"] or "")
+                try:
+                    restored = json.loads(str(cq["raw_itinerary_json"]))
+                except Exception:
+                    continue
+                if not (isinstance(restored, dict) and restored.get("legs") and restored.get("tickets")):
+                    continue
+                cq_bag = " + ".join(str(t.get("baggage_summary") or "") for t in (restored.get("tickets") or []))
+                cq_sig = (cq_iid, cq_sell, cq_fc, cq_bag)
+                cq_fkey_sig = (cq_fkey, cq_sell, cq_fc, cq_bag)
+                if cq_sig in incoming_sigs or cq_sig in seen_restored_sigs:
+                    continue
+                if cq_fkey and (cq_fkey_sig in incoming_fkey_sigs or cq_fkey_sig in seen_restored_fkeys):
+                    continue
+                # If incoming explicitly replaced this exact itinerary_id (same seller or single-ID update), skip stale copy
+                if cq_iid in incoming_id_sellers and (cq_sell in incoming_id_sellers[cq_iid] or len(incoming_id_sellers[cq_iid]) == 1):
+                    continue
+                if not restored.get("itinerary_id"):
+                    restored["itinerary_id"] = cq_iid
+                if not restored.get("coverage_unit") and cq["coverage_unit"]:
+                    restored["coverage_unit"] = str(cq["coverage_unit"])
+                raw_itineraries.append(restored)
+                seen_restored_sigs.add(cq_sig)
+                if cq_fkey:
+                    seen_restored_fkeys.add(cq_fkey_sig)
+                seen_restored_iids.add(cq_iid)
+
+            # 2. Fallback to top_history for any legacy DB rows lacking candidate_quotes.raw_itinerary_json
+            prev_rs = conn.execute("SELECT rank_mode FROM run_summary WHERE run_id = ?", (args.run_id,)).fetchone()
+            prev_rm = str(prev_rs["rank_mode"]) if (prev_rs and prev_rs["rank_mode"]) else str(cfg.get("rank_mode") or "ITINERARY_TOP10").upper()
+            prev_tops = conn.execute(
+                """
+                SELECT * FROM top_history
+                WHERE run_id = ?
+                ORDER BY CASE WHEN rank_mode = ? THEN 0 ELSE 1 END ASC, rank_num ASC
+                """,
+                (args.run_id, prev_rm),
+            ).fetchall()
+            cq_cov_rows = conn.execute(
+                "SELECT itinerary_id, coverage_unit FROM candidate_quotes WHERE run_id = ? AND COALESCE(coverage_unit, '') != ''",
+                (args.run_id,),
+            ).fetchall()
+            cov_by_iid = {str(r["itinerary_id"]): str(r["coverage_unit"]) for r in cq_cov_rows}
+            for pt in prev_tops:
+                pt_iid = str(pt["itinerary_id"])
+                pt_fkey = str(pt["flight_set_key"] or "")
+                pt_sell = str(pt["seller_summary"] or "")
+                pt_tks = json.loads(pt["tickets_json"] or "[]")
+                pt_fc = " + ".join(str(t.get("fare_class") or "STD") for t in pt_tks)
+                pt_bag = " + ".join(str(t.get("baggage_summary") or "") for t in pt_tks)
+                pt_sig = (pt_iid, pt_sell, pt_fc, pt_bag)
+                pt_fkey_sig = (pt_fkey, pt_sell, pt_fc, pt_bag)
+                if pt_sig in incoming_sigs or pt_sig in seen_restored_sigs or pt_iid in seen_restored_iids:
+                    continue
+                if pt_fkey and (pt_fkey_sig in incoming_fkey_sigs or pt_fkey_sig in seen_restored_fkeys):
+                    continue
+                if pt_iid in incoming_id_sellers and (pt_sell in incoming_id_sellers[pt_iid] or len(incoming_id_sellers[pt_iid]) == 1):
+                    continue
+                seen_restored_sigs.add(pt_sig)
+                if pt_fkey:
+                    seen_restored_fkeys.add(pt_fkey_sig)
+                seen_restored_iids.add(pt_iid)
+                raw_json_s = (pt["raw_itinerary_json"] if "raw_itinerary_json" in pt.keys() else "") or ""
+                if raw_json_s:
+                    try:
+                        restored = json.loads(raw_json_s)
+                        if isinstance(restored, dict) and restored.get("legs") and restored.get("tickets"):
+                            if not restored.get("itinerary_id"):
+                                restored["itinerary_id"] = pt_iid
+                            raw_itineraries.append(restored)
+                            continue
+                    except Exception:
+                        pass
+                raw_itineraries.append(
+                    {
+                        "itinerary_id": pt["itinerary_id"],
+                        "coverage_unit": cov_by_iid.get(str(pt["itinerary_id"]), ""),
+                        "purchase_structure": pt["purchase_structure"],
+                        "is_optional_stopover": bool(pt["is_optional_stopover"]),
+                        "playable_minutes": pt["playable_minutes"],
+                        "risk_score": pt["risk_score"],
+                        "visa_status": "OK",
+                        "visa_note": (pt["visa_note"] if "visa_note" in pt.keys() else "") or "",
+                        "legs": json.loads(pt["legs_json"] or "[]"),
+                        "tickets": pt_tks,
+                    }
+                )
+
+        evaluated = [
+            evaluate_itinerary(
+                it,
+                cfg,
+                fx_snap,
+                require_booking_evidence=not bool(args.allow_missing_evidence),
+            )
+            for it in raw_itineraries
+        ]
+        ranked, evaluated = rank_itineraries(evaluated, cfg)
+        specialty_rankings = rank_specialty_lists(evaluated, cfg, top_n=5)
+
+        anchor_date, anchor_tz = resolve_anchor(cfg)
+        days_rem = (anchor_date - now_utc.astimezone(_zone(anchor_tz)).date()).days
+        # Always compute fresh conditions_key from active config (never trust stale stored value)
+        ckey = compute_conditions_key(cfg)
+        price_basis = str(cfg.get("price_basis") or "TICKET_TOTAL").upper()
+        rank_mode = str(cfg.get("rank_mode") or "ITINERARY_TOP10").upper()
+        is_manual = bool(payload.get("is_manual", "_MANUAL_" in args.run_id))
+
+        cov_records = list(payload.get("coverage") or [])
+        # Merge persisted completed planned units from prior attempt of same run_id before computing MoM analytics
+        prior_completed = load_completed_units_for_run(conn, args.run_id)
+        cur_completed_units = set(prior_completed)
+        for c in cov_records:
+            if int(c.get("planned", 1)) == 1 and str(c.get("status") or "").upper() in ("PRICED", "NO_FARE", "OK"):
+                uk = str(
+                    c.get("unit_key")
+                    or f"{c.get('source','')}|{c.get('purchase_structure','')}|{c.get('dep_iata','')}|{c.get('dest_scope','')}|{c.get('date_cond','')}"
+                )
+                cur_completed_units.add(uk)
+        cur_low = (
+            Decimal(effective_basis_cny_exact(ranked[0], price_basis) or ranked[0]["ticket_total_cny_exact"])
+            if ranked
+            else None
+        )
+
+        analytics = compute_history_analytics(
+            conn,
+            run_id=args.run_id,
+            run_utc=run_utc,
+            conditions_key=ckey,
+            price_basis=price_basis,
+            is_manual=is_manual,
+            current_lowest_cny=cur_low,
+            current_completed_units=cur_completed_units,
+            current_ranked=ranked,
+            current_evaluated=evaluated,
+            current_fx=fx_snap,
+            specialty_rankings=specialty_rankings,
+        )
+
+        # Compute due reminders directly (independent of slot/expiry boundary crossings) and commit atomically
+        reminders_to_record: list[dict[str, Any]] = []
+        mode = str(cfg.get("mode") or "MONITOR").upper()
+        if mode == "MONITOR":
+            alerts_cfg = cfg.get("alerts") or {}
+            raw_days = alerts_cfg.get("days")
+            thresholds = [int(x) for x in ([45, 30, 25] if raw_days is None else raw_days)]
+            late_policy = str(alerts_cfg.get("late") or "MOST_URGENT_ONLY")
+            sent_before = get_sent_reminder_thresholds(conn, args.task_key, anchor_date.isoformat())
+            due_t, skipped_ts = evaluate_alert_threshold(days_rem, thresholds, sent_before, late_policy=late_policy)
+            for skipped_t in skipped_ts:
+                reminders_to_record.append(
+                    {
+                        "anchor_date": anchor_date.isoformat(),
+                        "threshold": int(skipped_t),
+                        "reason": f"SKIPPED_WHEN_D={days_rem}",
+                        "status": "SKIPPED_BY_LATER_THRESHOLD",
+                        "planned_utc": run_utc,
+                    }
+                )
+            if due_t is not None:
+                reminders_to_record.append(
+                    {
+                        "anchor_date": anchor_date.isoformat(),
+                        "threshold": int(due_t),
+                        "reason": f"ENTERED_D<={due_t}_AT_D={days_rem}",
+                        "status": "SENT",
+                        "planned_utc": run_utc,
+                        "sent_utc": run_utc,
+                        "delivery_ref": args.run_id,
+                    }
+                )
+
+        analytics["price_trigger_hits"] = evaluate_price_triggers(cfg, cur_low)
+        analytics["search_mode"] = eff_search_mode
+        if isinstance(payload.get("mode_comparison"), dict):
+            analytics["mode_comparison"] = payload["mode_comparison"]
+        if isinstance(payload.get("upstream_drift_alerts"), list) and payload["upstream_drift_alerts"]:
+            analytics["upstream_drift_alerts"] = payload["upstream_drift_alerts"]
+        if isinstance(payload.get("price_insights"), dict):
+            analytics["price_insights"] = payload["price_insights"]
+        cal_pts_in = payload.get("calendar_points")
+        if isinstance(cal_pts_in, list) and cal_pts_in and cur_low is not None:
+            from search_engine import compute_flex_date_savings
+            target_ds = _extract_target_dep_dates(cfg)
+            fx_rates_simple = {k: v.rate_to_cny for k, v in fx_snap.items()}
+            flex_sav = compute_flex_date_savings(
+                target_dates=target_ds, current_lowest_cny=cur_low, calendar_points=cal_pts_in,
+                fx_to_cny=fx_rates_simple, require_return=(len(cfg.get("legs") or []) >= 2),
+            )
+            if flex_sav:
+                analytics["flex_date_savings"] = flex_sav
+
+        l1_srcs = set((cfg.get("sources") or {}).get("l1_primary") or ["Google_Flights", "Trip.com"])
+        summary = record_run_atomic(
+            conn,
+            run_id=args.run_id,
+            task_key=args.task_key,
+            is_manual=is_manual,
+            run_utc=run_utc,
+            beijing_time=bj_str,
+            days_remaining=days_rem,
+            conditions_key=ckey,
+            price_basis=price_basis,
+            rank_mode=rank_mode,
+            ranked=ranked,
+            evaluated=evaluated,
+            coverage_records=cov_records,
+            extra_unranked_flights=list(payload.get("unranked_flights") or []),
+            analytics=analytics,
+            notes=str(payload.get("notes") or ""),
+            l1_sources=l1_srcs,
+            anchor_date=anchor_date.isoformat(),
+            reminders_to_record=reminders_to_record,
+            specialty_rankings=specialty_rankings,
+            search_archive_records=list(payload.get("raw_search_records") or []),
+            fx_snap=fx_snap,
+        )
+        eff_lang = _resolve_lang(args, cfg)
+        eff_disp_ccy, _, _ = resolve_display_currency(_resolve_display_currency(args, cfg), fx_snap)
+        out_payload: dict[str, Any] = {
+            "summary": summary,
+            "analytics": analytics,
+            "ranked_count": len(ranked),
+            "specialty_counts": {k: len(v) for k, v in specialty_rankings.items()},
+            "price_trigger_hits": analytics["price_trigger_hits"],
+            "display_currency": eff_disp_ccy,
+            "search_mode": eff_search_mode,
+        }
+        exit_code = 0
+        if getattr(args, "export_excel", False):
+            from excel_exporter import export_and_verify_excel
+
+            ex_res = export_and_verify_excel(
+                conn,
+                task_key=args.task_key,
+                route_label=str(cfg.get("route_label") or args.task_key),
+                exports_dir=tdir / "exports",
+                run_id=args.run_id,
+                keep_latest=getattr(args, "keep_latest", None),
+                lang=eff_lang,
+                display_currency=eff_disp_ccy,
+            )
+            out_payload["excel"] = ex_res
+            if not ex_res.get("verified"):
+                exit_code = 2
+        if getattr(args, "export_html", False):
+            from html_exporter import export_interactive_html
+
+            rs_cur = conn.execute("SELECT * FROM run_summary WHERE run_id = ?", (args.run_id,)).fetchone()
+            adv_cur = _compute_buy_advice_for_run(conn, task_key=args.task_key, rs=rs_cur, analytics=analytics) if rs_cur else None
+            out_payload["html"] = export_interactive_html(
+                conn,
+                task_key=args.task_key,
+                route_label=str(cfg.get("route_label") or args.task_key),
+                exports_dir=tdir / "exports",
+                run_id=args.run_id,
+                keep_latest=getattr(args, "keep_latest", None),
+                lang=eff_lang,
+                advice=adv_cur,
+                display_currency=eff_disp_ccy,
+            )
+        if getattr(args, "export_ics", False) and ranked:
+            from ics_exporter import export_itinerary_ics_from_ledger
+
+            ics_p = tdir / "exports" / f"{args.task_key}_top1.ics"
+            out_payload["ics"] = export_itinerary_ics_from_ledger(
+                conn,
+                task_key=args.task_key,
+                route_label=str(cfg.get("route_label") or args.task_key),
+                output_path=ics_p,
+                run_id=args.run_id,
+                lang=eff_lang,
+            )
+        if getattr(args, "render_brief", False):
+            brief_txt = _render_brief_from_conn(
+                conn,
+                cfg=cfg,
+                task_key=args.task_key,
+                run_id=args.run_id,
+                exports_dir=tdir / "exports",
+                lang=eff_lang,
+                display_currency=eff_disp_ccy,
+            )
+            if isinstance(out_payload.get("html"), dict) and out_payload["html"].get("html_path"):
+                hp = Path(out_payload["html"]["html_path"])
+                h_lbl = "Interactive HTML" if eff_lang == "en" else "交互看板"
+                brief_txt += f"\n{h_lbl}  [{hp.name}]({hp.resolve().as_uri()}) | [File Preview](sidecar://file-preview/viewer/?auto_open=false)"
+            if isinstance(out_payload.get("ics"), dict) and out_payload["ics"].get("ics_path"):
+                ip = Path(out_payload["ics"]["ics_path"])
+                i_lbl = "Calendar (.ics)" if eff_lang == "en" else "日历导出(.ics)"
+                brief_txt += f"\n{i_lbl}  [{ip.name}]({ip.resolve().as_uri()})"
+            out_payload["brief"] = brief_txt
+    finally:
+        conn.close()
+
+    print(json.dumps(out_payload, ensure_ascii=False, indent=2))
+    return exit_code
+
+
+def _resolve_display_currency(args: Any, cfg: dict[str, Any] | None = None) -> str:
+    if isinstance(args, str):
+        cli_c = args.strip().upper()
+    elif isinstance(args, dict):
+        cli_c = str(args.get("display_currency") or "").strip().upper()
+    else:
+        cli_c = str(getattr(args, "display_currency", None) or "").strip().upper()
+    if cli_c:
+        return cli_c
+    if isinstance(cfg, dict):
+        cfg_c = str(cfg.get("display_currency") or "").strip().upper()
+        if cfg_c:
+            return cfg_c
+    return "CNY"
+
+
+def _resolve_search_mode(
+    args: Any,
+    cfg: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
+) -> str:
+    from time_gate import normalize_search_mode
+
+    raw_cli = (
+        args.strip()
+        if isinstance(args, str)
+        else (args.get("search_mode") if isinstance(args, dict) else getattr(args, "search_mode", None))
+    )
+    if raw_cli:
+        return normalize_search_mode(raw_cli)
+    if isinstance(payload, dict):
+        p_mode = payload.get("search_mode") or (
+            (payload.get("query") or {}).get("search_mode") if isinstance(payload.get("query"), dict) else None
+        )
+        if p_mode:
+            return normalize_search_mode(p_mode)
+    if isinstance(cfg, dict) and cfg.get("search_mode"):
+        return normalize_search_mode(cfg.get("search_mode"))
+    return "hybrid"
+
+
+def _format_search_mode_label(mode: str, is_en: bool) -> str:
+    from time_gate import normalize_search_mode
+
+    nm = normalize_search_mode(mode)
+    if is_en:
+        return {
+            "hybrid": "Hybrid (Rule B)",
+            "browser_only": "Browser-Only Fallback (Rule A)",
+            "dual_compare": "Dual-Compare (Rule A + B)",
+        }[nm]
+    return {
+        "hybrid": "混合模式(规则B)",
+        "browser_only": "纯浏览器兜底(规则A)",
+        "dual_compare": "双模式对照(规则A+B)",
+    }[nm]
+
+
+def cmd_export_ics(args: argparse.Namespace) -> int:
+    from ics_exporter import export_itinerary_ics_from_ledger, sanitize_filename_token
+    from ledger_db import connect_db
+
+    if args.run_id:
+        _validate_run_id(args.run_id)
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    route_label = str(cfg.get("route_label") or args.task_key)
+    eff_lang = _resolve_lang(args, cfg)
+    safe_tk = sanitize_filename_token(args.task_key, "flight")
+    safe_iid = sanitize_filename_token(args.itinerary_id or "top1", "top1")
+    out_p = Path(args.output).resolve() if getattr(args, "output", None) else (
+        tdir / "exports" / f"{safe_tk}_{safe_iid}.ics"
+    )
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        res = export_itinerary_ics_from_ledger(
+            conn,
+            task_key=args.task_key,
+            route_label=route_label,
+            output_path=out_p,
+            itinerary_id=getattr(args, "itinerary_id", None),
+            run_id=args.run_id,
+            lang=eff_lang,
+        )
+    finally:
+        conn.close()
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_compose_diy3(args: argparse.Namespace) -> int:
+    from ranking_engine import compose_smart_diy3
+
+    raw = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    out_ows = list(raw.get("outbound_oneways") or raw.get("longhaul_outbounds") or [])
+    in_ows = list(raw.get("inbound_oneways") or raw.get("longhaul_inbounds") or [])
+    hops = list(raw.get("regional_hops") or raw.get("lcc_hops") or [])
+    res = compose_smart_diy3(
+        out_ows,
+        in_ows,
+        hops,
+        max_diy3_pairs=int(args.max_pairs),
+        max_total_cny=float(args.max_total_cny) if args.max_total_cny is not None else None,
+    )
+    out_obj = {"composed_count": len(res), "itineraries": res}
+    if args.output:
+        op = Path(args.output)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        op.write_text(json.dumps(out_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(out_obj, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_watch_upstream(args: argparse.Namespace) -> int:
+    from search_engine import watch_upstream_interfaces
+
+    base_p = Path(args.baseline).resolve() if getattr(args, "baseline", None) else (ASSETS_DIR / "upstream_baseline.json")
+    res = watch_upstream_interfaces(
+        baseline_path=base_p,
+        check_github=bool(getattr(args, "check_github", False)),
+        timeout=float(getattr(args, "timeout", 12.0)),
+    )
+    if getattr(args, "save_baseline", None):
+        save_p = Path(args.save_baseline)
+        save_p.parent.mkdir(parents=True, exist_ok=True)
+        prev_snap: dict[str, Any] = {}
+        if save_p.is_file():
+            try:
+                prev_snap = json.loads(save_p.read_text(encoding="utf-8"))
+            except Exception:
+                prev_snap = {}
+        k_chk = (res.get("checks") or {}).get("kiwi_mcp") or {}
+        w_chk = (res.get("checks") or {}).get("wizzair") or {}
+        eco_chk = (res.get("checks") or {}).get("ecosystem") or {}
+        kiwi_snap = (
+            {"schema_sha256": k_chk.get("schema_sha256") or "", "properties": k_chk.get("properties") or []}
+            if (k_chk.get("status") == "OK" and k_chk.get("properties"))
+            else (prev_snap.get("kiwi") or {"schema_sha256": "", "properties": []})
+        )
+        wizz_snap = (
+            {"version": w_chk.get("live_version") or w_chk.get("default_version") or ""}
+            if w_chk.get("status") == "OK"
+            else (prev_snap.get("wizzair") or {"version": ""})
+        )
+        eco_snap = dict(prev_snap.get("ecosystem") or {})
+        for k, v in eco_chk.items():
+            if isinstance(v, dict) and v.get("latest_sha"):
+                eco_snap[k] = {"repo": v.get("repo"), "latest_sha": v.get("latest_sha"), "commit_date": v.get("commit_date")}
+        snap = {
+            "updated_utc": res["checked_at_utc"],
+            "kiwi": kiwi_snap,
+            "wizzair": wizz_snap,
+            "ecosystem": eco_snap,
+        }
+        save_p.write_text(json.dumps(snap, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        res["baseline_saved"] = str(save_p)
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_upstream_sidecar_template(args: argparse.Namespace) -> int:
+    cron = str(getattr(args, "cron", None) or "CRON_TZ=Asia/Shanghai 0 9 * * 1")
+    prompt = (
+        f"按 {PROJECT_ROOT.as_posix()}/.agents/skills/flight-monitor/SKILL.md 运行只读上游接口监控："
+        f"执行 .\\fcli.ps1 watch-upstream --check-github（或 ./fcli.sh watch-upstream --check-github）。"
+        f"若 upstream_changed == false 则简短记录无变更并退出；"
+        f"若 upstream_changed == true（检测到 Google Flights 参考库 / Kiwi MCP Schema / Ryanair / Wizz Air 更新），"
+        f"请立即把 notification_zh 变更摘要发给用户并明确询问“是否确认让我根据上述变更更新代码并跑回归测试”，"
+        f"在得到用户明确确认前严禁自行修改任何代码或推送 GitHub！"
+    )
+    tpl = {
+        "builtin": "schedule",
+        "state": "DISABLED",
+        "args": [cron, "agentapi", "new-conversation", "--", prompt],
+        "restart_policy": "always",
+        "display_name": "机票接口上游监控 · Google Flights / Kiwi / LCC",
+        "description": f"每周按 {cron} 只读检查上游机票接口与开源生态变更，发现更新主动通知用户确认后再改动（默认 DISABLED）。",
+        "agent_permissions": {
+            "workspace_uris": [PROJECT_ROOT.resolve().as_uri()],
+            "access_grants": [
+                "command(./fcli.ps1)",
+                "command(./fcli.sh)",
+                "command(.venv/Scripts/python.exe)",
+                "command(.venv/bin/python)",
+                "command(uv run python)",
+            ],
+        },
+        "_note": "Sidecar MUST remain DISABLED until explicitly enabled by the user via the Automations UI card.",
+    }
+    print(json.dumps(tpl, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_export_html(args: argparse.Namespace) -> int:
+    from html_exporter import export_interactive_html
+    from ledger_db import connect_db
+
+    if args.run_id:
+        _validate_run_id(args.run_id)
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    route_label = str(cfg.get("route_label") or args.task_key)
+    eff_lang = _resolve_lang(args, cfg)
+    eff_disp_ccy = _resolve_display_currency(args, cfg)
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        if args.run_id:
+            rs = conn.execute("SELECT * FROM run_summary WHERE run_id = ?", (args.run_id,)).fetchone()
+        else:
+            rs = conn.execute(
+                "SELECT * FROM run_summary WHERE task_key = ? ORDER BY run_utc DESC LIMIT 1", (args.task_key,)
+            ).fetchone()
+        adv = _compute_buy_advice_for_run(conn, task_key=args.task_key, rs=rs, analytics=json.loads(rs["analytics_json"] or "{}")) if rs else None
+        res = export_interactive_html(
+            conn,
+            task_key=args.task_key,
+            route_label=route_label,
+            exports_dir=tdir / "exports",
+            run_id=args.run_id,
+            keep_latest=getattr(args, "keep_latest", None),
+            lang=eff_lang,
+            advice=adv,
+            display_currency=eff_disp_ccy,
+        )
+    finally:
+        conn.close()
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_export_excel(args: argparse.Namespace) -> int:
+    from excel_exporter import export_and_verify_excel
+    from ledger_db import connect_db
+
+    if args.run_id:
+        _validate_run_id(args.run_id)
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    route_label = str(cfg.get("route_label") or args.task_key)
+    eff_lang = _resolve_lang(args, cfg)
+    eff_disp_ccy = _resolve_display_currency(args, cfg)
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        res = export_and_verify_excel(
+            conn,
+            task_key=args.task_key,
+            route_label=route_label,
+            exports_dir=tdir / "exports",
+            run_id=args.run_id,
+            keep_latest=getattr(args, "keep_latest", None),
+            lang=eff_lang,
+            display_currency=eff_disp_ccy,
+        )
+    finally:
+        conn.close()
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res["verified"] else 2
+
+
+def cmd_record_sync(args: argparse.Namespace) -> int:
+    from ledger_db import connect_db, update_cloud_sync_status
+
+    _validate_run_id(args.run_id)
+    _load_config(args.task_key)  # verify task exists
+    tdir = _task_dir(args.task_key)
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        update_cloud_sync_status(conn, task_key=args.task_key, run_id=args.run_id, status=args.status)
+    finally:
+        conn.close()
+    print(json.dumps({"task_key": args.task_key, "run_id": args.run_id, "cloud_sync_status": args.status.upper()}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    from time_gate import compute_conditions_key
+
+    if args.task_key:
+        keys = [_validate_task_key(args.task_key)]
+    else:
+        keys = sorted(p.name for p in MONITORS_DIR.iterdir() if p.is_dir() and (p / "config.yaml").is_file()) if MONITORS_DIR.exists() else []
+    items: list[dict[str, Any]] = []
+    connect_db_fn = None
+    for tk in keys:
+        cfg = _load_config(tk)
+        tdir = _task_dir(tk)
+        entry: dict[str, Any] = {
+            "task_key": tk,
+            "route_label": cfg.get("route_label") or tk,
+            "task_state": cfg.get("task_state") or "ACTIVE",
+            "mode": cfg.get("mode") or "MONITOR",
+            "visa_policy": cfg.get("visa_policy") or "ANNOTATE_ONLY",
+            "price_basis": cfg.get("price_basis") or "TICKET_TOTAL",
+            "conditions_key": compute_conditions_key(cfg),
+            "anchor_date": (cfg.get("schedule") or {}).get("anchor_date"),
+        }
+        db_p = tdir / "ledger.sqlite"
+        if db_p.is_file():
+            if connect_db_fn is None:
+                from ledger_db import connect_db as connect_db_fn
+            conn = connect_db_fn(db_p)
+            try:
+                ov = conn.execute("SELECT * FROM overview WHERE task_key = ?", (tk,)).fetchone()
+                cnt = int(conn.execute("SELECT COUNT(*) FROM run_summary WHERE task_key = ?", (tk,)).fetchone()[0])
+                entry["total_runs"] = cnt
+                if ov:
+                    entry["last_run_id"] = ov["last_run_id"]
+                    entry["last_run_utc"] = ov["last_run_utc"]
+                    entry["last_exec_status"] = ov["last_exec_status"]
+                    entry["last_fare_status"] = ov["last_fare_status"]
+                    entry["latest_lowest_cny"] = ov["latest_lowest_cny"]
+                    entry["latest_booking_checked_cny"] = ov["latest_booking_checked_cny"]
+                    entry["latest_excel_verified"] = bool(ov["latest_excel_verified_at"])
+            finally:
+                conn.close()
+        items.append(entry)
+    print(json.dumps(items[0] if args.task_key and items else items, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_query(args: argparse.Namespace) -> int:
+    """Stateless one-shot QUERY execution (in-memory SQLite; creates ZERO monitors/<task_key>/ files)."""
+    from decimal import Decimal
+    import sqlite3
+
+    import yaml
+
+    from fx_engine import FxRate, cny_identity_rate, fetch_live_fx
+    from ledger_db import (
+        SCHEMA_SQL,
+        compute_history_analytics,
+        record_config_version,
+        record_run_atomic,
+        save_fx_snapshot,
+    )
+    from ranking_engine import (
+        compose_open_jaw_itineraries,
+        effective_basis_cny_exact,
+        evaluate_itinerary,
+        rank_itineraries,
+        rank_specialty_lists,
+    )
+    from time_gate import _zone, compute_conditions_key
+
+    cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
+    cfg["mode"] = "QUERY"
+    task_key = str(cfg.get("task_key") or "ephemeral-query")
+    payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    eff_search_mode_q = _resolve_search_mode(args, cfg, payload)
+    cfg["search_mode"] = eff_search_mode_q
+    now_utc = _parse_now(payload.get("run_utc") or args.now)
+    run_utc = now_utc.isoformat(timespec="seconds")
+    bj_str = now_utc.astimezone(_zone("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
+    run_id = f"{task_key}_QUERY_{now_utc.strftime('%Y%m%dT%H%M%SZ')}"
+
+    raw_q_itineraries = list(payload.get("itineraries") or [])
+    already_composed = bool((payload.get("query") or {}).get("open_jaw")) and bool(raw_q_itineraries)
+    if (not already_composed) and payload.get("outbound_oneways") and payload.get("inbound_oneways"):
+        existing_q_ids = {str(it.get("itinerary_id") or "").strip() for it in raw_q_itineraries if it.get("itinerary_id")}
+        for comp in compose_open_jaw_itineraries(
+            list(payload.get("outbound_oneways") or []),
+            list(payload.get("inbound_oneways") or []),
+            max_pairs=int(payload.get("max_openjaw_pairs") or 80),
+        ):
+            cid = str(comp.get("itinerary_id") or "").strip()
+            if cid and cid in existing_q_ids:
+                continue
+            if cid:
+                existing_q_ids.add(cid)
+            raw_q_itineraries.append(comp)
+
+    eff_disp_ccy_q = _resolve_display_currency(args, cfg)
+    if args.offline_fx:
+        raw_fx = json.loads(Path(args.offline_fx).read_text(encoding="utf-8"))
+        fx_snap: dict[str, FxRate] = {"CNY": cny_identity_rate(run_utc)}
+        for k, v in raw_fx.items():
+            fx_snap[k.upper()] = FxRate(**v)
+    else:
+        ccys = list((cfg.get("fx") or {}).get("prefetch") or ["HKD", "USD", "EUR"])
+        if eff_disp_ccy_q != "CNY" and eff_disp_ccy_q not in ccys:
+            ccys.append(eff_disp_ccy_q)
+        if args.currencies:
+            ccys.extend([c.strip().upper() for c in args.currencies.split(",") if c.strip()])
+        for it in raw_q_itineraries:
+            for tk in it.get("tickets") or []:
+                c = str(tk.get("currency") or "").strip().upper()
+                if c and c != "CNY" and c not in ccys:
+                    ccys.append(c)
+            for ex in it.get("required_extras") or []:
+                c = str(ex.get("currency") or "").strip().upper()
+                if c and c != "CNY" and c not in ccys:
+                    ccys.append(c)
+        for ar in payload.get("raw_search_records") or []:
+            if isinstance(ar, dict):
+                c = str(ar.get("currency") or "").strip().upper()
+                if c and "+" not in c and c != "CNY" and c not in ccys:
+                    ccys.append(c)
+        fx_snap, _ = fetch_live_fx(ccys)
+
+    evaluated = [
+        evaluate_itinerary(
+            it,
+            cfg,
+            fx_snap,
+            require_booking_evidence=not bool(args.allow_missing_evidence),
+        )
+        for it in raw_q_itineraries
+    ]
+    ranked, evaluated = rank_itineraries(evaluated, cfg)
+    specialty_rankings = rank_specialty_lists(evaluated, cfg, top_n=5)
+
+    price_basis = str(cfg.get("price_basis") or "TICKET_TOTAL").upper()
+    rank_mode = str(cfg.get("rank_mode") or "ITINERARY_TOP10").upper()
+    ckey = compute_conditions_key(cfg)
+    cur_low = (
+        Decimal(effective_basis_cny_exact(ranked[0], price_basis) or ranked[0]["ticket_total_cny_exact"])
+        if ranked
+        else None
+    )
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA_SQL)
+    try:
+        record_config_version(
+            conn,
+            task_key=task_key,
+            conditions_key=ckey,
+            config=cfg,
+            reason="ONE_SHOT_QUERY",
+            effective_utc=run_utc,
+        )
+        save_fx_snapshot(conn, run_id, fx_snap)
+        cov_records = list(payload.get("coverage") or [])
+        cur_completed = {
+            str(
+                c.get("unit_key")
+                or f"{c.get('source','')}|{c.get('purchase_structure','')}|{c.get('dep_iata','')}|{c.get('dest_scope','')}|{c.get('date_cond','')}"
+            )
+            for c in cov_records
+            if int(c.get("planned", 1)) == 1 and str(c.get("status") or "").upper() in ("PRICED", "NO_FARE", "OK")
+        }
+        analytics = compute_history_analytics(
+            conn,
+            run_id=run_id,
+            run_utc=run_utc,
+            conditions_key=ckey,
+            price_basis=price_basis,
+            is_manual=True,
+            current_lowest_cny=cur_low,
+            current_completed_units=cur_completed,
+            current_ranked=ranked,
+            current_evaluated=evaluated,
+            current_fx=fx_snap,
+            specialty_rankings=specialty_rankings,
+        )
+        if isinstance(payload.get("price_insights"), dict):
+            analytics["price_insights"] = payload["price_insights"]
+        analytics["search_mode"] = eff_search_mode_q
+        if isinstance(payload.get("mode_comparison"), dict):
+            analytics["mode_comparison"] = payload["mode_comparison"]
+        if isinstance(payload.get("upstream_drift_alerts"), list) and payload["upstream_drift_alerts"]:
+            analytics["upstream_drift_alerts"] = payload["upstream_drift_alerts"]
+        cal_pts_q = payload.get("calendar_points")
+        if isinstance(cal_pts_q, list) and cal_pts_q and cur_low is not None:
+            from search_engine import compute_flex_date_savings
+            target_ds_q = _extract_target_dep_dates(cfg)
+            fx_rates_q = {k: v.rate_to_cny for k, v in fx_snap.items()}
+            flex_sav_q = compute_flex_date_savings(
+                target_dates=target_ds_q, current_lowest_cny=cur_low, calendar_points=cal_pts_q,
+                fx_to_cny=fx_rates_q, require_return=(len(cfg.get("legs") or []) >= 2),
+            )
+            if flex_sav_q:
+                analytics["flex_date_savings"] = flex_sav_q
+        l1_srcs = set((cfg.get("sources") or {}).get("l1_primary") or ["Google_Flights", "Trip.com"])
+        record_run_atomic(
+            conn,
+            run_id=run_id,
+            task_key=task_key,
+            is_manual=True,
+            run_utc=run_utc,
+            beijing_time=bj_str,
+            days_remaining=None,
+            conditions_key=ckey,
+            price_basis=price_basis,
+            rank_mode=rank_mode,
+            ranked=ranked,
+            evaluated=evaluated,
+            coverage_records=cov_records,
+            extra_unranked_flights=list(payload.get("unranked_flights") or []),
+            analytics=analytics,
+            notes=str(payload.get("notes") or ""),
+            l1_sources=l1_srcs,
+            specialty_rankings=specialty_rankings,
+            search_archive_records=list(payload.get("raw_search_records") or []),
+            fx_snap=fx_snap,
+        )
+        eff_lang = _resolve_lang(args, cfg)
+        export_dir = Path(args.export_excel_dir).resolve() if args.export_excel_dir else None
+        export_ok = True
+        if export_dir is not None:
+            from excel_exporter import export_and_verify_excel
+
+            ex_res = export_and_verify_excel(
+                conn,
+                task_key=task_key,
+                route_label=str(cfg.get("route_label") or task_key),
+                exports_dir=export_dir,
+                run_id=run_id,
+                now_utc=now_utc,
+                lang=eff_lang,
+                display_currency=eff_disp_ccy_q,
+            )
+            export_ok = bool(ex_res.get("verified"))
+            if not export_ok:
+                print(
+                    f"[ERROR] Excel verification failed: {ex_res.get('verify_errors')}",
+                    file=sys.stderr,
+                )
+        html_export_dir = Path(args.export_html_dir).resolve() if getattr(args, "export_html_dir", None) else None
+        html_res_q: dict[str, Any] | None = None
+        if html_export_dir is not None:
+            from html_exporter import export_interactive_html
+
+            rs_q = conn.execute("SELECT * FROM run_summary WHERE run_id = ?", (run_id,)).fetchone()
+            adv_q = _compute_buy_advice_for_run(conn, task_key=task_key, rs=rs_q, analytics=analytics) if rs_q else None
+            html_res_q = export_interactive_html(
+                conn,
+                task_key=task_key,
+                route_label=str(cfg.get("route_label") or task_key),
+                exports_dir=html_export_dir,
+                run_id=run_id,
+                now_utc=now_utc,
+                lang=eff_lang,
+                advice=adv_q,
+                display_currency=eff_disp_ccy_q,
+            )
+        ics_export_dir = Path(args.export_ics_dir).resolve() if getattr(args, "export_ics_dir", None) else None
+        ics_res_q: dict[str, Any] | None = None
+        if ics_export_dir is not None and ranked:
+            from ics_exporter import export_itinerary_ics_from_ledger, sanitize_filename_token
+
+            safe_tk_q = sanitize_filename_token(task_key, "query")
+            ics_res_q = export_itinerary_ics_from_ledger(
+                conn,
+                task_key=task_key,
+                route_label=str(cfg.get("route_label") or task_key),
+                output_path=ics_export_dir / f"{safe_tk_q}_top1.ics",
+                run_id=run_id,
+                lang=eff_lang,
+            )
+        brief_text = _render_brief_from_conn(
+            conn, cfg=cfg, task_key=task_key, run_id=run_id, exports_dir=export_dir,
+            is_ephemeral_query=True, lang=eff_lang, display_currency=eff_disp_ccy_q,
+        )
+        if html_res_q is not None:
+            hp = Path(html_res_q["html_path"]).resolve()
+            brief_text += f"\n{'HTML Dashboard' if eff_lang == 'en' else '交互看板'}  [{hp.name}]({hp.as_uri()}) | [File Preview](sidecar://file-preview/viewer/?auto_open=false)"
+        if ics_res_q is not None:
+            ip = Path(ics_res_q["ics_path"]).resolve()
+            brief_text += f"\n{'Calendar (.ics)' if eff_lang == 'en' else '日历导出(.ics)'}  [{ip.name}]({ip.as_uri()})"
+    finally:
+        conn.close()
+    print(brief_text)
+    return 0 if export_ok else 2
+
+
+def _extract_target_dep_dates(cfg: dict[str, Any]) -> list[str]:
+    """Expand outbound leg departure_windows into YYYY-MM-DD date list for ±3d flex-date savings comparison."""
+    from datetime import date, timedelta
+
+    dates: list[str] = []
+    legs = cfg.get("legs") or []
+    if not legs:
+        return dates
+    for win in (legs[0].get("departure_windows") or []):
+        s_raw = str(win.get("start") or "")[:10]
+        e_raw = str(win.get("end") or "")[:10]
+        if not s_raw:
+            continue
+        try:
+            d0 = date.fromisoformat(s_raw)
+            d1 = date.fromisoformat(e_raw) if e_raw else d0
+            if not win.get("include_end", False) and str(win.get("end") or "").endswith("T00:00:00") and d1 > d0:
+                d1 -= timedelta(days=1)
+            cur = d0
+            while cur <= d1 and len(dates) < 31:
+                iso = cur.isoformat()
+                if iso not in dates:
+                    dates.append(iso)
+                cur += timedelta(days=1)
+        except ValueError:
+            continue
+    return dates
+
+
+def _resolve_lang(args: argparse.Namespace, cfg: dict[str, Any] | None = None) -> str:
+    cli_lang = getattr(args, "lang", None)
+    if cli_lang:
+        return "en" if str(cli_lang).strip().lower() == "en" else "zh"
+    cfg_lang = str((cfg or {}).get("language") or "").strip().lower()
+    if cfg_lang.startswith("en"):
+        return "en"
+    return "zh"
+
+
+def _compute_buy_advice_for_run(conn: Any, *, task_key: str, rs: Any, analytics: dict[str, Any]) -> dict[str, Any]:
+    from search_engine import compute_buy_recommendation
+
+    hist_rows = conn.execute(
+        """
+        SELECT lowest_cny FROM run_summary
+        WHERE task_key = ? AND conditions_key = ? AND lowest_cny IS NOT NULL AND run_utc <= ?
+        ORDER BY run_utc ASC
+        """,
+        (task_key, str(rs["conditions_key"]), str(rs["run_utc"])),
+    ).fetchall()
+    recent = [str(r["lowest_cny"]) for r in hist_rows[-5:] if r["lowest_cny"]]
+    h_stats = {
+        "percentile": analytics.get("percentile"),
+        "sample_count": len(hist_rows),
+        "distance_to_all_time_low_pct": analytics.get("dist_from_all_low_pct"),
+    }
+    return compute_buy_recommendation(
+        current_lowest_cny=rs["lowest_cny"],
+        days_remaining=rs["days_remaining"],
+        history_stats=h_stats,
+        recent_prices_cny=recent,
+        price_insights=analytics.get("price_insights") if isinstance(analytics.get("price_insights"), dict) else None,
+    )
+
+
+def _render_brief_from_conn(
+    conn: Any,
+    *,
+    cfg: dict[str, Any],
+    task_key: str,
+    run_id: str | None = None,
+    exports_dir: Path | None = None,
+    is_ephemeral_query: bool = False,
+    lang: str = "zh",
+    display_currency: str = "CNY",
+) -> str:
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from urllib.parse import quote as url_quote
+
+    from fx_engine import FxRate
+    from ledger_db import get_prior_source_reference
+    from ranking_engine import (
+        _cc_label,
+        _schengen_countries,
+        describe_itinerary_structure,
+        format_display_money,
+        localize_cny_text_to_currency,
+        localize_structure_text,
+        localize_visa_note,
+        resolve_display_currency,
+    )
+    from time_gate import _zone, coerce_code_list
+
+    norm_lang = "en" if str(lang or "zh").strip().lower() == "en" else "zh"
+    is_en = norm_lang == "en"
+    _st = (lambda s: localize_structure_text(s, "en")) if is_en else (lambda s: s)
+    _vn = (lambda s: localize_visa_note(s, "en")) if is_en else (lambda s: s)
+
+    if run_id:
+        rs = conn.execute("SELECT * FROM run_summary WHERE run_id = ?", (run_id,)).fetchone()
+    else:
+        rs = conn.execute(
+            "SELECT * FROM run_summary WHERE task_key = ? ORDER BY run_utc DESC LIMIT 1", (task_key,)
+        ).fetchone()
+    if rs is None:
+        raise ValueError("No runs found in ledger")
+    rid = str(rs["run_id"])
+    fx_rows_all = conn.execute("SELECT * FROM fx_snapshots WHERE run_id = ?", (rid,)).fetchall()
+    fx_brief_map: dict[str, FxRate] = {}
+    for fr in fx_rows_all:
+        ck = str(fr["currency"] or "").strip().upper()
+        if ck:
+            fx_brief_map[ck] = FxRate(
+                currency=ck,
+                rate_to_cny=str(fr["rate_to_cny"]),
+                source_name=str(fr["source_name"] or ""),
+                source_url=str(fr["source_url"] or ""),
+                quote_unit=str(fr["quote_unit"] or "1"),
+                quote_direction=str(fr["quote_direction"] or ""),
+                data_date=str(fr["data_date"] or ""),
+                published_at=str(fr["published_at"] or ""),
+                fetched_at_utc=str(fr["fetched_at_utc"] or ""),
+                conversion_path=str(fr["conversion_path"] or ""),
+                raw_value=str(fr["raw_value"] or ""),
+                fallback_reason=str(fr["fallback_reason"] or ""),
+            )
+    eff_ccy, _, _ = resolve_display_currency(display_currency, fx_brief_map)
+
+    def _fmt_m(cny_val: Any) -> str:
+        if cny_val is None or cny_val == "":
+            return "N/A" if is_en else "暂无"
+        if eff_ccy == "CNY":
+            return f"¥{cny_val}"
+        return format_display_money(cny_val, eff_ccy, fx_brief_map, decimals=2)
+
+    def _fmt_delta_m(cny_delta: Any) -> str:
+        if cny_delta is None or cny_delta == "":
+            return "N/A"
+        try:
+            d_dec = Decimal(str(cny_delta))
+        except Exception:
+            return str(cny_delta)
+        if eff_ccy == "CNY":
+            return str(cny_delta)
+        sign = "-" if d_dec < 0 else ("+" if d_dec > 0 else "")
+        return f"{sign}{format_display_money(abs(d_dec), eff_ccy, fx_brief_map, decimals=2)}"
+
+    def _cny_txt_b(s: str) -> str:
+        return localize_cny_text_to_currency(s, eff_ccy, fx_brief_map) if eff_ccy != "CNY" else s
+    main_rank_mode = str(rs["rank_mode"] or cfg.get("rank_mode") or "ITINERARY_TOP10").upper()
+    tops = conn.execute(
+        "SELECT * FROM top_history WHERE run_id = ? AND rank_mode = ? ORDER BY rank_num ASC",
+        (rid, main_rank_mode),
+    ).fetchall()
+    zero_transit_tops = conn.execute(
+        "SELECT * FROM top_history WHERE run_id = ? AND rank_mode = 'ZERO_TRANSIT_TOP5' ORDER BY rank_num ASC",
+        (rid,),
+    ).fetchall()
+    checked_bag_tops = conn.execute(
+        "SELECT * FROM top_history WHERE run_id = ? AND rank_mode = 'CHECKED_BAG_TOP5' ORDER BY rank_num ASC",
+        (rid,),
+    ).fetchall()
+    ov = conn.execute("SELECT * FROM overview WHERE task_key = ?", (task_key,)).fetchone()
+    covs = conn.execute("SELECT * FROM coverage_anomalies WHERE run_id = ? ORDER BY source, unit_key", (rid,)).fetchall()
+    fxs = conn.execute("SELECT * FROM fx_snapshots WHERE run_id = ? AND currency != 'CNY' ORDER BY currency", (rid,)).fetchall()
+    alt_order_expr = (
+        "COALESCE(NULLIF(executable_known_cny, ''), NULLIF(ticket_total_cny, ''), '9999999')"
+        if str(rs["price_basis"] or "TICKET_TOTAL").upper() == "EXECUTABLE_TOTAL"
+        else "COALESCE(NULLIF(ticket_total_cny, ''), '9999999')"
+    )
+    visa_alts = conn.execute(
+        f"SELECT itinerary_id, seller_summary, ticket_total_cny, executable_known_cny, fare_class, elimination_reason, alt_tag "
+        f"FROM candidate_quotes WHERE run_id = ? AND eligible = 0 AND COALESCE(alt_tag, '') != '' "
+        f"ORDER BY CAST({alt_order_expr} AS REAL) ASC",
+        (rid,),
+    ).fetchall()
+    triggered_rems = conn.execute(
+        """
+        SELECT threshold FROM reminders
+        WHERE task_key = ? AND status = 'SENT' AND (delivery_ref = ? OR sent_utc = ?)
+        ORDER BY threshold ASC
+        """,
+        (task_key, rid, rs["run_utc"]),
+    ).fetchall()
+
+    # 24h cycle cumulative deduplicated progress (strictly <= rs['run_utc'], zero future leakage)
+    run_dt = datetime.fromisoformat(str(rs["run_utc"]).replace("Z", "+00:00"))
+    explicit_cov_cid = next((str(c["cycle_id"]) for c in covs if str(c["cycle_id"] or "").strip()), "")
+    active_cycle_id, is_auto_day = _resolve_active_cycle_id(cfg, run_dt, explicit_cycle_id=explicit_cov_cid or None)
+    sched_tz = str((cfg.get("schedule") or {}).get("tz") or "Asia/Shanghai")
+
+    if not is_auto_day:
+        done_rows = conn.execute(
+            """
+            SELECT DISTINCT ca.unit_key
+            FROM coverage_anomalies ca
+            JOIN run_summary rsum ON rsum.run_id = ca.run_id
+            WHERE rsum.task_key = ? AND ca.cycle_id = ? AND ca.planned = 1
+              AND rsum.run_utc <= ? AND ca.status IN ('PRICED','NO_FARE','OK')
+            """,
+            (task_key, active_cycle_id, str(rs["run_utc"])),
+        ).fetchall()
+        seen_rows = conn.execute(
+            """
+            SELECT DISTINCT ca.unit_key
+            FROM coverage_anomalies ca
+            JOIN run_summary rsum ON rsum.run_id = ca.run_id
+            WHERE rsum.task_key = ? AND ca.cycle_id = ? AND ca.planned = 1
+              AND rsum.run_utc <= ?
+            """,
+            (task_key, active_cycle_id, str(rs["run_utc"])),
+        ).fetchall()
+    else:
+        local_dt = run_dt.astimezone(_zone(sched_tz))
+        day_start_utc = local_dt.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc).isoformat(timespec="seconds")
+        done_rows = conn.execute(
+            """
+            SELECT DISTINCT ca.unit_key
+            FROM coverage_anomalies ca
+            JOIN run_summary rsum ON rsum.run_id = ca.run_id
+            WHERE rsum.task_key = ? AND ca.planned = 1
+              AND rsum.run_utc >= ? AND rsum.run_utc <= ?
+              AND ca.status IN ('PRICED','NO_FARE','OK')
+            """,
+            (task_key, day_start_utc, str(rs["run_utc"])),
+        ).fetchall()
+        seen_rows = conn.execute(
+            """
+            SELECT DISTINCT ca.unit_key
+            FROM coverage_anomalies ca
+            JOIN run_summary rsum ON rsum.run_id = ca.run_id
+            WHERE rsum.task_key = ? AND ca.planned = 1
+              AND rsum.run_utc >= ? AND rsum.run_utc <= ?
+            """,
+            (task_key, day_start_utc, str(rs["run_utc"])),
+        ).fetchall()
+    done_unit_keys = {str(r["unit_key"]) for r in done_rows}
+    seen_unit_keys = {str(r["unit_key"]) for r in seen_rows}
+
+    # Reconcile regional vs per-airport L1 BASE coverage pool granularity (ignoring L3 single-airport verification units)
+    leg0_dest = str((cfg.get("legs") or [{}])[0].get("destination") or "").strip().upper()
+    dest_airports_set = {str(a).strip().upper() for a in ((cfg.get("airport_pool") or {}).get("destination_airports") or [])}
+    l1_src_set = {str(s).strip() for s in ((cfg.get("sources") or {}).get("l1_primary") or ["Google_Flights", "Trip.com"])}
+    seen_l1_dest_scopes = {
+        parts[3].strip().upper()
+        for uk in seen_unit_keys
+        for parts in [uk.split("|")]
+        if len(parts) >= 4 and parts[0].strip() in l1_src_set and parts[1].strip().upper() == "BASE"
+    }
+    is_region_scan = bool(
+        dest_airports_set and leg0_dest and (leg0_dest in seen_l1_dest_scopes) and not (seen_l1_dest_scopes & dest_airports_set)
+    )
+    cfg_pool_units, _ = _build_coverage_units_from_config(cfg, force_region_granularity=is_region_scan)
+    cyc_done = len(done_unit_keys)
+    cyc_pool = len(set(cfg_pool_units) | seen_unit_keys) if (cfg_pool_units or seen_unit_keys) else 0
+
+    planned_covs = [c for c in covs if int(c["planned"]) == 1]
+    blocked_covs = [c for c in planned_covs if str(c["status"]).upper() in ("BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF", "FAILED")]
+    gap_covs = [
+        c
+        for c in planned_covs
+        if str(c["status"]).upper() in ("BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF", "FAILED", "UNQUERIED", "DATE_PARTIAL")
+    ]
+    prior_refs = (
+        get_prior_source_reference(
+            conn,
+            current_run_id=rid,
+            current_run_utc=str(rs["run_utc"]),
+            conditions_key=str(rs["conditions_key"]),
+            price_basis=str(rs["price_basis"]),
+            blocked_sources=[str(c["source"]) for c in blocked_covs],
+        )
+        if blocked_covs
+        else []
+    )
+    analytics = json.loads(rs["analytics_json"] or "{}")
+
+    lines: list[str] = []
+    d_rem = rs["days_remaining"]
+    if triggered_rems:
+        t_hit = int(triggered_rems[0]["threshold"])
+        if is_en:
+            lines.append(f"[Booking Reminder] {d_rem} days left (inside {t_hit}-day window) — verify checkout totals and book soon.")
+        else:
+            rem_copy = {
+                45: f"【购票节点提醒】距出发还有 {d_rem} 天，已进入 45 天内。请尽快确认行程、行李和证件，合适就尽快买票。",
+                30: f"【购票节点提醒】距出发还有 {d_rem} 天，已进入 30 天内。请优先复核最低价和可接受的备选，尽快买票。",
+                25: f"【购票节点提醒】距出发还有 {d_rem} 天，已进入 25 天内。请尽快核实最终支付价和衔接，尽快完成购票。",
+            }.get(t_hit, f"【购票节点提醒】距出发还有 {d_rem} 天，已进入 {t_hit} 天内，请尽快核价买票。")
+            lines.append(rem_copy)
+    for hit in analytics.get("price_trigger_hits") or []:
+        if is_en:
+            lines.append(f"[Target Price Hit] {hit['label']}: current lowest {_fmt_m(hit['current_cny'])} <= target {_fmt_m(hit['threshold_cny'])}.")
+        else:
+            lines.append(f"【目标价触发】{hit['label']}：本轮最低 {_fmt_m(hit['current_cny'])} ≤ 目标 {_fmt_m(hit['threshold_cny'])}。")
+    if not is_ephemeral_query and str(cfg.get("task_state") or "ACTIVE").upper() == "STOPPED":
+        lines.append(
+            "[Monitor Stopped & Archived] State is STOPPED; automated checks halted and full ledger preserved."
+            if is_en
+            else "【任务已停止归档】本任务当前状态为 STOPPED，已停止自动查票并完整保留历史账本。"
+        )
+    if is_ephemeral_query:
+        lines.append(
+            "[One-Shot Search] Stateless query only — no recurring schedule or ledger created."
+            if is_en
+            else "【单次查询】本次为单次查询，未建立定时任务与长期账本。"
+        )
+
+    route_label = str(cfg.get("route_label") or task_key)
+    price_basis = str(rs["price_basis"] or "TICKET_TOTAL").upper()
+    is_exec_basis = price_basis == "EXECUTABLE_TOTAL"
+    eff_mode_b = _resolve_search_mode(None, cfg, analytics)
+    mode_lbl_b = _format_search_mode_label(eff_mode_b, is_en)
+    ccy_hdr = (f" | {eff_ccy}" if is_en else f"｜{eff_ccy}") if eff_ccy != "CNY" else ""
+    if is_en:
+        lines.append(f"Flight Deals | {rs['beijing_time']} | {route_label} | {rs['rank_mode']} | {mode_lbl_b}{ccy_hdr} | Flight Monitor")
+    else:
+        lines.append(f"航班比价｜{rs['beijing_time']}｜{route_label}｜{rs['rank_mode']}｜{mode_lbl_b}{ccy_hdr}｜Antigravity")
+    mom = analytics.get("mom_scope") or {}
+    mom_inter = analytics.get("mom_intersection") or {}
+    if mom.get("comparable"):
+        mom_txt = f"{_fmt_delta_m(mom['delta_cny'])} ({mom['delta_pct']}%)"
+    elif mom_inter.get("comparable"):
+        mom_txt = (
+            f"Full N/A ({mom.get('reason', 'scope changed')}); Overlap({mom_inter.get('intersection_size', 0)}) {_fmt_delta_m(mom_inter['delta_cny'])} ({mom_inter['delta_pct']}%)"
+            if is_en
+            else f"全范围N/A（{mom.get('reason', '范围变化')}）；共同范围({mom_inter.get('intersection_size', 0)}项) {_fmt_delta_m(mom_inter['delta_cny'])} ({mom_inter['delta_pct']}%)"
+        )
+    else:
+        mom_txt = f"N/A ({mom.get('reason', 'no prior comparable run')})" if is_en else f"N/A（{mom.get('reason', '无可比上轮')}）"
+    low_disp = _fmt_m(rs["lowest_cny"])
+    bc_disp = _fmt_m(rs["booking_checked_lowest_cny"])
+    if is_en:
+        lines.append(f"Lowest Found {low_disp} | vs Prior {mom_txt} | Checkout-Verified Lowest {bc_disp}")
+    else:
+        lines.append(f"本轮已查最低 {low_disp}｜上轮 {mom_txt}｜预订页已核最低 {bc_disp}")
+    if tops:
+        top5_slice = tops[:5]
+        dual_cnt = sum(1 for r in top5_slice if "双源认证" in str(r["direct_airline_note"] or ""))
+        single_cnt = len(top5_slice) - dual_cnt
+        phantom_cnt = sum(1 for r in top5_slice if "疑似幽灵缓存价" in str(r["direct_airline_note"] or ""))
+        if is_en:
+            warn_s = " — cross-check single-source fares on Trip.com / Google Flights (browser)" if single_cnt > 0 else f" — all TOP{len(top5_slice)} cross-verified"
+            lines.append(f"Dual-Source Check  {dual_cnt}/{len(top5_slice)} of TOP{len(top5_slice)} verified across >=2 sources{warn_s}")
+            if phantom_cnt > 0:
+                thr_disp = _fmt_m("1500")
+                lines.append(f"Phantom-Fare Alert  ⚠ {phantom_cnt} TOP{len(top5_slice)} fare(s) show extreme outlier spread (>=35% & >={thr_disp} below peers) — prioritize L3 checkout verification before trusting!")
+        else:
+            warn_s = "（存在单源报价，建议由浏览器补查 Trip.com / Google Flights 交叉核价压低溢价）" if single_cnt > 0 else "（TOP 方案均已双源交叉核价）"
+            lines.append(f"双源交叉认证  TOP{len(top5_slice)} 中 {dual_cnt}/{len(top5_slice)} 条已通过 ≥2 源交叉认证{warn_s}")
+            if phantom_cnt > 0:
+                thr_disp = _fmt_m("1500")
+                lines.append(f"幽灵价预警  ⚠ TOP{len(top5_slice)} 中有 {phantom_cnt} 条报价较他源异常偏低（≥35% 且差价 ≥{thr_disp}），禁直接采信，请优先由浏览器 L3 结账页验真！")
+
+    mc_b = analytics.get("mode_comparison") if isinstance(analytics.get("mode_comparison"), dict) else None
+    if mc_b:
+        mc_bits_b: list[str] = []
+        for k_cny, lbl_e, lbl_z in (
+            ("rule_a_lowest_cny", "Rule A (Browser-Only)", "规则A(纯浏览器)"),
+            ("rule_b_lowest_cny", "Rule B (Hybrid)", "规则B(混合)"),
+            ("rule_b_l3_lowest_cny", "L3 Checkout Verified", "双段L3实核"),
+        ):
+            raw_mc_v = mc_b.get(k_cny)
+            if raw_mc_v is not None and str(raw_mc_v).strip() != "":
+                mc_bits_b.append(f"{lbl_e if is_en else lbl_z} {_fmt_m(raw_mc_v)}")
+        if mc_b.get("rule_a_hubs") is not None and mc_b.get("rule_b_hubs") is not None:
+            mc_bits_b.append(
+                f"Hubs A {mc_b['rule_a_hubs']} vs B {mc_b['rule_b_hubs']}"
+                if is_en
+                else f"覆盖枢纽 A {mc_b['rule_a_hubs']}城 vs B {mc_b['rule_b_hubs']}城"
+            )
+        if mc_b.get("phantom_busted_count"):
+            mc_bits_b.append(
+                f"Phantom busted: {mc_b['phantom_busted_count']}"
+                if is_en
+                else f"L3击穿幽灵价 {mc_b['phantom_busted_count']}条"
+            )
+        verd_b = str((mc_b.get("verdict_en") if is_en else mc_b.get("verdict_zh")) or "").strip()
+        if verd_b:
+            mc_bits_b.append(_cny_txt_b(verd_b))
+        if mc_bits_b:
+            if is_en:
+                lines.append("Mode A vs B Check  " + " | ".join(mc_bits_b))
+            else:
+                lines.append("双模式对照(A vs B)  " + "｜".join(mc_bits_b))
+
+    drift_b = analytics.get("upstream_drift_alerts")
+    if isinstance(drift_b, list) and drift_b:
+        d_msgs: list[str] = []
+        for da in drift_b[:5]:
+            if isinstance(da, dict):
+                txt_d = str((da.get("message_en") if is_en else da.get("message_zh")) or da.get("detail") or "").strip()
+                if txt_d:
+                    d_msgs.append(txt_d)
+        if d_msgs:
+            if is_en:
+                lines.append(
+                    "Upstream API Notice  ⚠ Detected upstream interface change(s) during search: "
+                    + " ; ".join(d_msgs)
+                    + " — please confirm whether you would like to review and update (no code is modified without your approval)."
+                )
+            else:
+                lines.append(
+                    "上游接口变动提醒  ⚠ 本次查票中顺带发现接口变化："
+                    + "；".join(d_msgs)
+                    + " —— 请确认是否需要为您核查并更新适配（未获明确确认绝不擅自改代码）。"
+                )
+
+    uv_cfg = cfg.get("user_visas") if isinstance(cfg.get("user_visas"), dict) else {}
+    raw_pp = uv_cfg.get("passport") if uv_cfg.get("passport") is not None else (
+        uv_cfg.get("passports") if uv_cfg.get("passports") is not None else cfg.get("passport_country")
+    )
+    pp_list = coerce_code_list(raw_pp)
+    held_list = coerce_code_list(uv_cfg.get("held"))
+    raw_unsup_list = list(
+        dict.fromkeys(
+            coerce_code_list(uv_cfg.get("unsupported"))
+            + coerce_code_list(cfg.get("excluded_transit_countries"))
+        )
+    )
+    if pp_list or held_list or raw_unsup_list:
+        pp_eff = pp_list or ["CN"]
+        sch_set = _schengen_countries()
+        eff_held = set(held_list)
+        for p_cc in pp_eff:
+            eff_held.add(p_cc)
+            if p_cc in sch_set:
+                eff_held.add("SCHENGEN")
+                eff_held |= sch_set
+        if "US" in eff_held:
+            eff_held.add("PR")
+        if "SCHENGEN" in eff_held:
+            eff_held |= sch_set
+        unsup_list = [u for u in raw_unsup_list if u not in eff_held]
+        v_pol = str(cfg.get("visa_policy") or "ANNOTATE_ONLY").upper()
+        if is_en:
+            pp_disp = "/".join(pp_eff)
+            held_disp = ", ".join(held_list) if held_list else "None"
+            parts_doc = [f"Traveler Docs: Passport {pp_disp}", f"Held Visas: {held_disp}"]
+            if unsup_list:
+                parts_doc.append("Avoid/Unheld: " + ", ".join(unsup_list))
+            parts_doc.append(f"Policy: {v_pol}")
+            lines.append(" | ".join(parts_doc))
+        else:
+            pp_disp = "/".join(_cc_label(p) or p for p in pp_eff) + "护照"
+            held_disp = "、".join(_cc_label(v) or v for v in held_list) if held_list else "无/未填"
+            parts_doc = [f"证件口径：{pp_disp}", f"已有签证：{held_disp}"]
+            if unsup_list:
+                parts_doc.append("未持/避开：" + "、".join(_cc_label(u) or u for u in unsup_list))
+            parts_doc.append(f"策略：{v_pol}")
+            lines.append("｜".join(parts_doc))
+
+    # Deterministic Booking-Timing Advisor (SQLite history + Google Price Insights + D)
+    advice = _compute_buy_advice_for_run(conn, task_key=task_key, rs=rs, analytics=analytics)
+    if advice.get("action") and advice["action"] != "INSUFFICIENT_DATA":
+        if is_en:
+            lines.append(f"Booking Advice: [{advice['action']} · {advice['confidence']}] {advice['reason_en']}")
+        else:
+            lines.append(f"购票时机建议：[{advice['action']}·{advice['confidence']}] {advice['reason_zh']}")
+    flex_tip = analytics.get("flex_date_savings") if isinstance(analytics.get("flex_date_savings"), dict) else None
+    if flex_tip:
+        lines.append(_cny_txt_b(str(flex_tip.get("tip_en") if is_en else flex_tip.get("tip_zh") or "")))
+    lines.append("")
+
+    best_exec_rank = None
+    best_exec_val = None
+    best_play_rank = None
+    best_play_mins = -1
+    best_play_diff = None
+    top1_val = Decimal(tops[0]["total_cny"]) if tops else None
+
+    for r in tops:
+        chg = json.loads(r["same_itinerary_change_json"] or "{}")
+        chg_s = chg.get("status", "N/A")
+        if chg_s == "MATCHED":
+            chg_s = f"{_fmt_delta_m(chg.get('delta_cny'))} ({chg.get('delta_pct')}%)"
+            if chg.get("price_effect_cny") is not None and chg.get("fx_effect_cny") is not None:
+                pe_s = _fmt_delta_m(chg["price_effect_cny"])
+                fe_s = _fmt_delta_m(chg["fx_effect_cny"])
+                if is_en:
+                    if chg.get("extras_effect_cny") is not None:
+                        ee_s = _fmt_delta_m(chg["extras_effect_cny"])
+                        chg_s += f" [fare {pe_s}/FX {fe_s}/extras {ee_s}]"
+                    else:
+                        chg_s += f" [fare {pe_s}/FX {fe_s}]"
+                else:
+                    if chg.get("extras_effect_cny") is not None:
+                        ee_s = _fmt_delta_m(chg["extras_effect_cny"])
+                        chg_s += f" [原币{pe_s}/汇率{fe_s}/额外费{ee_s}]"
+                    else:
+                        chg_s += f" [原币{pe_s}/汇率{fe_s}]"
+        if is_exec_basis and r["executable_known_cny"] and r["executable_known_cny"] != r["total_cny"]:
+            price_hdr = f"{_fmt_m(r['executable_known_cny'])} ({'tickets' if is_en else '机票'} {_fmt_m(r['total_cny'])})"
+        else:
+            price_hdr = _fmt_m(r["total_cny"])
+        legs = json.loads(r["legs_json"])
+        tks = json.loads(r["tickets_json"])
+        desc = describe_itinerary_structure(legs, tks, purchase_structure=str(r["purchase_structure"] or ""))
+        sep = " | " if is_en else "｜"
+        lines.append(
+            f"TOP{r['rank_num']}  {price_hdr}  {chg_s}  {r['effective_tier']}({r['seller_type_summary']})"
+            f"{sep}{_st(desc['route_overview'])}{sep}{_st(desc['ticket_structure_summary'])}"
+        )
+        if desc["outbound_detail_text"]:
+            out_label = ("One-Way" if len(legs) == 1 else "Outbound") if is_en else ("单程" if len(legs) == 1 else "去程")
+            lines.append(f"{out_label}  " + " ; ".join(_st(line.strip()) for line in desc["outbound_detail_text"].splitlines()))
+        if desc["inbound_detail_text"]:
+            in_lbl = "Return" if is_en else "返程"
+            lines.append(f"{in_lbl}  " + " ; ".join(_st(line.strip()) for line in desc["inbound_detail_text"].splitlines()))
+        if desc["other_legs_detail_text"]:
+            ot_lbl = "Extra" if is_en else "其余段"
+            lines.append(f"{ot_lbl}  " + " ; ".join(_st(line.strip()) for line in desc["other_legs_detail_text"].splitlines()))
+        no_url_lbl = "no direct link" if is_en else "无直链"
+        src_parts = [f"{t.get('seller')} {t.get('currency')} {t.get('orig_sum') or t.get('price_orig')} ({t.get('booking_url') or no_url_lbl})" for t in tks]
+        meta_bits: list[str] = []
+        bags = [_st(str(t.get("baggage_summary") or "").strip()) for t in tks if t.get("baggage_summary")]
+        if bags:
+            meta_bits.append(("Baggage: " if is_en else "行李: ") + " / ".join(dict.fromkeys(bags)))
+        fclasses = [str(t.get("fare_class") or "").strip() for t in tks if t.get("fare_class")]
+        if fclasses:
+            meta_bits.append(("Fare: " if is_en else "票型: ") + " ; ".join(dict.fromkeys(fclasses)))
+        t_notes = [str(t.get("note") or "").strip() for t in tks if t.get("note")]
+        if t_notes:
+            meta_bits.append(("Note: " if is_en else "备注: ") + " ; ".join(dict.fromkeys(t_notes)))
+        visa_note_s = _vn(str((r["visa_note"] if "visa_note" in r.keys() else "") or "").strip())
+        if visa_note_s:
+            meta_bits.append(("Visa: " if is_en else "签证: ") + visa_note_s)
+        unk_ex = json.loads(r["unknown_extras_json"] or "[]")
+        if not is_exec_basis and r["executable_known_cny"] and r["executable_known_cny"] != r["total_cny"]:
+            meta_bits.append((f"Incl. known extras {_fmt_m(r['executable_known_cny'])}" if is_en else f"含已知额外费 {_fmt_m(r['executable_known_cny'])}"))
+        if unk_ex:
+            meta_bits.append(("Unknown extras: " if is_en else "未知额外费: ") + ", ".join(unk_ex))
+        if r["playable_minutes"]:
+            meta_bits.append(f"Playable layover ~{r['playable_minutes']}m" if is_en else f"中转可玩约 {r['playable_minutes']} 分钟")
+        if r["direct_airline_note"]:
+            meta_bits.append(_cny_txt_b(_st(str(r["direct_airline_note"]))))
+        extra_str = (sep + sep.join(meta_bits)) if meta_bits else ""
+        lines.append(("Sources  " if is_en else "票源  ") + " ; ".join(src_parts) + extra_str)
+        lines.append("")
+
+        if r["executable_known_cny"]:
+            ev_d = Decimal(r["executable_known_cny"])
+            if not unk_ex and (best_exec_val is None or ev_d < best_exec_val):
+                best_exec_val = ev_d
+                best_exec_rank = r["rank_num"]
+        if r["playable_minutes"] and int(r["playable_minutes"]) > best_play_mins:
+            best_play_mins = int(r["playable_minutes"])
+            best_play_rank = r["rank_num"]
+            if top1_val is not None:
+                best_play_diff = Decimal(r["total_cny"]) - top1_val
+
+    if tops:
+        cheapest_tk_row = min(tops, key=lambda x: (Decimal(x["total_cny"]), int(x["rank_num"])))
+        if is_en:
+            exec_txt = f"TOP{best_exec_rank} ({_fmt_m(best_exec_val)})" if best_exec_rank else "see details for pending extras"
+            play_txt = f"TOP{best_play_rank} (~{best_play_mins}m, {'+' if (best_play_diff or 0) >= 0 else '-'}{_fmt_m(abs(best_play_diff or 0))})" if (best_play_rank is not None and best_play_diff is not None) else "None"
+            lines.append(f"Lowest Ticket TOP{cheapest_tk_row['rank_num']} ({_fmt_m(cheapest_tk_row['total_cny'])}) | Lowest All-In {exec_txt} | Longest Stopover {play_txt}")
+        else:
+            exec_txt = f"TOP{best_exec_rank} ({_fmt_m(best_exec_val)})" if best_exec_rank else "含待核额外项见分票"
+            if best_play_rank is not None and best_play_diff is not None:
+                diff_str = f"+{_fmt_m(best_play_diff)}" if best_play_diff >= 0 else f"-{_fmt_m(abs(best_play_diff))}"
+                play_txt = f"TOP{best_play_rank} (约{best_play_mins}分, {diff_str})"
+            else:
+                play_txt = "无"
+            lines.append(
+                f"最低机票 TOP{cheapest_tk_row['rank_num']} ({_fmt_m(cheapest_tk_row['total_cny'])})｜"
+                f"必要开支计入后最省 {exec_txt}｜可玩时间最长 {play_txt}"
+            )
+
+    def _append_specialty_block(title: str, sp_rows: list[Any]) -> None:
+        if not sp_rows:
+            return
+        sep_s = " | " if is_en else "｜"
+        lines.append("")
+        lines.append(f"[{title}]" if is_en else f"【{title}】")
+        for sr in sp_rows:
+            s_legs = json.loads(sr["legs_json"])
+            s_tks = json.loads(sr["tickets_json"])
+            s_desc = describe_itinerary_structure(s_legs, s_tks, purchase_structure=str(sr["purchase_structure"] or ""))
+            s_bags = " / ".join(
+                dict.fromkeys(_st(str(t.get("baggage_summary") or "").strip()) for t in s_tks if t.get("baggage_summary"))
+            )
+            s_visa = _vn(str((sr["visa_note"] if "visa_note" in sr.keys() else "") or "").strip())
+            if is_exec_basis and sr["executable_known_cny"] and sr["executable_known_cny"] != sr["total_cny"]:
+                s_price_hdr = f"{_fmt_m(sr['executable_known_cny'])} ({'tickets' if is_en else '机票'} {_fmt_m(sr['total_cny'])})"
+            else:
+                s_price_hdr = _fmt_m(sr["total_cny"])
+            lines.append(
+                f"  #{sr['rank_num']}  {s_price_hdr}  {sr['effective_tier']}({sr['seller_type_summary']})"
+                f"{sep_s}{_st(s_desc['route_overview'])}{sep_s}{_st(s_desc['ticket_structure_summary'])}"
+                + (f"{sep_s}{'Baggage: ' if is_en else '行李: '}{s_bags}" if s_bags else "")
+                + (f"{sep_s}{'Visa: ' if is_en else '签证: '}{s_visa}" if s_visa else "")
+            )
+            if s_desc["outbound_detail_text"]:
+                s_out_lbl = ("One-Way" if len(s_legs) == 1 else "Outbound") if is_en else ("单程" if len(s_legs) == 1 else "去程")
+                lines.append(f"    {s_out_lbl}  " + " ; ".join(_st(x.strip()) for x in s_desc["outbound_detail_text"].splitlines()))
+            if s_desc["inbound_detail_text"]:
+                lines.append(f"    {'Return' if is_en else '返程'}  " + " ; ".join(_st(x.strip()) for x in s_desc["inbound_detail_text"].splitlines()))
+            if s_desc["other_legs_detail_text"]:
+                lines.append(f"    {'Extra' if is_en else '其余段'}  " + " ; ".join(_st(x.strip()) for x in s_desc["other_legs_detail_text"].splitlines()))
+            if s_desc["booking_urls_text"]:
+                b_urls = re.sub(r"(?m)^票(\d+)\(", r"Ticket \1(", s_desc["booking_urls_text"]) if is_en else s_desc["booking_urls_text"]
+                lines.append(f"    {'Links' if is_en else '链接'}  " + " ; ".join(x.strip() for x in b_urls.splitlines()))
+
+    _append_specialty_block("Specialty · Zero Transit-Visa TOP5" if is_en else "专题 · 零待核过境签最优 TOP5", zero_transit_tops)
+    _append_specialty_block("Specialty · Checked-Baggage-Included TOP5" if is_en else "专题 · 含托运行李最优 TOP5", checked_bag_tops)
+
+    if visa_alts:
+        def _v_eff(v: Any) -> Any:
+            if is_exec_basis and "executable_known_cny" in v.keys() and v["executable_known_cny"]:
+                return v["executable_known_cny"]
+            return v["ticket_total_cny"]
+
+        alt_preview = " ; ".join(
+            f"{v['seller_summary']} {_fmt_m(_v_eff(v)) if _v_eff(v) else 'N/A'} [{_vn(v['alt_tag'])}]"
+            for v in visa_alts[:3]
+        )
+        if is_en:
+            lines.append(f"Visa-Excluded Alternatives (not counted, {len(visa_alts)} total)  {alt_preview}")
+        else:
+            lines.append(f"签证剔除备选（不计入榜/数量，共 {len(visa_alts)} 条）  {alt_preview}")
+
+    l7 = (analytics.get("low_7d") or {}).get("low_cny")
+    l30 = (analytics.get("low_30d") or {}).get("low_cny")
+    lall = (analytics.get("low_all") or {}).get("low_cny")
+    pct = analytics.get("percentile")
+    pct_txt = f"{pct}%" if pct is not None else "N/A"
+    dist_val = analytics.get("dist_from_all_low_pct")
+    dist_txt = f"{dist_val}%" if dist_val is not None else "N/A"
+    if not is_ephemeral_query:
+        l7_s = _fmt_m(l7) if l7 else "N/A"
+        l30_s = _fmt_m(l30) if l30 else "N/A"
+        lall_s = _fmt_m(lall) if lall else "N/A"
+        if is_en:
+            lines.append(
+                f"Historical Lows  7d {l7_s} / 30d {l30_s} / All-Time {lall_s} | "
+                f"vs Low {dist_txt} | Percentile {pct_txt} (prior samples {analytics.get('percentile_prior_samples', 0)})"
+            )
+        elif rs["is_manual"] and lall is None and rs["lowest_cny"]:
+            lines.append(
+                f"历史低价  首次手动轮参考 {_fmt_m(rs['lowest_cny'])}（未计入计划轮序列）｜"
+                f"百分位 N/A（先验样本 {analytics.get('percentile_prior_samples', 0)}）"
+            )
+        else:
+            lines.append(
+                f"历史低价  7天 {l7_s} / 30天 {l30_s} / 本条件以来 {lall_s}｜"
+                f"距低点 {dist_txt}｜百分位 {pct_txt}（先验样本 {analytics.get('percentile_prior_samples', 0)}）"
+            )
+    if gap_covs:
+        gap_grouped: dict[tuple[str, str, str], int] = {}
+        for c in gap_covs:
+            g_src = str(c["source"])
+            g_st = str(c["status"])
+            g_msg = str(c["remediation"] or c["error_detail"] or ("none" if is_en else "无")).strip()
+            gap_grouped[(g_src, g_st, g_msg)] = gap_grouped.get((g_src, g_st, g_msg), 0) + 1
+        gap_parts: list[str] = []
+        for (g_src, g_st, g_msg), cnt in gap_grouped.items():
+            cnt_s = f" ×{cnt}" if cnt > 1 else ""
+            gap_parts.append(f"{g_src}:{g_st}{cnt_s}({g_msg})")
+        gap_txt = " ; ".join(gap_parts)
+    else:
+        gap_txt = "None" if is_en else "无"
+    cyc_txt = (
+        (f" | 24h {cyc_done}/{cyc_pool}" if is_en else f"｜24h累计 {cyc_done}/{cyc_pool}")
+        if (not is_ephemeral_query and cyc_pool > 0)
+        else ""
+    )
+    if is_en:
+        lines.append(f"Coverage  Run {rs['coverage_completed']}/{rs['coverage_planned']} | L1 Overlap {rs['dual_intersection']}{cyc_txt} | Gaps {gap_txt}")
+    else:
+        lines.append(f"覆盖  本轮 {rs['coverage_completed']}/{rs['coverage_planned']}｜L1双源交集 {rs['dual_intersection']}{cyc_txt}｜受阻/缺口 {gap_txt}")
+    if prior_refs:
+        ref_txt = " ; ".join(
+            f"{pr['source']} prior({pr['prev_beijing_time']}) {_fmt_m(pr['lowest_cny'])} [{pr['effective_tier']}]"
+            if is_en
+            else f"{pr['source']} 前轮({pr['prev_beijing_time']}) {_fmt_m(pr['lowest_cny'])} [{pr['effective_tier']}]"
+            for pr in prior_refs
+        )
+        lines.append(("Blocked Source Prior Ref (unranked)  " if is_en else "受阻源前轮参考（不入本轮榜）  ") + ref_txt)
+
+    src_stats: dict[str, dict[str, int]] = {}
+    for c in planned_covs:
+        s = str(c["source"])
+        st = str(c["status"]).upper()
+        d = src_stats.setdefault(s, {"ok": 0, "blocked": 0, "other": 0})
+        if st in ("PRICED", "NO_FARE", "OK"):
+            d["ok"] += 1
+        elif st in ("BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF"):
+            d["blocked"] += 1
+        else:
+            d["other"] += 1
+    plat_parts: list[str] = []
+    for k, v in src_stats.items():
+        if is_en:
+            plat_parts.append(f"{k}(ok:{v['ok']},blocked:{v['blocked']}" + (f",gap:{v['other']})" if v["other"] > 0 else ")"))
+        elif v["other"] > 0:
+            plat_parts.append(f"{k}(有效{v['ok']},受阻{v['blocked']},失败/缺口{v['other']})")
+        else:
+            plat_parts.append(f"{k}(有效{v['ok']},受阻{v['blocked']})")
+    plat_txt = " / ".join(plat_parts) or ("None" if is_en else "无")
+    fx_srcs = sorted({f"{r['source_name']}@{r['data_date']}" for r in fxs})
+    fx_txt = ", ".join(fx_srcs) if fx_srcs else "CNY"
+    if is_en:
+        lines.append(f"Providers  {plat_txt} | FX {fx_txt}")
+        lines.append(f"Status  {rs['exec_status']}·{rs['fare_status']} | New Flights {rs['new_flights_count']}, Quotes +{rs['added_quotes_count']} | Cloud Sync {rs['cloud_sync_status']}")
+    else:
+        lines.append(f"平台  {plat_txt}｜外币 {fx_txt}")
+        lines.append(
+            f"状态  {rs['exec_status']}·{rs['fare_status']}｜新发现 {rs['new_flights_count']} 个航班，追加 {rs['added_quotes_count']} 条有效报价｜"
+            f"Sheets同步 {rs['cloud_sync_status']}"
+        )
+    excel_path_resolved: Path | None = None
+    if exports_dir is not None and rs["excel_filename"] and int(rs["excel_verified"] or 0) == 1:
+        cand = exports_dir / str(rs["excel_filename"])
+        if cand.is_file():
+            excel_path_resolved = cand
+    elif not is_ephemeral_query and ov and ov["latest_excel_path"] and ov["last_run_id"] == rid and ov["latest_excel_verified_at"]:
+        cand = Path(str(ov["latest_excel_path"]))
+        if cand.is_file():
+            excel_path_resolved = cand
+    if excel_path_resolved is not None:
+        url_p = excel_path_resolved.resolve().as_uri()
+        if is_en:
+            lines.append(f"Excel  [{excel_path_resolved.name}]({url_p}) | [File Preview](sidecar://file-preview/viewer/?auto_open=false)")
+        else:
+            lines.append(f"附件  [{excel_path_resolved.name}]({url_p}) ｜ [File Preview](sidecar://file-preview/viewer/?auto_open=false)")
+    elif not is_ephemeral_query:
+        lines.append(
+            "Excel  No verified workbook yet for this run (run export-excel)"
+            if is_en
+            else "附件  本轮尚未生成已核验 Excel（请执行 export-excel）"
+        )
+    if not is_ephemeral_query:
+        lines.append(f"{'Evidence' if is_en else '证据'}  evidence/{rid}/")
+    return "\n".join(lines)
+
+
+def cmd_compose_openjaw(args: argparse.Namespace) -> int:
+    """Deterministically compose open-jaw itineraries from outbound_oneways + inbound_oneways JSON."""
+    from ranking_engine import compose_open_jaw_itineraries
+
+    payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    composed = compose_open_jaw_itineraries(
+        list(payload.get("outbound_oneways") or []),
+        list(payload.get("inbound_oneways") or []),
+        max_pairs=int(args.max_pairs),
+    )
+    out_obj = {"composed_count": len(composed), "itineraries": composed}
+    if args.output:
+        Path(args.output).write_text(json.dumps(out_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps({"composed_count": len(composed), "output": args.output or "stdout"}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_render_brief(args: argparse.Namespace) -> int:
+    from ledger_db import connect_db
+
+    if args.run_id:
+        _validate_run_id(args.run_id)
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    eff_lang = _resolve_lang(args, cfg)
+    eff_disp_ccy = _resolve_display_currency(args, cfg)
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        text = _render_brief_from_conn(
+            conn, cfg=cfg, task_key=args.task_key, run_id=args.run_id,
+            exports_dir=tdir / "exports", lang=eff_lang, display_currency=eff_disp_ccy,
+        )
+    finally:
+        conn.close()
+    print(text)
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    """Zero-API-key concurrent direct search (single pair OR multi-airport/region + open-jaw + RT blending + Smart DIY3) or Rule A browser-only plan."""
+    from search_engine import build_browser_only_plan, expand_airport_spec, search_flights_concurrent, search_multi_airport
+    from time_gate import normalize_search_mode
+
+    norm_mode = normalize_search_mode(getattr(args, "search_mode", None))
+    is_oj = bool(getattr(args, "open_jaw", False))
+    use_diy3 = bool(getattr(args, "smart_diy3", False))
+    exp_gw = bool(getattr(args, "expand_origin_gateways", False))
+    dep_end = getattr(args, "depart_end", None)
+    ret_end = getattr(args, "return_end", None)
+    per_day_opt = bool(getattr(args, "per_day", True))
+    if norm_mode == "browser_only":
+        res = build_browser_only_plan(
+            origins=args.origin,
+            destinations=args.destination,
+            departure_date=args.depart,
+            return_date=args.return_date,
+            departure_date_end=dep_end,
+            return_date_end=ret_end,
+            departure_flex_days=int(args.flex_days),
+            return_flex_days=int(args.flex_days) if args.return_date else 0,
+            cabin=args.cabin,
+            adults=int(args.adults),
+            currency=args.currency,
+            open_jaw=bool(is_oj or use_diy3),
+            expand_origin_gateways_opt=exp_gw,
+        )
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+
+    airlines = [a.strip().upper() for a in str(args.airlines or "").split(",") if a.strip()] or None
+    orig_expanded = expand_airport_spec(args.origin)
+    dest_expanded = expand_airport_spec(args.destination)
+    inc_rt = bool(getattr(args, "include_roundtrip", False)) or (
+        is_oj and bool(args.return_date) and not bool(getattr(args, "no_include_roundtrip", False))
+    )
+    checked_bags = max(0, min(2, int(getattr(args, "checked_bags", 0) or 0)))
+    use_multi = (
+        len(orig_expanded) > 1
+        or len(dest_expanded) > 1
+        or is_oj
+        or use_diy3
+        or exp_gw
+        or norm_mode == "dual_compare"
+        or bool(dep_end)
+        or bool(ret_end)
+        or (per_day_opt and int(getattr(args, "flex_days", 0) or 0) > 0)
+        or bool(getattr(args, "check_flex", False))
+        or bool(getattr(args, "arrive_before", None))
+    )
+    if use_multi:
+        res = search_multi_airport(
+            args.origin,
+            args.destination,
+            args.depart,
+            return_date=args.return_date,
+            departure_date_end=dep_end,
+            return_date_end=ret_end,
+            per_day=per_day_opt,
+            open_jaw=is_oj,
+            include_roundtrip=inc_rt,
+            max_roundtrip_hubs=getattr(args, "max_roundtrip_hubs", "16"),
+            merge_city_inbound=not bool(getattr(args, "no_merge_city_inbound", False)),
+            region_radar=not bool(getattr(args, "no_region_radar", False)),
+            smart_diy3=use_diy3,
+            expand_origin_gateways_opt=exp_gw,
+            search_mode=norm_mode,
+            checked_bags=checked_bags,
+            arrive_before_local=getattr(args, "arrive_before", None),
+            arrive_before_tz=getattr(args, "arrive_tz", None),
+            providers=args.providers or "fast",
+            cabin=args.cabin,
+            adults=int(args.adults),
+            currency=args.currency,
+            max_stops=args.max_stops,
+            airlines=airlines,
+            departure_flex_days=int(args.flex_days),
+            return_flex_days=int(args.flex_days) if args.return_date else 0,
+            max_concurrency=int(getattr(args, "max_concurrency", 6)),
+            timeout=float(args.timeout),
+            max_results_per_pair=int(args.limit),
+            max_openjaw_pairs=int(getattr(args, "max_openjaw_pairs", 80)),
+            check_flex=bool(getattr(args, "check_flex", False)),
+        )
+    else:
+        res = search_flights_concurrent(
+            orig_expanded[0] if orig_expanded else args.origin,
+            dest_expanded[0] if dest_expanded else args.destination,
+            args.depart,
+            return_date=args.return_date,
+            providers=args.providers or "fast",
+            cabin=args.cabin,
+            adults=int(args.adults),
+            currency=args.currency,
+            max_stops=args.max_stops,
+            airlines=airlines,
+            departure_flex_days=int(args.flex_days),
+            return_flex_days=int(args.flex_days) if args.return_date else 0,
+            checked_bags=checked_bags,
+            timeout=float(args.timeout),
+            max_results_per_provider=int(args.limit),
+        )
+    if args.output:
+        out_p = Path(args.output)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_calendar(args: argparse.Namespace) -> int:
+    """Zero-API-key flexible multi-day price calendar sweep (Google CalendarGraph, Ryanair, Wizz Air)."""
+    from search_engine import search_price_calendar
+
+    airlines = [a.strip().upper() for a in str(args.airlines or "").split(",") if a.strip()] or None
+    res = search_price_calendar(
+        args.origin,
+        args.destination,
+        args.start_date,
+        args.end_date,
+        return_trip_days=args.trip_days,
+        providers=args.providers,
+        cabin=args.cabin,
+        adults=int(args.adults),
+        currency=args.currency,
+        max_stops=args.max_stops,
+        airlines=airlines,
+        timeout=float(args.timeout),
+    )
+    if args.output:
+        out_p = Path(args.output)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_buy_advice(args: argparse.Namespace) -> int:
+    """Deterministic SQLite history + Google Price Insights booking-timing advisor."""
+    from ledger_db import connect_db
+
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    eff_lang = _resolve_lang(args, cfg)
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        if args.run_id:
+            _validate_run_id(args.run_id)
+            rs = conn.execute("SELECT * FROM run_summary WHERE run_id = ?", (args.run_id,)).fetchone()
+        else:
+            rs = conn.execute(
+                "SELECT * FROM run_summary WHERE task_key = ? ORDER BY run_utc DESC LIMIT 1", (args.task_key,)
+            ).fetchone()
+        if rs is None:
+            raise ValueError(f"No runs recorded yet for monitor {args.task_key!r}")
+        analytics = json.loads(rs["analytics_json"] or "{}")
+        advice = _compute_buy_advice_for_run(conn, task_key=args.task_key, rs=rs, analytics=analytics)
+        out = {
+            "task_key": args.task_key,
+            "run_id": rs["run_id"],
+            "lang": eff_lang,
+            "current_lowest_cny": rs["lowest_cny"],
+            "booking_checked_lowest_cny": rs["booking_checked_lowest_cny"],
+            "days_remaining": rs["days_remaining"],
+            "low_7d_cny": (analytics.get("low_7d") or {}).get("low_cny"),
+            "low_30d_cny": (analytics.get("low_30d") or {}).get("low_cny"),
+            "low_all_cny": (analytics.get("low_all") or {}).get("low_cny"),
+            "percentile": analytics.get("percentile"),
+            "price_insights": analytics.get("price_insights"),
+            "recommendation": advice,
+            "summary": advice["reason_en"] if eff_lang == "en" else advice["reason_zh"],
+        }
+    finally:
+        conn.close()
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _validate_public_https_webhook(url: str) -> None:
+    """Enforce HTTPS-only public webhook targets and reject localhost / private / link-local SSRF addresses."""
+    import ipaddress
+    import socket
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Webhook URL must use https:// (plaintext http:// is rejected for security)")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        raise ValueError("Webhook URL is missing a valid hostname")
+    if host in ("localhost", "ip6-localhost", "ip6-loopback") or host.endswith((".local", ".internal", ".localhost")):
+        raise ValueError(f"Webhook host {host!r} is blocked (loopback/internal domain)")
+
+    def _check_ip(ip_str: str) -> None:
+        ip_obj = ipaddress.ip_address(ip_str)
+        if (
+            (not ip_obj.is_global)
+            or ip_obj.is_multicast
+            or ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Webhook destination IP {ip_str} is non-public and blocked for SSRF safety")
+
+    try:
+        _check_ip(host)
+        return
+    except ValueError as ve:
+        if "non-public" in str(ve):
+            raise
+    try:
+        infos = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"Unable to resolve webhook host {host!r}: {exc}") from exc
+    if not infos:
+        raise ValueError(f"Webhook host {host!r} resolved to no addresses")
+    for info in infos:
+        _check_ip(str(info[4][0]))
+
+
+def cmd_notify(args: argparse.Namespace) -> int:
+    """Send sanitized price-drop / status alert to an opt-in HTTPS webhook (generic/telegram/feishu/discord/bark)."""
+    from ledger_db import connect_db
+    from search_engine import _http_request
+    from travel_bridge import sanitize_text
+
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    eff_lang = _resolve_lang(args, cfg)
+    is_en = eff_lang == "en"
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        rs = conn.execute(
+            "SELECT * FROM run_summary WHERE task_key = ? ORDER BY run_utc DESC LIMIT 1", (args.task_key,)
+        ).fetchone()
+        if rs is None:
+            raise ValueError(f"No runs recorded yet for monitor {args.task_key!r}")
+        analytics = json.loads(rs["analytics_json"] or "{}")
+        advice = _compute_buy_advice_for_run(conn, task_key=args.task_key, rs=rs, analytics=analytics)
+        route_label = str(cfg.get("route_label") or args.task_key)
+        low_txt = f"¥{rs['lowest_cny']}" if rs["lowest_cny"] else "N/A"
+        bc_txt = f"¥{rs['booking_checked_lowest_cny']}" if rs["booking_checked_lowest_cny"] else "N/A"
+        d_rem = rs["days_remaining"]
+        d_en = str(d_rem) if d_rem is not None else "N/A"
+        d_zh = f"{d_rem}天" if d_rem is not None else "N/A"
+        if is_en:
+            title = f"✈️ Flight Monitor · {route_label}"
+            body = (
+                f"Lowest: {low_txt} | Checkout-Verified: {bc_txt} | Days Out: {d_en}\n"
+                f"Advice [{advice['action']}]: {advice['reason_en']}"
+            )
+        else:
+            title = f"✈️ 机票监控提醒 · {route_label}"
+            body = (
+                f"当前最低：{low_txt}｜预订页已核：{bc_txt}｜距出发：{d_zh}\n"
+                f"建议 [{advice['action']}]：{advice['reason_zh']}"
+            )
+        title = sanitize_text(title)
+        body = sanitize_text(body)
+    finally:
+        conn.close()
+
+    provider = str(args.provider or "generic").strip().lower()
+    url = str(
+        args.webhook_url
+        or ((cfg.get("alerts") or {}).get("webhook_url") or "")
+        or ((cfg.get("notification") or {}).get("webhook_url") or "")
+    ).strip()
+    if provider == "feishu":
+        payload_obj: dict[str, Any] = {"msg_type": "text", "content": {"text": f"{title}\n{body}"}}
+    elif provider == "discord":
+        payload_obj = {"content": f"**{title}**\n{body}"}
+    elif provider == "telegram":
+        payload_obj = {"chat_id": str(args.chat_id or ""), "text": f"{title}\n{body}"}
+    elif provider == "bark":
+        payload_obj = {"title": title, "body": body}
+    else:
+        payload_obj = {
+            "task_key": args.task_key,
+            "title": title,
+            "message": body,
+            "lowest_cny": rs["lowest_cny"],
+            "booking_checked_lowest_cny": rs["booking_checked_lowest_cny"],
+            "advice": advice["action"],
+        }
+
+    if args.dry_run or not url:
+        print(
+            json.dumps(
+                {"delivered": False, "dry_run": True, "provider": provider, "url_configured": bool(url), "payload": payload_obj},
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if provider == "telegram" and not str(args.chat_id or "").strip():
+        raise ValueError("--chat-id is required when sending live alerts with --provider telegram")
+    _validate_public_https_webhook(url)
+    st, resp_b, _ = _http_request(
+        url,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+        data=json.dumps(payload_obj, ensure_ascii=False).encode("utf-8"),
+        timeout=12.0,
+        follow_redirects=False,
+    )
+    ok = 200 <= st < 300
+    print(
+        json.dumps(
+            {
+                "delivered": ok,
+                "status_code": st,
+                "provider": provider,
+                "response_preview": sanitize_text(resp_b.decode("utf-8", errors="replace")[:200]),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0 if ok else 2
+
+
+def cmd_export_for_travel(args: argparse.Namespace) -> int:
+    from ledger_db import connect_db
+    from travel_bridge import export_itinerary_for_travel
+
+    tdir = _task_dir(args.task_key)
+    conn = connect_db(tdir / "ledger.sqlite")
+    try:
+        out = export_itinerary_for_travel(
+            conn,
+            itinerary_id=args.itinerary_id,
+            run_id=args.run_id,
+            status=args.status,
+        )
+    finally:
+        conn.close()
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _compress_image_ffmpeg(
+    ffmpeg_bin: str,
+    src: Path,
+    tmp_out: Path,
+    *,
+    fmt: str,
+    max_width: int,
+    quality: int,
+    orig_size: int,
+) -> tuple[bool, str]:
+    """Compress image with native ffmpeg; for WebP tries lossless fallback on small/flat PNGs."""
+    import subprocess
+
+    def _run_ff(cmd: list[str]) -> tuple[int, str]:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            return proc.returncode, (proc.stderr or "").strip()
+        except Exception as exc:
+            return 1, str(exc)
+
+    if fmt == "webp":
+        vf = f"scale='min({max_width},iw)':'min(16383,ih)':force_original_aspect_ratio=decrease"
+        rc, err = _run_ff(
+            [
+                ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                "-i", str(src),
+                "-frames:v", "1",
+                "-vf", vf,
+                "-c:v", "libwebp",
+                "-q:v", str(quality),
+                "-compression_level", "4",
+                str(tmp_out),
+            ]
+        )
+        lossy_size = tmp_out.stat().st_size if (rc == 0 and tmp_out.is_file()) else 0
+        if rc != 0 and "unknown encoder" in err.lower():
+            return False, f"MISSING_LIBWEBP:{err}"
+        if lossy_size == 0 or lossy_size >= orig_size or orig_size <= 32768:
+            tmp_ll = tmp_out.with_name(f".{src.stem}.fm_tmp_ll_{os.getpid()}.webp")
+            try:
+                rc_ll, err_ll = _run_ff(
+                    [
+                        ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(src),
+                        "-frames:v", "1",
+                        "-vf", vf,
+                        "-c:v", "libwebp",
+                        "-lossless", "1",
+                        "-compression_level", "6",
+                        str(tmp_ll),
+                    ]
+                )
+                ll_size = tmp_ll.stat().st_size if (rc_ll == 0 and tmp_ll.is_file()) else 0
+                if ll_size > 0 and (lossy_size == 0 or ll_size < lossy_size):
+                    os.replace(tmp_ll, tmp_out)
+                    return True, ""
+                if lossy_size > 0:
+                    return True, ""
+                return False, err_ll or err
+            finally:
+                if tmp_ll.exists():
+                    try:
+                        tmp_ll.unlink()
+                    except OSError:
+                        pass
+        return lossy_size > 0, err
+
+    # fmt == "jpg"
+    qscale = max(2, min(31, round(31 - (quality / 100.0) * 29)))
+    vf = f"scale='min({max_width},iw)':'min(65500,ih)':force_original_aspect_ratio=decrease,format=yuvj420p"
+    rc, err = _run_ff(
+        [
+            ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src),
+            "-frames:v", "1",
+            "-vf", vf,
+            "-qscale:v", str(qscale),
+            str(tmp_out),
+        ]
+    )
+    ok = rc == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0
+    return ok, err
+
+
+def _compress_image_powershell(
+    ps_bin: str,
+    src: Path,
+    tmp_out: Path,
+    *,
+    max_width: int,
+    quality: int,
+) -> tuple[bool, str]:
+    """Fallback zero-dependency JPEG compression via Windows .NET System.Drawing."""
+    import subprocess
+
+    ps_script = (
+        "Add-Type -AssemblyName System.Drawing; "
+        "$img = [System.Drawing.Image]::FromFile($env:FM_SRC); "
+        "try { "
+        "$w = $img.Width; $h = $img.Height; $maxW = [int]$env:FM_MAXW; "
+        "if ($w -gt $maxW) { $nh = [Math]::Max(1, [int][Math]::Round($h * ($maxW / [double]$w))); $nw = $maxW } "
+        "else { $nw = $w; $nh = $h }; "
+        "$bmp = New-Object System.Drawing.Bitmap($nw, $nh); "
+        "try { "
+        "$g = [System.Drawing.Graphics]::FromImage($bmp); "
+        "try { "
+        "$g.Clear([System.Drawing.Color]::White); "
+        "$g.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic; "
+        "$g.DrawImage($img, 0, 0, $nw, $nh) "
+        "} finally { $g.Dispose() }; "
+        "$codec = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | "
+        "Where-Object { $_.MimeType -eq 'image/jpeg' } | Select-Object -First 1; "
+        "$ep = New-Object System.Drawing.Imaging.EncoderParameters(1); "
+        "$ep.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter([System.Drawing.Imaging.Encoder]::Quality, [long]$env:FM_QUAL); "
+        "$bmp.Save($env:FM_DST, $codec, $ep) "
+        "} finally { $bmp.Dispose() } "
+        "} finally { $img.Dispose() }"
+    )
+    env = dict(
+        os.environ,
+        FM_SRC=str(src),
+        FM_DST=str(tmp_out),
+        FM_MAXW=str(max_width),
+        FM_QUAL=str(quality),
+    )
+    try:
+        proc = subprocess.run(
+            [ps_bin, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except Exception as exc:
+        return False, str(exc)
+    ok = proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0
+    return ok, (proc.stderr or "").strip()
+
+
+def cmd_compress_evidence(args: argparse.Namespace) -> int:
+    """Zero-dependency L3 evidence screenshot compression (ffmpeg WebP / PowerShell System.Drawing JPEG) & retention."""
+    import shutil
+
+    target = Path(args.target_path)
+    if not target.exists():
+        raise FileNotFoundError(f"Evidence target not found: {target}")
+
+    max_width = max(16, int(args.max_width))
+    quality = max(1, min(100, int(args.quality)))
+    req_fmt = str(args.fmt or "webp").strip().lower()
+    in_place = bool(getattr(args, "in_place", False))
+    keep_latest = getattr(args, "keep_latest", None)
+    if keep_latest is not None:
+        keep_latest = int(keep_latest)
+        if keep_latest < 1:
+            raise ValueError("--keep-latest must be >= 1")
+
+    pruned: list[dict[str, Any]] = []
+    pruned_bytes = 0
+    if target.is_dir() and keep_latest is not None:
+        children = [p for p in target.iterdir() if not p.name.startswith(".")]
+        child_dirs = sorted(
+            [p for p in children if p.is_dir()],
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+        for old_d in child_dirs[keep_latest:]:
+            sz = _dir_size_bytes(old_d)
+            shutil.rmtree(old_d)
+            pruned_bytes += sz
+            pruned.append({"path": str(old_d), "type": "dir", "reclaimed_bytes": sz})
+
+        child_imgs = sorted(
+            [p for p in children if p.is_file() and p.suffix.lower() in _EVIDENCE_IMAGE_EXTS],
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
+            reverse=True,
+        )
+        for old_f in child_imgs[keep_latest:]:
+            sz = old_f.stat().st_size
+            old_f.unlink()
+            pruned_bytes += sz
+            pruned.append({"path": str(old_f), "type": "file", "reclaimed_bytes": sz})
+
+    ffmpeg_bin = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
+    ps_bin = (shutil.which("powershell.exe") or shutil.which("powershell")) if os.name == "nt" else None
+    if ffmpeg_bin:
+        backend = "ffmpeg"
+        actual_fmt = req_fmt
+    elif ps_bin:
+        backend = "powershell_system_drawing"
+        actual_fmt = "jpg"
+    else:
+        print(
+            json.dumps(
+                {
+                    "target": str(target),
+                    "backend": "none",
+                    "requested_format": req_fmt,
+                    "actual_format": req_fmt,
+                    "in_place": in_place,
+                    "status": "SKIPPED_NO_ENCODER",
+                    "files_scanned": 0,
+                    "files_compressed": 0,
+                    "files_skipped": 0,
+                    "files_failed": 0,
+                    "original_bytes": 0,
+                    "compressed_bytes": 0,
+                    "saved_bytes": 0,
+                    "saved_pct": 0.0,
+                    "pruned_count": len(pruned),
+                    "pruned_bytes": pruned_bytes,
+                    "pruned": pruned,
+                    "items": [],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
+
+    if target.is_file():
+        candidates = [target]
+    else:
+        candidates = sorted(
+            p for p in target.rglob("*")
+            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in _EVIDENCE_IMAGE_EXTS
+        )
+
+    items: list[dict[str, Any]] = []
+    files_compressed = 0
+    files_skipped = 0
+    files_failed = 0
+    total_orig = 0
+    total_comp = 0
+
+    for src in candidates:
+        if not src.is_file():
+            continue
+        ext_l = src.suffix.lower()
+        if ext_l not in _EVIDENCE_IMAGE_EXTS:
+            files_skipped += 1
+            items.append({"source": str(src), "status": "SKIPPED_UNSUPPORTED_EXT"})
+            continue
+
+        same_fmt_exts = {".webp"} if actual_fmt == "webp" else {".jpg", ".jpeg"}
+        if ext_l in same_fmt_exts and (target.is_dir() or not in_place):
+            files_skipped += 1
+            items.append({"source": str(src), "status": "SKIPPED_ALREADY_TARGET_FORMAT"})
+            continue
+
+        src_stat = src.stat()
+        orig_size = src_stat.st_size
+        if orig_size <= 0:
+            files_skipped += 1
+            items.append({"source": str(src), "status": "SKIPPED_EMPTY_SOURCE", "original_bytes": 0})
+            continue
+
+        out_ext = ".webp" if actual_fmt == "webp" else ".jpg"
+        tmp_out = src.with_name(f".{src.stem}.fm_tmp_{os.getpid()}{out_ext}")
+        try:
+            if backend == "ffmpeg" and ffmpeg_bin:
+                ok, err = _compress_image_ffmpeg(
+                    ffmpeg_bin,
+                    src,
+                    tmp_out,
+                    fmt=actual_fmt,
+                    max_width=max_width,
+                    quality=quality,
+                    orig_size=orig_size,
+                )
+                if not ok and err.startswith("MISSING_LIBWEBP:") and ps_bin:
+                    if tmp_out.exists():
+                        tmp_out.unlink()
+                    backend = "powershell_system_drawing"
+                    actual_fmt = "jpg"
+                    out_ext = ".jpg"
+                    same_fmt_exts = {".jpg", ".jpeg"}
+                    if ext_l in same_fmt_exts and (target.is_dir() or not in_place):
+                        files_skipped += 1
+                        items.append({"source": str(src), "status": "SKIPPED_ALREADY_TARGET_FORMAT"})
+                        continue
+                    tmp_out = src.with_name(f".{src.stem}.fm_tmp_{os.getpid()}.jpg")
+                    ok, err = _compress_image_powershell(
+                        ps_bin,
+                        src,
+                        tmp_out,
+                        max_width=max_width,
+                        quality=quality,
+                    )
+            elif ps_bin:
+                ok, err = _compress_image_powershell(
+                    ps_bin,
+                    src,
+                    tmp_out,
+                    max_width=max_width,
+                    quality=quality,
+                )
+            else:
+                ok, err = False, "NO_ENCODER"
+
+            if not ok or not tmp_out.is_file():
+                files_failed += 1
+                items.append(
+                    {
+                        "source": str(src),
+                        "status": "SKIPPED_ENCODE_ERROR",
+                        "original_bytes": orig_size,
+                        "error": err[:300],
+                    }
+                )
+                continue
+
+            new_size = tmp_out.stat().st_size
+            if new_size <= 0 or new_size >= orig_size:
+                files_skipped += 1
+                items.append(
+                    {
+                        "source": str(src),
+                        "status": "SKIPPED_NOT_SMALLER",
+                        "original_bytes": orig_size,
+                        "candidate_bytes": new_size,
+                        "saved_bytes": 0,
+                    }
+                )
+                continue
+
+            dst = src if (ext_l in same_fmt_exts and in_place) else src.with_suffix(out_ext)
+            if not in_place and dst.resolve() == src.resolve():
+                files_skipped += 1
+                items.append({"source": str(src), "status": "SKIPPED_ALREADY_TARGET_FORMAT"})
+                continue
+            os.replace(tmp_out, dst)
+            try:
+                os.utime(dst, ns=(src_stat.st_atime_ns, src_stat.st_mtime_ns))
+            except OSError:
+                pass
+
+            deleted_original = False
+            if in_place and dst.resolve() != src.resolve():
+                if dst.is_file() and dst.stat().st_size > 0 and dst.stat().st_size < orig_size:
+                    src.unlink()
+                    deleted_original = True
+
+            saved = orig_size - new_size
+            files_compressed += 1
+            total_orig += orig_size
+            total_comp += new_size
+            items.append(
+                {
+                    "source": str(src),
+                    "output": str(dst),
+                    "status": "COMPRESSED",
+                    "original_bytes": orig_size,
+                    "compressed_bytes": new_size,
+                    "saved_bytes": saved,
+                    "deleted_original": deleted_original,
+                }
+            )
+        finally:
+            if tmp_out.exists():
+                try:
+                    tmp_out.unlink()
+                except OSError:
+                    pass
+
+    total_saved = total_orig - total_comp
+    saved_pct = round((total_saved / total_orig) * 100.0, 2) if total_orig > 0 else 0.0
+    print(
+        json.dumps(
+            {
+                "target": str(target),
+                "backend": backend,
+                "requested_format": req_fmt,
+                "actual_format": actual_fmt,
+                "in_place": in_place,
+                "status": "PARTIAL" if files_failed > 0 else "OK",
+                "files_scanned": len(candidates),
+                "files_compressed": files_compressed,
+                "files_skipped": files_skipped,
+                "files_failed": files_failed,
+                "original_bytes": total_orig,
+                "compressed_bytes": total_comp,
+                "saved_bytes": total_saved,
+                "saved_pct": saved_pct,
+                "pruned_count": len(pruned),
+                "pruned_bytes": pruned_bytes,
+                "pruned": pruned,
+                "items": items,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_sidecar_template(args: argparse.Namespace) -> int:
+    cfg = _load_config(args.task_key)
+    tdir = _task_dir(args.task_key)
+    sidecar_id = str(cfg.get("sidecar_id") or f"flight-monitor-{args.task_key}")
+    route_label = str(cfg.get("route_label") or args.task_key)
+    cron = str((cfg.get("schedule") or {}).get("cron") or "CRON_TZ=Asia/Shanghai 0 0,8,16 * * *")
+
+    prompt = (
+        f"按 {PROJECT_ROOT.as_posix()}/.agents/skills/flight-monitor/SKILL.md 执行任务 {args.task_key} 本轮机票监控"
+        f"（优先使用工作区根目录 .\\fcli.ps1 或 ./fcli.sh 快速启动器）。"
+        f"先运行 gate 门控：若 SKIP_FAR_SLOT / COOLDOWN_SKIP / PAUSED / STOPPED 则直接按规结束；若 RUN 则按序执行："
+        f"Stage 2.0 Chrome 远程调试前置握手门禁（先 1 路 browser 子代理 list_pages 探活，确认用户已点“允许/Allow”连通后才启动全流程，绝不跳过 Google Flights 或 Trip.com）-> "
+        f"fx -> plan-coverage -> "
+        f"L0/L1 零 API Key 广域海选（search --providers fast 即 Kiwi 原生参数 / Ryanair / Wizz Air，支持往返联程混合、开口程与 Smart DIY3，不撞 Google urllib 边缘限流，自动输出 browser_verification_plan，标 DISCOVERED）+ "
+        f"浏览器慢速稳查 Google Flights（精准 tfs= 直链；Explore 探索地图仅作可选扩池雷达绝不圈定范围）+ Trip.com（亚洲/中国出发压价与免费托运主力）+ 航司官网，对入围 TOP5 完成 ≥2 独立源双源交叉认证与 L3 终核"
+        f"（以极致低价 TICKET_TOTAL 为最高优先级；签证按 user_visas 护照国籍/已有签证 + 全球 40+ 护照 / 199 国签证库自动全量打标，默认 ANNOTATE_ONLY，仅显式 HARD_FILTER 时剔除；"
+        f"仅使用 Antigravity browser 子代理，禁用无头 agent-browser 跑三家聚合站，并发上限 <=2，严禁触碰用户原有标签页，仅操作自身 new_page 白名单；"
+        f"单页超时 15s 或遇 403/空白页立即快速回退不死等；Google Flights 外链 404 时直访航司官网核价；遇 CAPTCHA 立即熔断严禁绕过；"
+        f"进入 L3 核价前先关闭中间搜索标签页，顺序 L3 核价每路子代理复用单一标签页以控内存，统一无参调用 take_screenshot(fullPage=true) 由主 Agent 拷贝至 evidence/<run_id>/ 并执行 compress-evidence evidence/<run_id> --in-place 压缩留证；"
+        f"全部查票与截图落盘完成后关闭本次自身新开标签页并按精确 ID 清理对应 browser 子代理，严禁 kill_all）-> "
+        f"单进程合并执行 ingest {args.task_key} --run-id <run_id> --input <json> --export-excel --export-html --export-ics --render-brief [--lang zh|en] [--display-currency CNY]"
+        f"（一次生成主榜 TOP10 + 零待核过境签最优 TOP5 + 含托运行李最优 TOP5 + 双源认证标牌、SQLite 购票时机建议 buy-advice、多币种已核验 Excel、离线交互 HTML 看板、.ics 航班日历及简报）。"
+        f"绝不自动订票、不填付款信息、不付款。"
+    )
+    tpl = {
+        "builtin": "schedule",
+        "args": [cron, "agentapi", "new-conversation", "--", prompt],
+        "restart_policy": "always",
+        "display_name": f"机票监控 · {route_label}",
+        "description": f"按排程 {cron} 触发（90天外门控仅08:00实查），监控航线 {args.task_key}。",
+        "agent_permissions": {
+            "workspace_uris": [PROJECT_ROOT.resolve().as_uri()],
+            "access_grants": [
+                "command(./fcli.ps1)",
+                "command(./fcli.sh)",
+                "command(.venv/Scripts/python.exe)",
+                "command(.venv/bin/python)",
+                "command(uv run python)",
+                "command(curl.exe)",
+                "command(ffmpeg)",
+                f"read_file({PROJECT_ROOT.as_posix()})",
+                f"write_file({tdir.as_posix()})",
+            ],
+        },
+        "_note_for_agent": "新建自动化默认 DISABLED，严禁自行修改 config.json 启用，必须展示 <automation-card> 由用户亲自 Enable。",
+        "_target_path": f"~/.gemini/config/sidecars/{sidecar_id}/sidecar.json",
+    }
+    print(json.dumps(tpl, ensure_ascii=False, indent=2))
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="flight_cli.py", description="Flight Monitor Deterministic CLI v1.0")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="Environment and asset check").set_defaults(func=cmd_doctor)
+
+    p_st = sub.add_parser("status", help="Inspect one monitor or list all monitors under monitors/")
+    p_st.add_argument("task_key", nargs="?", default=None)
+    p_st.set_defaults(func=cmd_status)
+
+    p_s = sub.add_parser("search", help="Zero-API-key concurrent direct search (single pair or multi-airport/region + auto open-jaw)")
+    p_s.add_argument("--from", dest="origin", required=True, help="Origin IATA(s) or preset (e.g. PVG, PVG,SHA, SHANGHAI)")
+    p_s.add_argument("--to", dest="destination", required=True, help="Destination IATA(s) or preset (e.g. MAD, MAD,BCN,PRG, EUROPE, SCHENGEN)")
+    p_s.add_argument("--depart", required=True, help="Departure date YYYY-MM-DD (or window start when --depart-end is set)")
+    p_s.add_argument("--depart-end", dest="depart_end", default=None, help="Optional exact departure window end YYYY-MM-DD (auto-prunes spillover days)")
+    p_s.add_argument("--return", dest="return_date", default=None, help="Optional return date YYYY-MM-DD (or window start when --return-end is set)")
+    p_s.add_argument("--return-end", dest="return_end", default=None, help="Optional exact return window end YYYY-MM-DD (auto-prunes spillover days)")
+    p_s.add_argument("--per-day", dest="per_day", action="store_true", default=True, help="Query every date in a multi-day window individually so each day gets its own 15-flight quota (default: ON)")
+    p_s.add_argument("--no-per-day", dest="per_day", action="store_false", help="Merge multi-day window into fewer center+/-flex queries instead of querying each day individually")
+    p_s.add_argument("--open-jaw", action="store_true", help="Sweep outbound + inbound one-ways concurrently and auto-compose open-jaw pairs")
+    p_s.add_argument("--include-roundtrip", action="store_true", help="Also blend combined ROUND_TRIP through-tickets into open-jaw sweeps (default on when --open-jaw + --return)")
+    p_s.add_argument("--no-include-roundtrip", action="store_true", help="Disable automatic round-trip blending during --open-jaw sweeps")
+    p_s.add_argument("--max-roundtrip-hubs", default="16", help="Dynamic Top-K destination hubs for blended ROUND_TRIP checks (integer or 'all'; default: 16)")
+    p_s.add_argument("--no-merge-city-inbound", action="store_true", help="Disable automatic metro city merge on inbound wide sweeps (>=15 hubs)")
+    p_s.add_argument("--no-region-radar", action="store_true", help="Disable 3-call Kiwi Region Wide-Radar Seed on regional sweeps")
+    p_s.add_argument("--smart-diy3", action="store_true", help="Stitch 3-ticket Smart DIY3 (intercontinental gateway + Ryanair/Wizz Air LCC hop) deals")
+    p_s.add_argument("--expand-origin-gateways", action="store_true", help="Opt-in (default OFF): also search nearby intercontinental origin hubs (e.g. HKG/ICN/XMN/CAN for PVG/SHA)")
+    p_s.add_argument("--search-mode", choices=["hybrid", "browser_only", "dual_compare"], default="hybrid", help="hybrid (Rule B default), browser_only (Rule A zero-API Explore+8-10 hub plan), or dual_compare (Rule A+B)")
+    p_s.add_argument("--checked-bags", type=int, default=0, choices=[0, 1, 2], help="Checked hold bags per adult for Kiwi native filter (default: 0 for backpacker bare fares)")
+    p_s.add_argument("--arrive-before", default=None, help="Optional hard return arrival cutoff YYYY-MM-DDTHH:MM:SS (prunes late return legs)")
+    p_s.add_argument("--arrive-tz", default="Asia/Shanghai", help="IANA timezone for --arrive-before (default: Asia/Shanghai)")
+    p_s.add_argument("--providers", default="fast", help="Comma-separated providers: fast (kiwi,ryanair,wizzair — default; Google Flights routed to browser subagent), google, kiwi, ryanair, wizzair, or all")
+    p_s.add_argument("--cabin", default="ECONOMY", choices=["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"])
+    p_s.add_argument("--adults", type=int, default=1)
+    p_s.add_argument("--currency", default="CNY")
+    p_s.add_argument("--max-stops", type=int, default=None)
+    p_s.add_argument("--airlines", default="", help="Optional comma-separated airline IATA filter (e.g. MU,CA)")
+    p_s.add_argument("--flex-days", type=int, default=0, help="Flexible +/- days for Kiwi/Ryanair (0-3)")
+    p_s.add_argument("--max-concurrency", type=int, default=6, help="Max concurrent workers for multi-airport sweep (default: 6; provider ceilings enforced)")
+    p_s.add_argument("--max-openjaw-pairs", type=int, default=80, help="Max composed open-jaw pairs (default: 80)")
+    p_s.add_argument("--check-flex", action="store_true", help="Also scan +/-3d price calendar for flex-date savings tips")
+    p_s.add_argument("--timeout", type=float, default=20.0)
+    p_s.add_argument("--limit", type=int, default=20)
+    p_s.add_argument("--output", default=None, help="Optional path to save search JSON for query/ingest")
+    p_s.set_defaults(func=cmd_search)
+
+    p_cal = sub.add_parser("calendar", help="Zero-API-key flexible multi-day price calendar sweep")
+    p_cal.add_argument("--from", dest="origin", required=True)
+    p_cal.add_argument("--to", dest="destination", required=True)
+    p_cal.add_argument("--start", dest="start_date", required=True, help="Start date YYYY-MM-DD")
+    p_cal.add_argument("--end", dest="end_date", required=True, help="End date YYYY-MM-DD")
+    p_cal.add_argument("--trip-days", type=int, default=None, help="Optional round-trip stay length in days")
+    p_cal.add_argument("--providers", default="all", help="google,ryanair,wizzair or all")
+    p_cal.add_argument("--cabin", default="ECONOMY", choices=["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"])
+    p_cal.add_argument("--adults", type=int, default=1)
+    p_cal.add_argument("--currency", default="CNY")
+    p_cal.add_argument("--max-stops", type=int, default=None)
+    p_cal.add_argument("--airlines", default="")
+    p_cal.add_argument("--timeout", type=float, default=18.0)
+    p_cal.add_argument("--output", default=None)
+    p_cal.set_defaults(func=cmd_calendar)
+
+    p_ba = sub.add_parser("buy-advice", help="SQLite historical price analysis & deterministic buy-timing recommendation")
+    p_ba.add_argument("task_key")
+    p_ba.add_argument("--run-id", default=None)
+    p_ba.add_argument("--lang", choices=["zh", "en"], default=None)
+    p_ba.set_defaults(func=cmd_buy_advice)
+
+    p_nf = sub.add_parser("notify", help="Send sanitized price-drop alert to an opt-in webhook (generic/telegram/feishu/discord/bark)")
+    p_nf.add_argument("task_key")
+    p_nf.add_argument("--webhook-url", default="")
+    p_nf.add_argument("--provider", choices=["generic", "telegram", "feishu", "discord", "bark"], default="generic")
+    p_nf.add_argument("--chat-id", default="", help="Telegram chat_id when --provider telegram")
+    p_nf.add_argument("--lang", choices=["zh", "en"], default=None)
+    p_nf.add_argument("--dry-run", action="store_true", help="Print sanitized webhook payload without sending")
+    p_nf.set_defaults(func=cmd_notify)
+
+    p_q = sub.add_parser("query", help="Stateless one-shot QUERY run (in-memory SQLite, zero monitors/ residue)")
+    p_q.add_argument("--config", required=True)
+    p_q.add_argument("--input", required=True)
+    p_q.add_argument("--offline-fx", default=None)
+    p_q.add_argument("--currencies", default="")
+    p_q.add_argument("--now", default=None)
+    p_q.add_argument("--allow-missing-evidence", action="store_true")
+    p_q.add_argument("--export-excel-dir", default=None, help="Optional directory to export one-shot .xlsx")
+    p_q.add_argument("--export-html-dir", default=None, help="Optional directory to export single-file interactive .html dashboard")
+    p_q.add_argument("--export-ics-dir", default=None, help="Optional directory to export RFC 5545 .ics calendar for TOP1 itinerary")
+    p_q.add_argument("--lang", choices=["zh", "en"], default=None, help="Output language for brief, Excel & HTML (zh or en)")
+    p_q.add_argument("--display-currency", default=None, help="Display currency for brief, Excel & HTML (CNY/USD/EUR/GBP/JPY/HKD/SGD/AUD/CAD)")
+    p_q.add_argument("--search-mode", choices=["hybrid", "browser_only", "dual_compare"], default=None, help="Override search mode label/hash (hybrid, browser_only, dual_compare)")
+    p_q.set_defaults(func=cmd_query)
+
+    p_oj = sub.add_parser("compose-openjaw", help="Compose open-jaw DIY2/DIY3 itineraries from outbound & inbound one-ways")
+    p_oj.add_argument("--input", required=True)
+    p_oj.add_argument("--output", default=None)
+    p_oj.add_argument("--max-pairs", type=int, default=80)
+    p_oj.set_defaults(func=cmd_compose_openjaw)
+
+    p_d3 = sub.add_parser("compose-diy3", help="Stitch 3-ticket Smart DIY3 itineraries (intercontinental gateway + regional LCC short-haul hop)")
+    p_d3.add_argument("--input", required=True)
+    p_d3.add_argument("--output", default=None)
+    p_d3.add_argument("--max-pairs", type=int, default=40)
+    p_d3.add_argument("--max-total-cny", type=float, default=None)
+    p_d3.set_defaults(func=cmd_compose_diy3)
+
+    p_wu = sub.add_parser("watch-upstream", help="Read-only upstream API & open-source ecosystem drift watcher (Google Flights / Kiwi / Ryanair / Wizz Air)")
+    p_wu.add_argument("--baseline", default=None, help="Path to upstream baseline JSON (default: assets/upstream_baseline.json)")
+    p_wu.add_argument("--save-baseline", default=None, help="Optional path to save updated baseline snapshot JSON")
+    p_wu.add_argument("--check-github", action="store_true", help="Also check public GitHub commits on reference flight-scraping projects")
+    p_wu.add_argument("--timeout", type=float, default=12.0)
+    p_wu.set_defaults(func=cmd_watch_upstream)
+
+    p_usc = sub.add_parser("upstream-sidecar-template", help="Generate DISABLED Antigravity sidecar template for weekly upstream API drift notifications")
+    p_usc.add_argument("--cron", default="CRON_TZ=Asia/Shanghai 0 9 * * 1")
+    p_usc.set_defaults(func=cmd_upstream_sidecar_template)
+
+    p_init = sub.add_parser("init", help="Initialize monitor directory, config, and SQLite ledger")
+    p_init.add_argument("task_key")
+    p_init.add_argument("--config", required=True)
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing config.yaml if monitor already exists")
+    p_init.set_defaults(func=cmd_init)
+
+    p_upd = sub.add_parser("update", help="Update monitor config, recompute conditions_key, and record audit history")
+    p_upd.add_argument("task_key")
+    p_upd.add_argument("--patch-json", default=None, help="Path to JSON patch file or inline JSON object")
+    p_upd.add_argument("--set", dest="set_items", action="append", default=[], help="Dot-path override key.sub=val (repeatable)")
+    p_upd.add_argument("--reason", default="CONFIG_UPDATE")
+    p_upd.add_argument("--recompute-anchor", action="store_true", help="Re-derive anchor_date/anchor_tz from legs[0]")
+    p_upd.set_defaults(func=cmd_update)
+
+    p_pause = sub.add_parser("pause", help="Pause a monitor (reversible; gate returns PAUSED)")
+    p_pause.add_argument("task_key")
+    p_pause.add_argument("--reason", default="USER_PAUSED")
+    p_pause.add_argument("--force", action="store_true", help="Force pause even from a terminal state")
+    p_pause.set_defaults(func=cmd_pause)
+
+    p_res = sub.add_parser("resume", help="Resume a paused monitor (sets task_state=ACTIVE)")
+    p_res.add_argument("task_key")
+    p_res.add_argument("--reason", default="USER_RESUMED")
+    p_res.add_argument("--force", action="store_true", help="Force resume even from a terminal state")
+    p_res.set_defaults(func=cmd_resume)
+
+    p_stop = sub.add_parser("stop", help="Stop and archive a monitor (sets task_state=STOPPED, preserves all data)")
+    p_stop.add_argument("task_key")
+    p_stop.add_argument("--reason", default="USER_STOPPED")
+    p_stop.set_defaults(func=cmd_stop)
+
+    p_gate = sub.add_parser("gate", help="Evaluate countdown D, 90d cadence gate, and 45/30/25 alerts")
+    p_gate.add_argument("task_key")
+    p_gate.add_argument("--now", default=None)
+    p_gate.add_argument("--manual", action="store_true")
+    p_gate.add_argument("--slot-minutes", type=int, default=None, help="Slot granularity in minutes for sub-hourly schedules")
+    p_gate.add_argument("--dry-run", action="store_true", help="Evaluate gate without mutating config.yaml on auto-stop")
+    p_gate.set_defaults(func=cmd_gate)
+
+    p_fx = sub.add_parser("fx", help="Fetch or ingest unified FX snapshot")
+    p_fx.add_argument("task_key")
+    p_fx.add_argument("--run-id", required=True)
+    p_fx.add_argument("--currencies", default="")
+    p_fx.add_argument("--live", action="store_true")
+    p_fx.add_argument("--force-refresh", action="store_true", help="Re-fetch already cached currencies for this run_id")
+    p_fx.add_argument("--offline-json", default=None)
+    p_fx.set_defaults(func=cmd_fx)
+
+    p_cov = sub.add_parser("plan-coverage", help="Compute SMART 24h or FULL coverage plan")
+    p_cov.add_argument("task_key")
+    p_cov.add_argument("--cycle-id", default=None)
+    p_cov.add_argument("--now", default=None)
+    p_cov.add_argument("--remaining-runs", type=int, default=1)
+    p_cov.set_defaults(func=cmd_plan_coverage)
+
+    p_ing = sub.add_parser("ingest", help="Validate, convert FX, rank, compute history stats, and persist run")
+    p_ing.add_argument("task_key")
+    p_ing.add_argument("--run-id", required=True)
+    p_ing.add_argument("--input", required=True)
+    p_ing.add_argument("--now", default=None)
+    p_ing.add_argument("--allow-missing-evidence", action="store_true")
+    p_ing.add_argument("--partial-retry", action="store_true", help="Merge non-overlapping prior ranked itineraries on same-run retry")
+    p_ing.add_argument("--export-excel", action="store_true", help="Export and verify .xlsx in the same process after ingest")
+    p_ing.add_argument("--export-html", action="store_true", help="Export single-file interactive .html dashboard in the same process")
+    p_ing.add_argument("--export-ics", action="store_true", help="Export RFC 5545 .ics calendar for TOP1 itinerary in the same process")
+    p_ing.add_argument("--keep-latest", type=int, default=None, help="Optional retention cap for old .xlsx/.html files")
+    p_ing.add_argument("--render-brief", action="store_true", help="Render Section 10 Markdown briefing into JSON output['brief'] in the same process")
+    p_ing.add_argument("--lang", choices=["zh", "en"], default=None, help="Output language for Excel, HTML & brief (zh or en)")
+    p_ing.add_argument("--display-currency", default=None, help="Display currency for Excel, HTML & brief (CNY/USD/EUR/GBP/JPY/HKD/SGD)")
+    p_ing.add_argument("--search-mode", choices=["hybrid", "browser_only", "dual_compare"], default=None, help="Override search mode label/hash (hybrid, browser_only, dual_compare)")
+    p_ing.set_defaults(func=cmd_ingest)
+
+    p_ex = sub.add_parser("export-excel", help="Export human-readable multi-sheet full-history .xlsx and verify")
+    p_ex.add_argument("task_key")
+    p_ex.add_argument("--run-id", default=None)
+    p_ex.add_argument("--keep-latest", type=int, default=None, help="Optional retention cap for old .xlsx files in exports/")
+    p_ex.add_argument("--lang", choices=["zh", "en"], default=None, help="Workbook language (zh or en)")
+    p_ex.add_argument("--display-currency", default=None, help="Display currency (CNY/USD/EUR/GBP/JPY/HKD/SGD)")
+    p_ex.set_defaults(func=cmd_export_excel)
+
+    p_ht = sub.add_parser("export-html", help="Export single-file offline interactive HTML flight-deals dashboard")
+    p_ht.add_argument("task_key")
+    p_ht.add_argument("--run-id", default=None)
+    p_ht.add_argument("--keep-latest", type=int, default=None, help="Optional retention cap for old .html files in exports/")
+    p_ht.add_argument("--lang", choices=["zh", "en"], default=None, help="Dashboard language (zh or en)")
+    p_ht.add_argument("--display-currency", default=None, help="Display currency (CNY/USD/EUR/GBP/JPY/HKD/SGD)")
+    p_ht.set_defaults(func=cmd_export_html)
+
+    p_ics = sub.add_parser("export-ics", help="Export RFC 5545 (.ics) flight calendar with exact UTC times and check-in reminders")
+    p_ics.add_argument("task_key")
+    p_ics.add_argument("--itinerary-id", default=None, help="Itinerary ID to export (default: latest TOP1)")
+    p_ics.add_argument("--run-id", default=None)
+    p_ics.add_argument("--output", default=None, help="Optional output .ics path")
+    p_ics.add_argument("--lang", choices=["zh", "en"], default=None, help="Calendar event language (zh or en)")
+    p_ics.set_defaults(func=cmd_export_ics)
+
+    p_sync = sub.add_parser("record-sync", help="Record Google Sheets cloud sync outcome (SYNCED / SYNC_PENDING / DISABLED)")
+    p_sync.add_argument("task_key")
+    p_sync.add_argument("--run-id", required=True)
+    p_sync.add_argument("--status", required=True)
+    p_sync.set_defaults(func=cmd_record_sync)
+
+    p_br = sub.add_parser("render-brief", help="Render Section 10 Markdown briefing from SQLite")
+    p_br.add_argument("task_key")
+    p_br.add_argument("--run-id", default=None)
+    p_br.add_argument("--lang", choices=["zh", "en"], default=None, help="Briefing language (zh or en)")
+    p_br.add_argument("--display-currency", default=None, help="Display currency (CNY/USD/EUR/GBP/JPY/HKD/SGD)")
+    p_br.set_defaults(func=cmd_render_brief)
+
+    p_tr = sub.add_parser("export-for-travel", help="Export sanitized flights[] JSON for sibling travel workspace")
+    p_tr.add_argument("task_key")
+    p_tr.add_argument("--itinerary-id", required=True)
+    p_tr.add_argument("--run-id", default=None)
+    p_tr.add_argument("--status", default="booked")
+    p_tr.set_defaults(func=cmd_export_for_travel)
+
+    p_ce = sub.add_parser("compress-evidence", help="Compress L3 evidence screenshots (ffmpeg WebP / PowerShell JPEG fallback) and optionally prune old runs")
+    p_ce.add_argument("target_path", help="Single image file or evidence directory (recursive)")
+    p_ce.add_argument("--max-width", type=int, default=1440, help="Maximum pixel width (default: 1440; never upscales)")
+    p_ce.add_argument("--quality", type=int, default=78, help="Compression quality 1-100 (default: 78)")
+    p_ce.add_argument("--format", dest="fmt", choices=["webp", "jpg"], default="webp", help="Output format: webp (default) or jpg")
+    p_ce.add_argument("--keep-latest", type=int, default=None, help="Keep only the N newest run subdirectories/files under target directory")
+    p_ce.add_argument("--in-place", action="store_true", help="Delete original only after verified non-empty smaller output is written")
+    p_ce.set_defaults(func=cmd_compress_evidence)
+
+    p_sc = sub.add_parser("sidecar-template", help="Generate minimal-permission Antigravity sidecar.json template")
+    p_sc.add_argument("task_key")
+    p_sc.set_defaults(func=cmd_sidecar_template)
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

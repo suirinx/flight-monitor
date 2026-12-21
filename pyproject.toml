@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "flight-monitor"
+version = "1.0.0"
+description = "Zero-API-key multi-airport flight search, Smart DIY3 open-jaw stitcher, 54-airline baggage estimates, 199-country multi-passport visa alerts, SQLite buy-timing advisor, bilingual Excel/HTML/ICS exports, and local MCP server."
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Flight Monitor Contributors" }]
+requires-python = ">=3.11"
+keywords = [
+    "flights",
+    "flight-search",
+    "airfare",
+    "travel",
+    "open-jaw",
+    "mcp",
+    "google-flights",
+    "kiwi",
+    "ryanair",
+    "wizzair",
+    "visa",
+    "icalendar",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Office/Business",
+]
+dependencies = [
+    "openpyxl>=3.1.5",
+    "pyyaml>=6.0.2",
+    "tzdata>=2024.1",
+]
+
+[project.urls]
+Homepage = "https://github.com/suirinx/flight-monitor"
+Repository = "https://github.com/suirinx/flight-monitor"
+Documentation = "https://github.com/suirinx/flight-monitor#readme"
+"Live Demo" = "https://suirinx.github.io/flight-monitor/"
+Issues = "https://github.com/suirinx/flight-monitor/issues"
+
+[project.scripts]
+flight-monitor = "flight_monitor.cli:main"
+flight-monitor-mcp = "flight_monitor.mcp:main"
+
+[tool.hatch.build]
+exclude = ["**/__pycache__", "*.py[cod]"]
+
+[tool.hatch.build.targets.sdist.force-include]
+".agents/skills/flight-monitor/scripts" = ".agents/skills/flight-monitor/scripts"
+".agents/skills/flight-monitor/assets" = ".agents/skills/flight-monitor/assets"
+
+[tool.hatch.build.targets.wheel]
+packages = ["flight_monitor"]
+
+[tool.hatch.build.targets.wheel.force-include]
+".agents/skills/flight-monitor/scripts" = "flight_monitor/_runtime/scripts"
+".agents/skills/flight-monitor/assets" = "flight_monitor/_runtime/assets"

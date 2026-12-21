@@ -1,0 +1,5256 @@
+"""Comprehensive unit and end-to-end verification tests for Flight Monitor v1.0."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from openpyxl import load_workbook
+import yaml
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+from excel_exporter import CORE_SHEETS, export_and_verify_excel
+from fx_engine import (
+    FxRate,
+    cny_identity_rate,
+    convert_to_cny,
+    decompose_price_and_fx_change,
+    parse_boc_html,
+    parse_cfets_json,
+    parse_ecb_xml,
+)
+from ledger_db import (
+    compute_history_analytics,
+    connect_db,
+    get_sent_reminder_thresholds,
+    record_config_version,
+    record_reminder,
+    record_run_atomic,
+    save_fx_snapshot,
+)
+from ranking_engine import evaluate_itinerary, plan_coverage_units, rank_itineraries
+from time_gate import (
+    compute_conditions_key,
+    evaluate_schedule_gate,
+    parse_dt_to_utc,
+    validate_itinerary_windows,
+)
+from travel_bridge import export_itinerary_for_travel
+
+
+def _sample_config() -> dict:
+    return {
+        "rules_version": "1.0-antigravity",
+        "revision_date": "2026-12-20",
+        "task_key": "sha-tyo-202705",
+        "route_label": "上海⇄东京",
+        "task_state": "ACTIVE",
+        "mode": "MONITOR",
+        "trip_type": "ROUND_TRIP",
+        "legs": [
+            {
+                "origin": "SHA/PVG",
+                "destination": "TYO",
+                "departure_windows": [
+                    {
+                        "start": "2027-04-30T22:00:00",
+                        "end": "2027-04-30T23:59:59",
+                        "tz": "Asia/Shanghai",
+                        "include_start": False,
+                        "include_end": True,
+                    },
+                    {
+                        "start": "2027-05-01T00:00:00",
+                        "end": "2027-05-01T23:59:59",
+                        "tz": "Asia/Shanghai",
+                        "include_start": True,
+                        "include_end": True,
+                    },
+                ],
+                "arrival_window": None,
+            },
+            {
+                "origin": "TYO",
+                "destination": "SHA/PVG",
+                "departure_windows": [
+                    {
+                        "start": "2027-05-04T18:00:00",
+                        "end": "2027-05-05T06:00:00",
+                        "tz": "Asia/Tokyo",
+                        "include_start": False,
+                        "include_end": True,
+                    }
+                ],
+                "arrival_window": {
+                    "start": None,
+                    "end": "2027-05-05T09:00:00",
+                    "tz": "Asia/Shanghai",
+                    "include_start": True,
+                    "include_end": False,
+                },
+            },
+        ],
+        "passengers": {"adults": 1, "children": 0, "infants": 0},
+        "cabin": "ECONOMY",
+        "baggage": "UNKNOWN",
+        "visa_policy": "ANNOTATE_ONLY",
+        "price_basis": "TICKET_TOTAL",
+        "currency": "CNY",
+        "rank_mode": "ITINERARY_TOP5",
+        "coverage_mode": "SMART",
+        "direct_airline_preference": {"highlight_if_diff_lte_cny": 100, "highlight_if_diff_lte_pct": 2.0},
+        "airport_pool": {"airports": ["PVG", "SHA"], "mandatory": ["PVG"]},
+        "schedule": {
+            "tz": "Asia/Shanghai",
+            "anchor_date": "2027-04-30",
+            "anchor_tz": "Asia/Shanghai",
+            "far": {"days_gt": 90, "active_slots": ["08:00"]},
+            "near": {"days_lte": 90, "active_slots": ["00:00", "08:00", "16:00"]},
+        },
+        "alerts": {"days": [45, 30, 25], "once_per_threshold": True, "late": "MOST_URGENT_ONLY"},
+    }
+
+
+def _make_roundtrip_itinerary(
+    itinerary_id: str,
+    *,
+    out_fno: str = "MU523",
+    ret_fno: str = "MU524",
+    dep_local_out: str = "2027-05-01T00:30:00",
+    arr_local_out: str = "2027-05-01T04:30:00",
+    dep_local_ret: str = "2027-05-04T19:00:00",
+    arr_local_ret: str = "2027-05-04T21:30:00",
+    seller: str = "Trip.com",
+    seller_type: str = "OTA",
+    price_orig: str | None = "2400",
+    currency: str = "CNY",
+    tier: str = "REFRESHED",
+    evidence_path: str = "",
+    coverage_unit: str = "Google_Flights|BASE|PVG|TYO|2027-05-01",
+    dep_iata: str = "PVG",
+    extra_ticket_missing: bool = False,
+) -> dict:
+    tickets = [
+        {
+            "seller": seller,
+            "seller_type": seller_type,
+            "fare_class": "ECONOMY_LIGHT",
+            "currency": currency,
+            "price_orig": price_orig,
+            "mandatory_fee_orig": 0,
+            "baggage_summary": "含 1 件 7kg 手提，不含托运",
+            "cabin_kg": 7,
+            "verification_tier": tier,
+            "evidence_path": evidence_path,
+            "booking_url": f"https://example.com/book/{itinerary_id}",
+        }
+    ]
+    if extra_ticket_missing:
+        tickets.append(
+            {
+                "seller": "Kiwi",
+                "seller_type": "OTA",
+                "currency": "CNY",
+                "price_orig": None,
+                "verification_tier": "DISCOVERED",
+            }
+        )
+    return {
+        "itinerary_id": itinerary_id,
+        "coverage_unit": coverage_unit,
+        "legs": [
+            {
+                "segments": [
+                    {
+                        "operating_flight_no": out_fno,
+                        "dep_iata": dep_iata,
+                        "arr_iata": "NRT",
+                        "dep_local": dep_local_out,
+                        "arr_local": arr_local_out,
+                        "dep_tz": "Asia/Shanghai",
+                        "arr_tz": "Asia/Tokyo",
+                        "dep_terminal": "T1",
+                        "arr_terminal": "T2",
+                    }
+                ]
+            },
+            {
+                "segments": [
+                    {
+                        "operating_flight_no": ret_fno,
+                        "dep_iata": "NRT",
+                        "arr_iata": dep_iata,
+                        "dep_local": dep_local_ret,
+                        "arr_local": arr_local_ret,
+                        "dep_tz": "Asia/Tokyo",
+                        "arr_tz": "Asia/Shanghai",
+                        "dep_terminal": "T2",
+                        "arr_terminal": "T1",
+                    }
+                ]
+            },
+        ],
+        "tickets": tickets,
+    }
+
+
+class TestTimeGateAndAlerts(unittest.TestCase):
+    def test_strict_boundaries_and_multi_window(self) -> None:
+        cfg = _sample_config()
+        # Exact 22:00 on 04-30 MUST FAIL because "22:00 后" has include_start=False (strict >)
+        it_exact_22 = _make_roundtrip_itinerary("it-22", dep_local_out="2027-04-30T22:00:00", arr_local_out="2027-05-01T02:00:00")
+        ok, errs = validate_itinerary_windows([l["segments"] for l in it_exact_22["legs"]], cfg["legs"])
+        self.assertFalse(ok)
+        self.assertIn("DEP_WINDOW_OUT_OF_BOUNDS_LEG0", errs)
+
+        # 22:01 on 04-30 passes
+        it_2201 = _make_roundtrip_itinerary("it-2201", dep_local_out="2027-04-30T22:01:00", arr_local_out="2027-05-01T02:00:00")
+        ok2, _ = validate_itinerary_windows([l["segments"] for l in it_2201["legs"]], cfg["legs"])
+        self.assertTrue(ok2)
+
+        # 00:30 early morning on 05-01 passes via second window
+        it_sat_am = _make_roundtrip_itinerary("it-sat", dep_local_out="2027-05-01T00:30:00", arr_local_out="2027-05-01T04:30:00")
+        ok3, _ = validate_itinerary_windows([l["segments"] for l in it_sat_am["legs"]], cfg["legs"])
+        self.assertTrue(ok3)
+
+        # Exact 09:00 arrival on 05-05 MUST FAIL because "09:00 前" has include_end=False (strict <)
+        it_exact_09 = _make_roundtrip_itinerary("it-09", dep_local_ret="2027-05-05T05:30:00", arr_local_ret="2027-05-05T09:00:00")
+        ok4, errs4 = validate_itinerary_windows([l["segments"] for l in it_exact_09["legs"]], cfg["legs"])
+        self.assertFalse(ok4)
+        self.assertIn("ARR_WINDOW_OUT_OF_BOUNDS_LEG1", errs4)
+
+    def test_90_day_switch_and_45_30_25_alerts(self) -> None:
+        cfg = _sample_config()  # anchor_date = 2027-04-30 Asia/Shanghai
+
+        # D = 91 -> 2027-01-29 (Beijing 00:00 & 16:00 skipped; 08:00 runs)
+        g_91_00 = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-01-29T00:00:00", "Asia/Shanghai"))
+        g_91_08 = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-01-29T08:00:00", "Asia/Shanghai"))
+        g_91_16 = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-01-29T16:00:00", "Asia/Shanghai"))
+        self.assertEqual(g_91_00["days_remaining"], 91)
+        self.assertEqual(g_91_00["decision"], "SKIP_FAR_SLOT")
+        self.assertEqual(g_91_08["decision"], "RUN")
+        self.assertEqual(g_91_08["active_cadence"], "24H")
+        self.assertEqual(g_91_16["decision"], "SKIP_FAR_SLOT")
+
+        # D = 90 -> 2027-01-30 (all three 00/08/16 run!)
+        for hr in ("00:00:00", "08:00:00", "16:00:00"):
+            g_90 = evaluate_schedule_gate(cfg, parse_dt_to_utc(f"2027-01-30T{hr}", "Asia/Shanghai"))
+            self.assertEqual(g_90["days_remaining"], 90)
+            self.assertEqual(g_90["decision"], "RUN")
+            self.assertEqual(g_90["active_cadence"], "8H")
+
+        # D = 7 and D = 1 still 8H
+        g_7 = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-04-23T16:00:00", "Asia/Shanghai"))
+        g_1 = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-04-29T00:00:00", "Asia/Shanghai"))
+        self.assertEqual(g_7["active_cadence"], "8H")
+        self.assertEqual(g_1["active_cadence"], "8H")
+
+        # D = 45, 30, 25 alert once and dedup on retry
+        g_45 = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-03-16T08:00:00", "Asia/Shanghai"), sent_thresholds=set())
+        self.assertEqual(g_45["days_remaining"], 45)
+        self.assertEqual(g_45["due_threshold"], 45)
+        g_45_retry = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-03-16T16:00:00", "Asia/Shanghai"), sent_thresholds={45})
+        self.assertIsNone(g_45_retry["due_threshold"])
+
+        # First run at D = 24 -> ONLY sends 25, marks [45, 30] skipped!
+        g_24 = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-04-06T08:00:00", "Asia/Shanghai"), sent_thresholds=set())
+        self.assertEqual(g_24["days_remaining"], 24)
+        self.assertEqual(g_24["due_threshold"], 25)
+        self.assertEqual(g_24["skipped_thresholds"], [45, 30])
+
+        # Expired after 2027-05-02 -> STOPPED
+        g_exp = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-05-02T00:00:00", "Asia/Shanghai"))
+        self.assertEqual(g_exp["decision"], "STOPPED")
+        self.assertEqual(g_exp["reason"], "ALL_OUTBOUND_WINDOWS_EXPIRED")
+
+
+class TestFxAndPricing(unittest.TestCase):
+    def test_ecb_cross_rate_pdf_example(self) -> None:
+        xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <gesmes:Envelope xmlns:gesmes="http://www.gesmes.org/xml/2002-08-01" xmlns="http://www.ecb.int/vocabulary/2002-08-01/eurofxref">
+            <Cube><Cube time="2026-12-20">
+                <Cube currency="CNY" rate="8.0"/>
+                <Cube currency="HKD" rate="10.0"/>
+                <Cube currency="USD" rate="1.1"/>
+            </Cube></Cube>
+        </gesmes:Envelope>"""
+        rates = parse_ecb_xml(xml, {"HKD", "EUR", "USD"})
+        rates["CNY"] = cny_identity_rate()
+        cny_3000_hkd = convert_to_cny(Decimal("3000"), "HKD", rates)
+        self.assertEqual(cny_3000_hkd, Decimal("2400"))
+        self.assertLess(cny_3000_hkd, Decimal("2450"))
+
+    def test_cfets_and_boc_per_100_parsing(self) -> None:
+        cfets_raw = json.dumps(
+            {
+                "data": {"lastDate": "2026-12-20 09:15"},
+                "records": [
+                    {"vrtEName": "USD/CNY", "price": "7.2000"},
+                    {"vrtEName": "100JPY/CNY", "price": "4.8000"},
+                    {"vrtEName": "CNY/MYR", "price": "0.6250"},
+                ],
+            }
+        ).encode("utf-8")
+        res = parse_cfets_json(cfets_raw, {"USD", "JPY", "MYR"})
+        self.assertEqual(res["USD"].rate_decimal(), Decimal("7.2"))
+        self.assertEqual(res["JPY"].rate_decimal(), Decimal("0.048"))
+        self.assertEqual(res["MYR"].rate_decimal(), Decimal("1.6"))
+
+        boc_html = "<table><tr><td>港币</td><td>91.0</td><td>90.0</td><td>92.0</td><td>92.0</td><td>91.50</td><td>2026.12.20 10:00:00</td></tr></table>"
+        boc_res = parse_boc_html(boc_html, {"HKD"})
+        self.assertEqual(boc_res["HKD"].rate_decimal(), Decimal("0.915"))
+
+    def test_price_and_fx_decomposition_identity(self) -> None:
+        d = decompose_price_and_fx_change("3000", "0.80", "2900", "0.85")
+        self.assertEqual(d["price_effect_cny"], Decimal("-80.00"))
+        self.assertEqual(d["fx_effect_cny"], Decimal("145.00"))
+        self.assertEqual(d["total_delta_cny"], Decimal("65.00"))
+
+    def test_dedup_missing_fx_incomplete_diy_and_evidence_guard(self) -> None:
+        cfg = _sample_config()
+        fx = {
+            "CNY": cny_identity_rate(),
+            "HKD": FxRate("HKD", "0.8", "ECB", "https://ecb", "1", "EUR/CNY/HKD", "2026-12-20", "2026-12-20", "2026-12-20T00:00:00Z", "8/10", "8/10"),
+        }
+        with tempfile.TemporaryDirectory() as td:
+            shot = Path(td) / "checkout.png"
+            shot.write_bytes(b"fake-png")
+            # Same flight MU523/MU524 from two sellers: OTA 3000 HKD (=2400 CNY) vs Direct Airline 2460 CNY
+            it_ota = _make_roundtrip_itinerary("it-ota", seller="Trip.com", seller_type="OTA", price_orig="3000", currency="HKD", tier="BOOKING_CHECKED", evidence_path=str(shot))
+            it_dir = _make_roundtrip_itinerary("it-dir", seller="东方航空官网", seller_type="DIRECT_AIRLINE", price_orig="2460", currency="CNY", tier="BOOKING_CHECKED", evidence_path="")  # missing screenshot -> downgraded!
+            # Missing FX currency JPY -> must NOT enter ranking
+            it_jpy = _make_roundtrip_itinerary("it-jpy", out_fno="JL876", ret_fno="JL875", price_orig="50000", currency="JPY")
+            # Incomplete DIY2 -> must NOT enter ranking
+            it_diy_bad = _make_roundtrip_itinerary("it-diy-bad", out_fno="NH920", ret_fno="NH919", price_orig="1000", currency="CNY", extra_ticket_missing=True)
+
+            ev = [evaluate_itinerary(x, cfg, fx, require_booking_evidence=True) for x in (it_ota, it_dir, it_jpy, it_diy_bad)]
+            ranked, all_ev = rank_itineraries(ev, cfg)
+
+            # Same flight takes ONLY 1 slot!
+            self.assertEqual(len(ranked), 1)
+            self.assertEqual(ranked[0]["itinerary_id"], "it-ota")
+            self.assertEqual(ranked[0]["ticket_total_cny"], "2400.00")
+            self.assertEqual(ranked[0]["effective_tier"], "BOOKING_CHECKED")
+            self.assertIn("官网直出", ranked[0]["direct_airline_note"])
+
+            by_id = {x["itinerary_id"]: x for x in all_ev}
+            self.assertEqual(by_id["it-dir"]["effective_tier"], "REFRESHED")
+            self.assertFalse(by_id["it-jpy"]["eligible"])
+            self.assertIn("MISSING_RELIABLE_FX_JPY", by_id["it-jpy"]["elimination_reasons"])
+            self.assertFalse(by_id["it-diy-bad"]["eligible"])
+            self.assertIn("INCOMPLETE_TICKET_PRICE_2", by_id["it-diy-bad"]["elimination_reasons"])
+
+    def test_smart_coverage_ceil_rule(self) -> None:
+        all_units = [f"U{i}" for i in range(1, 26)]  # 25 total
+        completed = {"U1", "U2"}  # 23 remaining gaps
+        plan = plan_coverage_units(all_units, completed, {"U1"}, remaining_runs_including_current=2, coverage_mode="SMART")
+        self.assertEqual(plan["remaining_gaps_before_run"], 23)
+        self.assertEqual(plan["min_gap_quota"], 12)  # ceil(23 / 2) = 12
+        self.assertGreaterEqual(plan["gaps_scheduled"], 12)
+
+
+class TestLedgerHistoryExcelAndTravelBridge(unittest.TestCase):
+    def test_archive_idempotency_history_percentile_excel_and_bridge(self) -> None:
+        cfg = _sample_config()
+        ckey = compute_conditions_key(cfg)
+        fx = {"CNY": cny_identity_rate("2026-12-20T00:00:00+00:00")}
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "ledger.sqlite"
+            conn = connect_db(db_path)
+            try:
+                record_config_version(conn, task_key=cfg["task_key"], conditions_key=ckey, config=cfg, reason="INIT")
+
+                # Seed 5 prior scheduled runs to test percentile & 7d/30d/all lows
+                # Prior lows: 2300, 2400, 2500, 2600, 2500 (immediately preceding = 2500)
+                prior_prices = ["2300", "2400", "2500", "2600", "2500"]
+                for idx, pr in enumerate(prior_prices, start=1):
+                    rid = f"sha-tyo-202705_202612{10 + idx:02d}T0000Z"
+                    r_utc = f"2026-12-{10 + idx:02d}T00:00:00+00:00"
+                    save_fx_snapshot(conn, rid, fx)
+                    it_a = _make_roundtrip_itinerary(f"it-a-{idx}", price_orig=pr)
+                    ev = [evaluate_itinerary(it_a, cfg, fx, require_booking_evidence=False)]
+                    rk, ev = rank_itineraries(ev, cfg)
+                    cov = [{"unit_key": "Google_Flights|BASE|PVG|TYO|2027-05-01", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}]
+                    an = compute_history_analytics(
+                        conn,
+                        run_id=rid,
+                        run_utc=r_utc,
+                        conditions_key=ckey,
+                        price_basis="TICKET_TOTAL",
+                        is_manual=False,
+                        current_lowest_cny=Decimal(pr),
+                        current_completed_units={"Google_Flights|BASE|PVG|TYO|2027-05-01"},
+                        current_ranked=rk,
+                        current_evaluated=ev,
+                        current_fx=fx,
+                    )
+                    if idx < 5:
+                        self.assertIsNone(an["percentile"])  # < 5 prior runs -> N/A
+                    record_run_atomic(
+                        conn,
+                        run_id=rid,
+                        task_key=cfg["task_key"],
+                        is_manual=False,
+                        run_utc=r_utc,
+                        beijing_time=f"2026-12-{10 + idx:02d} 08:00",
+                        days_remaining=140 - idx,
+                        conditions_key=ckey,
+                        price_basis="TICKET_TOTAL",
+                        rank_mode="ITINERARY_TOP5",
+                        ranked=rk,
+                        evaluated=ev,
+                        coverage_records=cov,
+                        extra_unranked_flights=[],
+                        analytics=an,
+                    )
+
+                # Now Round 6: price drops from 2500 -> 2400 (-100, -4.00%), dist from 2300 = +4.35%,
+                # prior 5 runs = [2300, 2400, 2500, 2600, 2500] -> lower=1 (2300), equal=1 (2400) -> (1+0.5)/5*100 = 30.00%
+                rid6 = "sha-tyo-202705_20261216T0000Z"
+                r6_utc = "2026-12-16T00:00:00+00:00"
+                save_fx_snapshot(conn, rid6, fx)
+                it_a6 = _make_roundtrip_itinerary("it-a-6", price_orig="2400")
+                ev6 = [evaluate_itinerary(it_a6, cfg, fx, require_booking_evidence=False)]
+                rk6, ev6 = rank_itineraries(ev6, cfg)
+                unranked_b = [
+                    {
+                        "operating_flight_no": "9C8987",
+                        "dep_iata": "PVG",
+                        "arr_iata": "NRT",
+                        "dep_local": "2027-05-01T08:00:00",
+                        "arr_local": "2027-05-01T12:00:00",
+                        "dep_tz": "Asia/Shanghai",
+                        "arr_tz": "Asia/Tokyo",
+                        "source": "SpringAirlines",
+                    }
+                ]
+                cov6 = [{"unit_key": "Google_Flights|BASE|PVG|TYO|2027-05-01", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}]
+                an6 = compute_history_analytics(
+                    conn,
+                    run_id=rid6,
+                    run_utc=r6_utc,
+                    conditions_key=ckey,
+                    price_basis="TICKET_TOTAL",
+                    is_manual=False,
+                    current_lowest_cny=Decimal("2400"),
+                    current_completed_units={"Google_Flights|BASE|PVG|TYO|2027-05-01"},
+                    current_ranked=rk6,
+                    current_evaluated=ev6,
+                    current_fx=fx,
+                )
+                self.assertTrue(an6["mom_scope"]["comparable"])
+                self.assertEqual(an6["mom_scope"]["delta_cny"], "-100.00")
+                self.assertEqual(an6["mom_scope"]["delta_pct"], "-4.00")
+                self.assertEqual(an6["dist_from_all_low_pct"], "4.35")
+                self.assertEqual(an6["percentile"], "30.00")
+
+                record_run_atomic(
+                    conn,
+                    run_id=rid6,
+                    task_key=cfg["task_key"],
+                    is_manual=False,
+                    run_utc=r6_utc,
+                    beijing_time="2026-12-16 08:00",
+                    days_remaining=134,
+                    conditions_key=ckey,
+                    price_basis="TICKET_TOTAL",
+                    rank_mode="ITINERARY_TOP5",
+                    ranked=rk6,
+                    evaluated=ev6,
+                    coverage_records=cov6,
+                    extra_unranked_flights=unranked_b,
+                    analytics=an6,
+                )
+                count_before_retry = conn.execute("SELECT COUNT(*) FROM flight_records").fetchone()[0]
+                # Retry same run_id -> attempt_id increments to 2, row count MUST stay identical!
+                res_retry = record_run_atomic(
+                    conn,
+                    run_id=rid6,
+                    task_key=cfg["task_key"],
+                    is_manual=False,
+                    run_utc=r6_utc,
+                    beijing_time="2026-12-16 08:00",
+                    days_remaining=134,
+                    conditions_key=ckey,
+                    price_basis="TICKET_TOTAL",
+                    rank_mode="ITINERARY_TOP5",
+                    ranked=rk6,
+                    evaluated=ev6,
+                    coverage_records=cov6,
+                    extra_unranked_flights=unranked_b,
+                    analytics=an6,
+                )
+                self.assertEqual(res_retry["attempt_id"], 2)
+                count_after_retry = conn.execute("SELECT COUNT(*) FROM flight_records").fetchone()[0]
+                self.assertEqual(count_before_retry, count_after_retry)
+                # Confirm unranked flight B marked is_new=1 while flight A in rid6 marked is_new=0
+                r6_flights = {
+                    r["operating_flight_no"]: r["is_new"]
+                    for r in conn.execute("SELECT operating_flight_no, is_new FROM flight_records WHERE run_id = ?", (rid6,)).fetchall()
+                }
+                self.assertEqual(r6_flights["MU523"], 0)
+                self.assertEqual(r6_flights["9C8987"], 1)
+
+                # Export and verify 11-sheet core Excel
+                ex = export_and_verify_excel(
+                    conn,
+                    task_key=cfg["task_key"],
+                    route_label="上海⇄东京",
+                    exports_dir=root / "exports",
+                    run_id=rid6,
+                )
+                self.assertTrue(ex["verified"], ex["verify_errors"])
+                wb = load_workbook(ex["excel_path"])
+                for sname in CORE_SHEETS:
+                    self.assertIn(sname, wb.sheetnames)
+                self.assertEqual(wb["航班记录"].max_row - 1, count_after_retry)
+                wb.close()
+
+                # Export for travel bridge
+                bridge = export_itinerary_for_travel(conn, itinerary_id="it-a-6", run_id=rid6)
+                self.assertEqual(len(bridge["flights"]), 2)
+                self.assertEqual(bridge["flights"][0]["carrier"], "MU")
+                self.assertEqual(bridge["flights"][0]["flight_no"], "MU523")
+                self.assertEqual(bridge["flights"][0]["dep_tz"], "Asia/Shanghai")
+                self.assertEqual(bridge["flights"][0]["baggage"]["cabin_kg"], 7.0)
+
+                # Reminder atomic dedup
+                record_reminder(conn, task_key=cfg["task_key"], anchor_date="2027-04-30", threshold=45, reason="D<=45", status="SENT", planned_utc=r6_utc, sent_utc=r6_utc)
+                record_reminder(conn, task_key=cfg["task_key"], anchor_date="2027-04-30", threshold=45, reason="DUP", status="SENT", planned_utc=r6_utc, sent_utc=r6_utc)
+                self.assertEqual(get_sent_reminder_thresholds(conn, cfg["task_key"], "2027-04-30"), {45})
+                rem_rows = conn.execute("SELECT COUNT(*) FROM reminders").fetchone()[0]
+                self.assertEqual(rem_rows, 1)
+            finally:
+                conn.close()
+
+    def test_section11_exact_two_round_three_row_check(self) -> None:
+        """Exact Section 11 test: R1 flight A, R2 flight A unchanged + unranked B -> 3 rows, retry still 3 rows."""
+        cfg = _sample_config()
+        cfg["trip_type"] = "ONE_WAY"
+        cfg["legs"] = [cfg["legs"][0]]
+        ckey = compute_conditions_key(cfg)
+        fx = {"CNY": cny_identity_rate("2026-12-20T00:00:00+00:00")}
+
+        def _oneway(iid: str, fno: str, price: str) -> dict:
+            return {
+                "itinerary_id": iid,
+                "legs": [
+                    {
+                        "segments": [
+                            {
+                                "operating_flight_no": fno,
+                                "dep_iata": "PVG",
+                                "arr_iata": "NRT",
+                                "dep_local": "2027-05-01T08:00:00",
+                                "arr_local": "2027-05-01T12:00:00",
+                                "dep_tz": "Asia/Shanghai",
+                                "arr_tz": "Asia/Tokyo",
+                            }
+                        ]
+                    }
+                ],
+                "tickets": [
+                    {
+                        "seller": "Google Flights",
+                        "seller_type": "DIRECT_AIRLINE",
+                        "currency": "CNY",
+                        "price_orig": price,
+                        "verification_tier": "DISCOVERED",
+                    }
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            conn = connect_db(Path(td) / "ledger.sqlite")
+            try:
+                it_a = _oneway("a1", "MU523", "1200")
+                ev1 = [evaluate_itinerary(it_a, cfg, fx, require_booking_evidence=False)]
+                rk1, ev1 = rank_itineraries(ev1, cfg)
+                record_run_atomic(
+                    conn, run_id="R1", task_key="t1", is_manual=False, run_utc="2026-12-19T00:00:00+00:00",
+                    beijing_time="2026-12-19 08:00", days_remaining=132, conditions_key=ckey,
+                    price_basis="TICKET_TOTAL", rank_mode="ITINERARY_TOP5", ranked=rk1, evaluated=ev1,
+                    coverage_records=[], extra_unranked_flights=[], analytics={},
+                )
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM flight_records").fetchone()[0], 1)
+
+                unranked_b = [
+                    {
+                        "operating_flight_no": "9C8987",
+                        "dep_iata": "PVG",
+                        "arr_iata": "NRT",
+                        "dep_local": "2027-05-01T14:00:00",
+                        "arr_local": "2027-05-01T18:00:00",
+                        "dep_tz": "Asia/Shanghai",
+                        "arr_tz": "Asia/Tokyo",
+                    }
+                ]
+                for _attempt in range(2):
+                    record_run_atomic(
+                        conn, run_id="R2", task_key="t1", is_manual=False, run_utc="2026-12-20T00:00:00+00:00",
+                        beijing_time="2026-12-20 08:00", days_remaining=131, conditions_key=ckey,
+                        price_basis="TICKET_TOTAL", rank_mode="ITINERARY_TOP5", ranked=rk1, evaluated=ev1,
+                        coverage_records=[], extra_unranked_flights=unranked_b, analytics={},
+                    )
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM flight_records").fetchone()[0], 3)
+            finally:
+                conn.close()
+
+
+class TestCLISmoke(unittest.TestCase):
+    def test_cli_doctor(self) -> None:
+        cli = SCRIPTS_DIR / "flight_cli.py"
+        proc = subprocess.run([sys.executable, "-B", "-X", "utf8", str(cli), "doctor"], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout)
+        self.assertEqual(out["status"], "OK")
+        self.assertGreater(out["airports_loaded"], 300)
+
+    def test_cli_full_pipeline_and_airport_top10_intersection(self) -> None:
+        import os
+
+        cli = SCRIPTS_DIR / "flight_cli.py"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = dict(os.environ)
+            env["FLIGHT_MONITOR_DATA_DIR"] = str(root / "monitors")
+
+            def _run(*args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(cli), *args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=True,
+                )
+
+            cfg = _sample_config()
+            cfg["rank_mode"] = "AIRPORT_TOP10"
+            cfg_file = root / "init_cfg.yaml"
+            cfg_file.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+            # 1. init
+            r_init = json.loads(_run("init", "demo-route", "--config", str(cfg_file)).stdout)
+            self.assertEqual(r_init["task_key"], "demo-route")
+
+            # 2. gate
+            r_gate = json.loads(_run("gate", "demo-route", "--now", "2027-02-01T00:00:00Z").stdout)
+            self.assertEqual(r_gate["decision"], "RUN")
+            rid1 = r_gate["run_id"]
+
+            # 3. fx (offline json)
+            fx_json = root / "fx.json"
+            fx_json.write_text(
+                json.dumps(
+                    {
+                        "HKD": {
+                            "currency": "HKD",
+                            "rate_to_cny": "0.9",
+                            "source_name": "CFETS_CNY",
+                            "source_url": "https://www.chinamoney.com.cn/chinese/bkccpr/",
+                            "quote_unit": "1",
+                            "quote_direction": "HKD/CNY",
+                            "data_date": "2027-02-01",
+                            "published_at": "2027-02-01 09:15",
+                            "fetched_at_utc": "2027-02-01T00:00:00+00:00",
+                            "conversion_path": "0.9",
+                            "raw_value": "0.9",
+                            "fallback_reason": "",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _run("fx", "demo-route", "--run-id", rid1, "--offline-json", str(fx_json))
+
+            # 4. plan-coverage
+            r_cov = json.loads(_run("plan-coverage", "demo-route", "--remaining-runs", "2").stdout)
+            self.assertGreaterEqual(len(r_cov["planned_units"]), 2)
+
+            # 5. ingest Round 1 (two PVG flights + one SHA flight -> AIRPORT_TOP10 picks only 1 PVG + 1 SHA = 2!)
+            p1 = root / "r1.json"
+            p1.write_text(
+                json.dumps(
+                    {
+                        "run_utc": "2027-02-01T00:00:00+00:00",
+                        "itineraries": [
+                            _make_roundtrip_itinerary("pvg-cheap", out_fno="MU523", ret_fno="MU524", dep_iata="PVG", price_orig="2000", coverage_unit="Google_Flights|BASE|PVG|TYO|2027-05-01"),
+                            _make_roundtrip_itinerary("pvg-pricy", out_fno="JL876", ret_fno="JL875", dep_iata="PVG", price_orig="2500", coverage_unit="Google_Flights|BASE|PVG|TYO|2027-05-01"),
+                            _make_roundtrip_itinerary("sha-only", out_fno="NH970", ret_fno="NH969", dep_iata="SHA", price_orig="2200", coverage_unit="Google_Flights|BASE|SHA|TYO|2027-05-01"),
+                        ],
+                        "coverage": [
+                            {"unit_key": "Google_Flights|BASE|PVG|TYO|2027-05-01", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"},
+                            {"unit_key": "Google_Flights|BASE|SHA|TYO|2027-05-01", "source": "Google_Flights", "dep_iata": "SHA", "status": "PRICED"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_ing1 = json.loads(_run("ingest", "demo-route", "--run-id", rid1, "--input", str(p1)).stdout)
+            self.assertEqual(r_ing1["ranked_count"], 2)
+
+            # Round 2 with SHA blocked by CAPTCHA -> scope differs (MoM N/A) but intersection (PVG) comparable!
+            rid2 = "demo-route_20270201T0800Z"
+            _run("fx", "demo-route", "--run-id", rid2, "--offline-json", str(fx_json))
+            p2 = root / "r2.json"
+            p2.write_text(
+                json.dumps(
+                    {
+                        "run_utc": "2027-02-01T08:00:00+00:00",
+                        "itineraries": [
+                            _make_roundtrip_itinerary("pvg-r2", out_fno="MU523", ret_fno="MU524", dep_iata="PVG", price_orig="1900", coverage_unit="Google_Flights|BASE|PVG|TYO|2027-05-01"),
+                        ],
+                        "coverage": [
+                            {"unit_key": "Google_Flights|BASE|PVG|TYO|2027-05-01", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"},
+                            {"unit_key": "Google_Flights|BASE|SHA|TYO|2027-05-01", "source": "Google_Flights", "dep_iata": "SHA", "status": "BLOCKED_BY_CAPTCHA", "error_detail": "Turnstile challenge"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            r_ing2 = json.loads(_run("ingest", "demo-route", "--run-id", rid2, "--input", str(p2)).stdout)
+            self.assertEqual(r_ing2["summary"]["exec_status"], "PARTIAL")
+            self.assertFalse(r_ing2["analytics"]["mom_scope"]["comparable"])
+            self.assertEqual(r_ing2["analytics"]["mom_scope"]["reason"], "COVERAGE_SCOPE_DIFFERS")
+            self.assertTrue(r_ing2["analytics"]["mom_intersection"]["comparable"])
+            self.assertEqual(r_ing2["analytics"]["mom_intersection"]["intersection_size"], 1)
+            self.assertEqual(r_ing2["analytics"]["mom_intersection"]["delta_cny"], "-100.00")
+
+            # 6. export-excel (verifies 机场TOP10历史 sheet too!)
+            r_ex = json.loads(_run("export-excel", "demo-route", "--run-id", rid2).stdout)
+            self.assertTrue(r_ex["verified"], r_ex["verify_errors"])
+            self.assertIn("机场TOP10历史", r_ex["sheet_names"])
+
+            # 7. render-brief
+            brief = _run("render-brief", "demo-route", "--run-id", rid2).stdout
+            self.assertIn("航班比价", brief)
+            self.assertIn("File Preview", brief)
+
+            # 8. export-for-travel
+            tr = json.loads(_run("export-for-travel", "demo-route", "--itinerary-id", "pvg-r2", "--run-id", rid2).stdout)
+            self.assertEqual(len(tr["flights"]), 2)
+            self.assertEqual(tr["flights"][0]["dep_iata"], "PVG")
+
+            # 9. sidecar-template
+            sc = json.loads(_run("sidecar-template", "demo-route").stdout)
+            self.assertEqual(sc["builtin"], "schedule")
+            self.assertTrue(sc["args"][0].startswith("CRON_TZ=Asia/Shanghai"))
+            self.assertIn("DISABLED", sc["_note_for_agent"])
+
+    def test_v1_rev2_realworld_regression_fixes(self) -> None:
+        """Regression suite for real-world E2E bugs found in Shanghai<->Europe Rounds 1-2."""
+        cfg = _sample_config()
+        cfg["visa_policy"] = "HARD_FILTER"
+        cfg["excluded_transit_countries"] = ["US"]
+        cfg["legs"][1]["departure_windows"] = [
+            {
+                "start": "2027-02-11T00:00:00",
+                "end": "2027-02-14T00:00:00",
+                "tz": "LOCAL",
+                "include_start": True,
+                "include_end": False,
+            }
+        ]
+        cfg["legs"][0]["departure_windows"] = [
+            {
+                "start": "2027-02-05T00:00:00",
+                "end": "2027-02-08T00:00:00",
+                "tz": "Asia/Shanghai",
+                "include_start": True,
+                "include_end": False,
+            }
+        ]
+        cfg["legs"][1]["arrival_window"] = {
+            "start": None,
+            "end": "2027-02-14T09:00:00",
+            "tz": "Asia/Shanghai",
+            "include_start": True,
+            "include_end": False,
+        }
+        cfg["schedule"]["anchor_date"] = "2027-02-05"
+        cfg["schedule"]["slot_granularity_minutes"] = 10
+
+        # 1. Sub-hourly slot granularity prevents same-hour run_id collision
+        g1 = evaluate_schedule_gate(cfg, parse_dt_to_utc("2026-12-20T16:10:00", "Asia/Shanghai"))
+        g2 = evaluate_schedule_gate(cfg, parse_dt_to_utc("2026-12-20T16:20:00", "Asia/Shanghai"))
+        self.assertNotEqual(g1["run_id"], g2["run_id"])
+        self.assertTrue(g1["run_id"].endswith("T0810Z"))
+        self.assertTrue(g2["run_id"].endswith("T0820Z"))
+
+        # 2. tz='LOCAL' allows IST (UTC+3) 00:30 local on Feb 11 (which is Feb 10 22:30 CET!)
+        fx = {"CNY": cny_identity_rate("2026-12-20T00:00:00+00:00")}
+        it_ist = {
+            "itinerary_id": "ist-local-ok",
+            "visa_status": "OK",
+            "legs": [
+                {"segments": [{"operating_flight_no": "DV808", "dep_iata": "PVG", "arr_iata": "CIT", "dep_local": "2027-02-05T06:00:00", "arr_local": "2027-02-05T11:00:00"},
+                              {"operating_flight_no": "DV487", "dep_iata": "CIT", "arr_iata": "IST", "dep_local": "2027-02-05T15:10:00", "arr_local": "2027-02-05T18:40:00"}]},
+                {"segments": [{"operating_flight_no": "TK26", "dep_iata": "IST", "arr_iata": "PVG", "dep_local": "2027-02-11T00:30:00", "arr_local": "2027-02-11T15:45:00"}]},
+            ],
+            "tickets": [{"seller": "Trip.com", "seller_type": "OTA", "currency": "CNY", "price_orig": 7000, "verification_tier": "REFRESHED"}],
+        }
+        ev_ist = evaluate_itinerary(it_ist, cfg, fx, require_booking_evidence=False)
+        self.assertTrue(ev_ist["eligible"], ev_ist["elimination_reasons"])
+        self.assertEqual(ev_ist["seller_type_summary"], "OTA")  # NOT 'MIXED'!
+
+        # 3. Auto excluded-country transit detection -> excluded from TOP5 & counts, keeps CNY + '如果有签证可备选'
+        it_us_transit = {
+            "itinerary_id": "us-transit-auto-excl",
+            "visa_status": "OK",  # even if caller forgot to set VISA_REQUIRED, country=US triggers auto exclusion!
+            "legs": [
+                {"segments": [{"operating_flight_no": "MU587", "dep_iata": "PVG", "arr_iata": "JFK", "dep_local": "2027-02-05T11:30:00", "arr_local": "2027-02-05T13:30:00"},
+                              {"operating_flight_no": "DL202", "dep_iata": "JFK", "arr_iata": "ATH", "dep_local": "2027-02-05T17:30:00", "arr_local": "2027-02-06T09:30:00"}]},
+                {"segments": [{"operating_flight_no": "FM870", "dep_iata": "ATH", "arr_iata": "PVG", "dep_local": "2027-02-13T11:30:00", "arr_local": "2027-02-14T05:25:00"}]},
+            ],
+            "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 5993, "verification_tier": "DISCOVERED"}],
+        }
+        ev_us_excl = evaluate_itinerary(it_us_transit, cfg, fx, require_booking_evidence=False)
+        self.assertFalse(ev_us_excl["eligible"])
+        self.assertTrue(ev_us_excl["excluded_by_visa_alt"])
+        self.assertEqual(ev_us_excl["visa_alt_tag"], "如果有签证可备选")
+        self.assertEqual(ev_us_excl["ticket_total_cny"], "5993.00")
+
+        # 4. Automated impossible self-transfer guard (80m URC self-transfer rejected)
+        it_tight = {
+            "itinerary_id": "tight-self-xfer",
+            "visa_status": "OK",
+            "legs": [
+                {"segments": [{"operating_flight_no": "FM9223", "dep_iata": "PVG", "arr_iata": "URC", "dep_local": "2027-02-06T19:00:00", "arr_local": "2027-02-07T00:40:00"},
+                              {"operating_flight_no": "FS7962", "dep_iata": "URC", "arr_iata": "NQZ", "dep_local": "2027-02-07T02:00:00", "arr_local": "2027-02-07T01:50:00", "self_transfer": True}]},
+                {"segments": [{"operating_flight_no": "FM870", "dep_iata": "BUD", "arr_iata": "PVG", "dep_local": "2027-02-13T11:30:00", "arr_local": "2027-02-14T05:25:00"}]},
+            ],
+            "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 5811, "verification_tier": "REFRESHED"}],
+        }
+        ev_tight = evaluate_itinerary(it_tight, cfg, fx, require_booking_evidence=False)
+        self.assertFalse(ev_tight["eligible"])
+        self.assertTrue(any("TRANSFER_IMPOSSIBLE_SELF" in r for r in ev_tight["elimination_reasons"]))
+
+        # 5. Non-TOP5 BOOKING_CHECKED still populates booking_checked_lowest_cny, and visa-excluded doesn't inflate counts
+        with tempfile.TemporaryDirectory() as td:
+            shot = Path(td) / "l3.png"
+            shot.write_bytes(b"png")
+            cands = [ev_us_excl]
+            for i in range(6):
+                it_ok = {
+                    "itinerary_id": f"ok-{i}",
+                    "visa_status": "OK",
+                    "legs": [
+                        {"segments": [{"operating_flight_no": f"MU10{i}", "dep_iata": "PVG", "arr_iata": "BCN", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]},
+                        {"segments": [{"operating_flight_no": f"MU20{i}", "dep_iata": "BCN", "arr_iata": "PVG", "dep_local": "2027-02-12T10:00:00", "arr_local": "2027-02-13T05:00:00"}]},
+                    ],
+                    "tickets": [{
+                        "seller": "Trip.com",
+                        "seller_type": "OTA",
+                        "currency": "CNY",
+                        "price_orig": 6000 + i * 200,
+                        "verification_tier": "BOOKING_CHECKED" if i == 5 else "REFRESHED",
+                        "evidence_path": str(shot) if i == 5 else "",
+                    }],
+                }
+                cands.append(evaluate_itinerary(it_ok, cfg, fx, require_booking_evidence=True))
+            rk, all_ev = rank_itineraries(cands, cfg)
+            self.assertEqual(len(rk), 5)
+            conn = connect_db(Path(td) / "ledger.sqlite")
+            try:
+                summ = record_run_atomic(
+                    conn, run_id="R-REG", task_key="reg", is_manual=False,
+                    run_utc="2026-12-20T08:00:00+00:00", beijing_time="2026-12-20 16:00",
+                    days_remaining=47, conditions_key="abc", price_basis="TICKET_TOTAL",
+                    rank_mode="ITINERARY_TOP5", ranked=rk, evaluated=all_ev,
+                    coverage_records=[], extra_unranked_flights=[], analytics={},
+                )
+                self.assertEqual(summ["booking_checked_lowest_cny"], "7000.00")
+                self.assertEqual(summ["added_quotes_count"], 6)  # Visa-excluded alt NOT counted!
+                self.assertEqual(summ["excluded_visa_alt_count"], 1)
+                self.assertEqual(summ["new_flights_count"], 12)  # Only 6 valid RT = 12 flights, visa-excluded alt not counted!
+            finally:
+                conn.close()
+
+    def test_v1_rev3_tiered_visa_annotation_and_pricing_guards(self) -> None:
+        """Verify ANNOTATE_ONLY default visa tags, SCHENGEN override, MCT 30s/whitespace/DIY guards & pricing safety."""
+        cfg = _sample_config()
+        cfg["visa_policy"] = "ANNOTATE_ONLY"
+        cfg["user_visas"] = {"held": ["SCHENGEN"], "unsupported": ["US", "FR"]}
+        cfg["legs"][0]["departure_windows"] = [
+            {"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+        ]
+        cfg["legs"][1]["departure_windows"] = [
+            {"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}
+        ]
+        cfg["legs"][1]["arrival_window"] = {
+            "start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False
+        }
+        fx = {"CNY": cny_identity_rate("2026-12-20T00:00:00+00:00")}
+
+        # 1. Held SCHENGEN overrides unsupported FR -> PVG->CDG gets zero FR warning
+        it_cdg = {
+            "itinerary_id": "cdg-schengen-ok",
+            "legs": [
+                {"segments": [{"operating_flight_no": "MU553", "dep_iata": "PVG", "arr_iata": "CDG", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T16:30:00"}]},
+                {"segments": [{"operating_flight_no": "MU554", "dep_iata": "CDG", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T06:00:00"}]},
+            ],
+            "tickets": [{"seller": "Trip.com", "seller_type": "OTA", "currency": "CNY", "price_orig": 4800, "verification_tier": "REFRESHED"}],
+        }
+        ev_cdg = evaluate_itinerary(it_cdg, cfg, fx, require_booking_evidence=False)
+        self.assertTrue(ev_cdg["eligible"], ev_cdg["elimination_reasons"])
+        self.assertEqual(ev_cdg["visa_note"], "")
+
+        # 2. ANNOTATE_ONLY keeps ultra-low transit-visa fare ranked + concise tag (and NO visa_alt_tag misclass)
+        it_us_low = {
+            "itinerary_id": "us-transit-ultra-low",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "MU-587", "dep_iata": "PVG", "arr_iata": "JFK", "dep_local": "2027-02-05T11:30:00", "arr_local": "2027-02-05T13:30:00"},
+                    {"operating_flight_no": "AA66", "dep_iata": "JFK", "arr_iata": "BCN", "dep_local": "2027-02-05T18:00:00", "arr_local": "2027-02-06T08:00:00"},
+                ]},
+                {"segments": [{"operating_flight_no": "CA846", "dep_iata": "BCN", "arr_iata": "PVG", "dep_local": "2027-02-12T11:00:00", "arr_local": "2027-02-13T06:00:00"}]},
+            ],
+            "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 3200, "verification_tier": "REFRESHED"}],
+        }
+        ev_us = evaluate_itinerary(it_us_low, cfg, fx, require_booking_evidence=False)
+        self.assertTrue(ev_us["eligible"])
+        self.assertIn("⚠需美国签(JFK)", ev_us["visa_note"])
+        self.assertEqual(ev_us["visa_alt_tag"], "")
+
+        # 3. Automated transit visa checkpoints: London cross-airport, TPE, IST self, HAN self, ALG
+        def _two_seg_out(s1_arr: str, s2_dep: str, self_xfer: bool = False) -> dict:
+            return {
+                "legs": [
+                    {"segments": [
+                        {"operating_flight_no": "XX101", "dep_iata": "PVG", "arr_iata": s1_arr, "dep_local": "2027-02-05T06:00:00", "arr_local": "2027-02-05T11:00:00"},
+                        {"operating_flight_no": "XX102", "dep_iata": s2_dep, "arr_iata": "BUD", "dep_local": "2027-02-05T18:00:00", "arr_local": "2027-02-05T22:00:00", "self_transfer": self_xfer},
+                    ]},
+                    {"segments": [{"operating_flight_no": "FM870", "dep_iata": "BUD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T05:30:00"}]},
+                ],
+                "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 4500, "verification_tier": "REFRESHED"}],
+            }
+
+        self.assertIn("⚠伦敦跨机场需英签(LHR→STN)", evaluate_itinerary(_two_seg_out("LHR", "STN"), cfg, fx, require_booking_evidence=False)["visa_note"])
+        self.assertIn("⚠核实经台转机规定(TPE)", evaluate_itinerary(_two_seg_out("TPE", "TPE"), cfg, fx, require_booking_evidence=False)["visa_note"])
+        # Effective 2026-01-02 Turkey is 90-day visa-free for PRC ordinary passports -> IST self-transfer has ZERO visa warning!
+        self.assertEqual(evaluate_itinerary(_two_seg_out("IST", "IST", True), cfg, fx, require_booking_evidence=False)["visa_note"], "")
+        self.assertIn("⚠自转入境需越签(HAN)", evaluate_itinerary(_two_seg_out("HAN", "HAN", True), cfg, fx, require_booking_evidence=False)["visa_note"])
+        self.assertIn("⚠核实阿尔及尔过境规定(ALG)", evaluate_itinerary(_two_seg_out("ALG", "ALG"), cfg, fx, require_booking_evidence=False)["visa_note"])
+
+        # 4. SCHENGEN in unsupported flags Schengen airports cleanly
+        cfg_nosch = dict(cfg)
+        cfg_nosch["user_visas"] = {"held": [], "unsupported": ["SCHENGEN"]}
+        ev_nosch = evaluate_itinerary(it_cdg, cfg_nosch, fx, require_booking_evidence=False)
+        self.assertTrue(ev_nosch["eligible"])
+        self.assertIn("⚠需申根签(CDG)", ev_nosch["visa_note"])
+
+        # 5. Non-visa failure + excluded transit hit MUST NOT be tagged as visa-excluded alt (both ANNOTATE_ONLY and HARD_FILTER)
+        it_bad_date_us = dict(it_us_low, itinerary_id="us-bad-date")
+        it_bad_date_us["legs"] = [
+            {"segments": [
+                {"operating_flight_no": "MU587", "dep_iata": "PVG", "arr_iata": "JFK", "dep_local": "2027-02-01T11:30:00", "arr_local": "2027-02-01T13:30:00"},
+                {"operating_flight_no": "AA66", "dep_iata": "JFK", "arr_iata": "BCN", "dep_local": "2027-02-01T18:00:00", "arr_local": "2027-02-02T08:00:00"},
+            ]},
+            it_us_low["legs"][1],
+        ]
+        ev_bad_ann = evaluate_itinerary(it_bad_date_us, cfg, fx, require_booking_evidence=False)
+        self.assertFalse(ev_bad_ann["eligible"])
+        self.assertEqual(ev_bad_ann["visa_alt_tag"], "")
+        cfg_hf = dict(cfg, visa_policy="HARD_FILTER", excluded_transit_countries=["US"])
+        ev_bad_hf = evaluate_itinerary(it_bad_date_us, cfg_hf, fx, require_booking_evidence=False)
+        self.assertFalse(ev_bad_hf["eligible"])
+        self.assertFalse(ev_bad_hf["excluded_by_visa_alt"])
+        self.assertEqual(ev_bad_hf["visa_alt_tag"], "")
+
+        # 6. 30-second self-transfer & whitespace-padded IATA & implicit DIY ticket-boundary self-transfer
+        it_30s = {
+            "itinerary_id": "30s-self",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": " URC ", "dep_local": "2027-02-05T06:00:00", "arr_local": "2027-02-05T10:00:00"},
+                    {"operating_flight_no": "MU2", "dep_iata": " URC ", "arr_iata": "IST", "dep_local": "2027-02-05T10:00:30", "arr_local": "2027-02-05T15:00:00", "self_transfer": True},
+                ]},
+                it_cdg["legs"][1],
+            ],
+            "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 4000, "verification_tier": "REFRESHED"}],
+        }
+        ev_30s = evaluate_itinerary(it_30s, cfg, fx, require_booking_evidence=False)
+        self.assertFalse(ev_30s["eligible"])
+        self.assertTrue(any("TRANSFER_IMPOSSIBLE_SELF" in r for r in ev_30s["elimination_reasons"]))
+        self.assertGreater(ev_30s["transit_minutes"], 0)
+
+        # Implicit DIY ticket-boundary self-transfer (80m gap across Ticket 1 & Ticket 2, no self_transfer flag!)
+        it_diy_80m = {
+            "itinerary_id": "diy-80m",
+            "risk_score": 0,
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "URC", "dep_local": "2027-02-05T06:00:00", "arr_local": "2027-02-05T10:00:00"},
+                    {"operating_flight_no": "TK2", "dep_iata": "URC", "arr_iata": "IST", "dep_local": "2027-02-05T11:20:00", "arr_local": "2027-02-05T16:00:00"},
+                ]},
+                it_cdg["legs"][1],
+            ],
+            "tickets": [
+                {"seller": "Trip.com", "seller_type": "OTA", "currency": "CNY", "price_orig": 2000, "verification_tier": "REFRESHED", "segment_indices": [0]},
+                {"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 2500, "verification_tier": "REFRESHED", "segment_indices": [1, 2]},
+            ],
+        }
+        ev_diy_80m = evaluate_itinerary(it_diy_80m, cfg, fx, require_booking_evidence=False)
+        self.assertFalse(ev_diy_80m["eligible"])
+        self.assertEqual(ev_diy_80m["risk_score"], 0)  # explicit risk_score=0 preserved!
+        self.assertTrue(any("TRANSFER_IMPOSSIBLE_SELF" in r for r in ev_diy_80m["elimination_reasons"]))
+
+        # 7. Negative/zero/Infinity price rejection, no baggage double-charge, relative evidence & directory guard, omitted itinerary_id hash uniqueness
+        with tempfile.TemporaryDirectory() as td:
+            cfg_ws = dict(cfg, workspace_dir=td)
+            ev_dir = Path(td) / "evidence" / "R1"
+            ev_dir.mkdir(parents=True)
+            shot = ev_dir / "shot.png"
+            shot.write_bytes(b"PNGDATA")
+
+            it_bad_px = dict(it_cdg, itinerary_id="bad-px", tickets=[{"seller": "X", "seller_type": "OTA", "currency": "CNY", "price_orig": "-50", "verification_tier": "REFRESHED"}])
+            self.assertFalse(evaluate_itinerary(it_bad_px, cfg_ws, fx)["eligible"])
+
+            # Relative evidence_path works; directory path rejected!
+            it_rel_ev = dict(it_cdg, itinerary_id="rel-ev", tickets=[{
+                "seller": "Trip.com", "seller_type": "OTA", "currency": "CNY", "price_orig": 4800,
+                "requested_baggage_fee_orig": 500, "requested_baggage_included": True,
+                "verification_tier": "BOOKING_CHECKED", "evidence_path": "evidence/R1/shot.png",
+            }])
+            ev_rel = evaluate_itinerary(it_rel_ev, cfg_ws, fx, require_booking_evidence=True)
+            self.assertEqual(ev_rel["effective_tier"], "BOOKING_CHECKED")
+            self.assertEqual(ev_rel["ticket_total_cny"], "4800.00")  # NOT double-charged 5300!
+
+            it_dir_ev = dict(it_cdg, itinerary_id="dir-ev", tickets=[{
+                "seller": "Trip.com", "seller_type": "OTA", "currency": "CNY", "price_orig": 4800,
+                "verification_tier": "BOOKING_CHECKED", "evidence_path": "evidence/R1",
+            }])
+            self.assertEqual(evaluate_itinerary(it_dir_ev, cfg_ws, fx, require_booking_evidence=True)["effective_tier"], "REFRESHED")
+
+            # Missing extra currency -> unknown_extras (not assumed CNY)
+            it_extra_noccy = dict(it_cdg, itinerary_id="no-ccy-extra", required_extras=[{"label": "AirportBus", "amount_orig": 50}])
+            ev_noccy = evaluate_itinerary(it_extra_noccy, cfg_ws, fx, require_booking_evidence=False)
+            self.assertFalse(ev_noccy["executable_complete"])
+            self.assertTrue(any("MISSING_CURRENCY" in x for x in ev_noccy["unknown_extras"]))
+
+            # Omitted itinerary_id for same flight at two times produces distinct IDs
+            it_no_id_1 = dict(it_cdg)
+            it_no_id_1.pop("itinerary_id")
+            it_no_id_2 = json.loads(json.dumps(it_no_id_1))
+            it_no_id_2["legs"][0]["segments"][0]["dep_local"] = "2027-02-05T14:00:00"
+            it_no_id_2["legs"][0]["segments"][0]["arr_local"] = "2027-02-05T20:30:00"
+            id1 = evaluate_itinerary(it_no_id_1, cfg_ws, fx, require_booking_evidence=False)["itinerary_id"]
+            id2 = evaluate_itinerary(it_no_id_2, cfg_ws, fx, require_booking_evidence=False)["itinerary_id"]
+            self.assertNotEqual(id1, id2)
+
+        # 8. EXECUTABLE_TOTAL ranking basis
+        cfg_exec = dict(cfg, price_basis="EXECUTABLE_TOTAL")
+        it_cheap_high_extra = dict(it_cdg, itinerary_id="cheap-tkt", required_extras=[{"label": "Hotel", "amount_orig": 1000, "currency": "CNY"}])
+        it_pricier_no_extra = dict(it_cdg, itinerary_id="pricy-tkt", legs=[
+            {"segments": [{"operating_flight_no": "AF111", "dep_iata": "PVG", "arr_iata": "CDG", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T16:30:00"}]},
+            it_cdg["legs"][1],
+        ], tickets=[{"seller": "AF", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": 5200, "verification_tier": "REFRESHED"}])
+        rk_ex, _ = rank_itineraries([
+            evaluate_itinerary(it_cheap_high_extra, cfg_exec, fx, require_booking_evidence=False),
+            evaluate_itinerary(it_pricier_no_extra, cfg_exec, fx, require_booking_evidence=False),
+        ], cfg_exec)
+        self.assertEqual(rk_ex[0]["itinerary_id"], "pricy-tkt")  # 5200 < 5800 executable total!
+
+    def test_v1_rev3_time_gate_cooldown_local_multi_tz_and_fx_safety(self) -> None:
+        """Verify multi-TZ LOCAL anchor/expiry, PLANNED/PAUSED/COOLDOWN_SKIP, conditions_key parity & FX safety."""
+        from fx_engine import _quantize_rate
+        from time_gate import all_outbound_windows_expired, resolve_anchor
+
+        # 1. Multi-TZ LOCAL resolve_anchor picks earliest UTC TZ (IST UTC+3 over LIS UTC+0)
+        cfg_eu = _sample_config()
+        cfg_eu["schedule"].pop("anchor_date", None)
+        cfg_eu["schedule"].pop("anchor_tz", None)
+        cfg_eu["airport_pool"] = {"airports": ["LIS", "FRA", "IST"], "mandatory": ["IST"]}
+        cfg_eu["legs"][0]["origin"] = "EUROPE"
+        cfg_eu["legs"][0]["departure_windows"] = [
+            {"start": "2027-10-06T00:00:00", "end": "2027-10-06T23:59:59", "tz": "LOCAL", "include_start": True, "include_end": True}
+        ]
+        ad, atz = resolve_anchor(cfg_eu)
+        self.assertEqual(ad.isoformat(), "2027-10-06")
+        self.assertEqual(atz, "Europe/Istanbul")
+
+        # Expiry uses westernmost origin TZ (at 2027-10-06T22:00Z, IST is already Oct 7 01:00, but LIS is still Oct 6 23:00 WEST -> NOT expired!)
+        self.assertFalse(all_outbound_windows_expired(cfg_eu, parse_dt_to_utc("2027-10-06T22:00:00Z")))
+        self.assertTrue(all_outbound_windows_expired(cfg_eu, parse_dt_to_utc("2027-10-07T00:00:01Z")))
+
+        # 2. PLANNED / PAUSED / COOLDOWN_SKIP / alerts.days=[]
+        cfg = _sample_config()
+        cfg["task_state"] = "PLANNED"
+        self.assertEqual(evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-02-01T00:00:00Z"))["decision"], "NOT_ACTIVE")
+        cfg["task_state"] = "PAUSED"
+        self.assertEqual(evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-02-01T00:00:00Z"))["decision"], "PAUSED")
+        cfg["task_state"] = "ACTIVE"
+        cfg["schedule"]["min_cooldown_minutes"] = 30
+        last_run = parse_dt_to_utc("2027-02-01T00:00:00Z")
+        g_cool = evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-02-01T00:15:00Z"), last_run_utc=last_run)
+        self.assertEqual(g_cool["decision"], "COOLDOWN_SKIP")
+        # Manual bypasses cooldown; >=30m passes cooldown
+        self.assertEqual(evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-02-01T00:15:00Z"), manual=True, last_run_utc=last_run)["decision"], "RUN")
+        self.assertEqual(evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-02-01T00:35:00Z"), last_run_utc=last_run)["decision"], "RUN")
+
+        cfg["alerts"] = {"days": []}
+        self.assertIsNone(evaluate_schedule_gate(cfg, parse_dt_to_utc("2027-04-06T08:00:00", "Asia/Shanghai"))["due_threshold"])
+
+        # 3. conditions_key parity with user_visas.held under HARD_FILTER vs ANNOTATE_ONLY
+        c_hf_no = dict(cfg, visa_policy="HARD_FILTER", excluded_transit_countries=["US"], user_visas={"held": [], "unsupported": ["US"]})
+        c_hf_held = dict(cfg, visa_policy="HARD_FILTER", excluded_transit_countries=["US"], user_visas={"held": ["US"], "unsupported": ["US"]})
+        self.assertNotEqual(compute_conditions_key(c_hf_no), compute_conditions_key(c_hf_held))
+        c_ann_1 = dict(cfg, visa_policy="ANNOTATE_ONLY", excluded_transit_countries=[])
+        c_ann_2 = dict(cfg, visa_policy="ANNOTATE_ONLY", excluded_transit_countries=["US"])
+        self.assertEqual(compute_conditions_key(c_ann_1), compute_conditions_key(c_ann_2))
+
+        # 4. FX safety: Infinity/0-unit rejected, no scientific notation, high-precision decomposition no AssertionError
+        bad_cfets = json.dumps({
+            "data": {"lastDate": "2026-12-20"},
+            "records": [
+                {"vrtEName": "USD/CNY", "price": "Infinity"},
+                {"vrtEName": "0EUR/CNY", "price": "8.0"},
+                {"vrtEName": "HKD/CNY", "price": "0.9000"},
+            ],
+        }).encode("utf-8")
+        parsed_c = parse_cfets_json(bad_cfets, {"USD", "EUR", "HKD"})
+        self.assertEqual(set(parsed_c.keys()), {"HKD"})
+        self.assertEqual(_quantize_rate(Decimal("10")), "10")
+        self.assertEqual(_quantize_rate(Decimal("0.0000001")), "0.0000001")
+        decomp = decompose_price_and_fx_change("1234.567890123456789", "7.1234567890123456789", "1199.987654321098765", "7.2345678901234567891")
+        self.assertIsNotNone(decomp["total_delta_cny"])
+
+    def test_v1_rev3_lifecycle_cli_retry_brief_and_multi_ticket_bridge(self) -> None:
+        """End-to-end CLI test for update/pause/resume/stop, partial retry, brief time-travel/refs, and DIY2 bridge."""
+        import os
+
+        cli = SCRIPTS_DIR / "flight_cli.py"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = dict(os.environ)
+            env["FLIGHT_MONITOR_DATA_DIR"] = str(root / "monitors")
+
+            def _run(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(cli), *args],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=check,
+                )
+
+            cfg = _sample_config()
+            cfg["task_state"] = "PLANNED"
+            cfg["cycle"] = {"id": "2027-02-01"}
+            cfg_file = root / "cfg.yaml"
+            cfg_file.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+            # 1. init transitions PLANNED -> ACTIVE, populates switch_at, blocks duplicate without --force
+            r_init = json.loads(_run("init", "life-test", "--config", str(cfg_file)).stdout)
+            self.assertTrue(r_init["switch_at"])
+            self.assertNotEqual(_run("init", "life-test", "--config", str(cfg_file), check=False).returncode, 0)
+
+            # 2. update: ISO timestamp, list index, 16:00, Norway 'NO' stay exact strings; protected key rejected!
+            r_upd = json.loads(
+                _run(
+                    "update", "life-test",
+                    "--set", "schedule.stop_at=2027-05-02T00:00:00+08:00",
+                    "--set", "legs.0.origin=PVG",
+                    "--set", 'schedule.far.active_slots=["08:00","16:00"]',
+                    "--set", 'user_visas.unsupported=["NO","CA"]',
+                    "--reason", "TEST_SAFE_UPDATE",
+                ).stdout
+            )
+            self.assertTrue(r_upd["conditions_changed"])
+            saved_cfg = yaml.safe_load((root / "monitors/life-test/config.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(saved_cfg["schedule"]["stop_at"], "2027-05-02T00:00:00+08:00")
+            self.assertEqual(saved_cfg["legs"][0]["origin"], "PVG")
+            self.assertEqual(saved_cfg["schedule"]["far"]["active_slots"], ["08:00", "16:00"])
+            self.assertEqual(saved_cfg["user_visas"]["unsupported"], ["NO", "CA"])
+            # Protected identity field must fail cleanly
+            self.assertNotEqual(_run("update", "life-test", "--set", "task_key=hacked", check=False).returncode, 0)
+
+            # 3. pause -> gate PAUSED -> resume -> gate RUN
+            _run("pause", "life-test")
+            self.assertEqual(json.loads(_run("gate", "life-test", "--now", "2027-02-01T00:00:00Z").stdout)["decision"], "PAUSED")
+            _run("resume", "life-test")
+            g_r1 = json.loads(_run("gate", "life-test", "--now", "2027-03-16T00:00:00Z").stdout)  # D=45 -> triggers 45d alert!
+            self.assertEqual(g_r1["decision"], "RUN")
+            self.assertEqual(g_r1["due_threshold"], 45)
+            rid1 = g_r1["run_id"]
+
+            # 4. Round 1 with DIY2 (2 legs x 2 segs, 2 tickets, NO segment_indices) + Airline_Direct quote + Excel sanitization
+            fx_json = root / "fx.json"
+            fx_json.write_text(json.dumps({
+                "USD": {
+                    "currency": "USD", "rate_to_cny": "7.0", "source_name": "CFETS_CNY",
+                    "source_url": "https://cfets", "quote_unit": "1", "quote_direction": "USD/CNY",
+                    "data_date": "2027-03-16", "published_at": "2027-03-16", "fetched_at_utc": "2027-03-16T00:00:00Z",
+                    "conversion_path": "7.0", "raw_value": "7.0", "fallback_reason": "",
+                }
+            }), encoding="utf-8")
+            _run("fx", "life-test", "--run-id", rid1, "--offline-json", str(fx_json))
+
+            diy2_it = {
+                "itinerary_id": "diy2-4seg",
+                "coverage_unit": "Google_Flights|BASE|PVG|TYO|2027-05-01",
+                "legs": [
+                    {"segments": [
+                        {"operating_flight_no": "MU523", "dep_iata": "PVG", "arr_iata": "KIX", "dep_local": "2027-05-01T00:30:00", "arr_local": "2027-05-01T03:30:00", "dep_tz": "Asia/Shanghai", "arr_tz": "Asia/Tokyo"},
+                        {"operating_flight_no": "NH99", "dep_iata": "KIX", "arr_iata": "NRT", "dep_local": "2027-05-01T06:30:00", "arr_local": "2027-05-01T08:00:00", "dep_tz": "Asia/Tokyo", "arr_tz": "Asia/Tokyo"},
+                    ]},
+                    {"segments": [
+                        {"operating_flight_no": "JL10", "dep_iata": "NRT", "arr_iata": "ICN", "dep_local": "2027-05-04T19:00:00", "arr_local": "2027-05-04T21:30:00", "dep_tz": "Asia/Tokyo", "arr_tz": "Asia/Seoul"},
+                        {"operating_flight_no": "OZ361", "dep_iata": "ICN", "arr_iata": "PVG", "dep_local": "2027-05-05T02:00:00", "arr_local": "2027-05-05T03:00:00", "dep_tz": "Asia/Seoul", "arr_tz": "Asia/Shanghai"},
+                    ]},
+                ],
+                "tickets": [
+                    {"seller": "ANA Direct", "seller_type": "DIRECT_AIRLINE", "currency": "USD", "price_orig": 200, "baggage_summary": "去程含23kg托运", "cabin_kg": 7, "verification_tier": "REFRESHED", "fare_class": "=CMD_FORMULA\x07"},
+                    {"seller": "JAL Direct", "seller_type": "DIRECT_AIRLINE", "currency": "USD", "price_orig": 220, "baggage_summary": "返程含20kg托运", "cabin_kg": 10, "verification_tier": "REFRESHED", "fare_class": "护照号123456"},
+                ],
+            }
+            p1 = root / "p1.json"
+            p1.write_text(json.dumps({
+                "run_utc": "2027-03-16T00:00:00+00:00",
+                "itineraries": [diy2_it],
+                "coverage": [
+                    {"unit_key": "Google_Flights|BASE|PVG|TYO|2027-04-30", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED", "cycle_id": "2027-02-01"},
+                    {"unit_key": "Trip.com|BASE|PVG|TYO|2027-04-30", "source": "Trip.com", "dep_iata": "PVG", "status": "FAILED", "cycle_id": "2027-02-01", "error_detail": "timeout"},
+                ],
+            }), encoding="utf-8")
+            _run("ingest", "life-test", "--run-id", rid1, "--input", str(p1))
+            r_ex1 = json.loads(_run("export-excel", "life-test", "--run-id", rid1).stdout)
+            self.assertTrue(r_ex1["verified"], r_ex1["verify_errors"])
+            self.assertEqual(r_ex1["row_counts"]["分票明细"], 4)  # ALL 4 segments mapped across 2 tickets!
+
+            # Verify travel_bridge per-ticket baggage & Chinese PII redaction
+            br_out = json.loads(_run("export-for-travel", "life-test", "--itinerary-id", "diy2-4seg", "--run-id", rid1).stdout)
+            self.assertEqual(len(br_out["flights"]), 4)
+            self.assertEqual(br_out["flights"][0]["baggage_summary"], "去程含23kg托运")
+            self.assertEqual(br_out["flights"][1]["baggage_summary"], "去程含23kg托运")
+            self.assertEqual(br_out["flights"][2]["baggage_summary"], "返程含20kg托运")
+            self.assertEqual(br_out["flights"][3]["baggage_summary"], "返程含20kg托运")
+
+            # Partial retry on same rid1 adding Trip.com keeps diy2-4seg (¥2940) while adding Trip.com (¥3500)!
+            p1_retry = root / "p1_retry.json"
+            p1_retry.write_text(json.dumps({
+                "run_utc": "2027-03-16T00:05:00+00:00",
+                "itineraries": [
+                    _make_roundtrip_itinerary("trip-r1-retry", out_fno="CA929", ret_fno="CA930", price_orig="3500", seller="Trip.com", coverage_unit="Trip.com|BASE|PVG|TYO|2027-04-30"),
+                ],
+                "coverage": [
+                    {"unit_key": "Trip.com|BASE|PVG|TYO|2027-04-30", "source": "Trip.com", "dep_iata": "PVG", "status": "PRICED", "cycle_id": "2027-02-01"},
+                ],
+            }), encoding="utf-8")
+            r_ing_retry = json.loads(_run("ingest", "life-test", "--run-id", rid1, "--input", str(p1_retry), "--partial-retry").stdout)
+            self.assertEqual(r_ing_retry["summary"]["exec_status"], "SUCCESS")
+            self.assertEqual(r_ing_retry["summary"]["lowest_cny"], "2940.00")  # Attempt 1 winner preserved!
+            r_ex1_retry = json.loads(_run("export-excel", "life-test", "--run-id", rid1).stdout)
+            self.assertTrue(r_ex1_retry["verified"])
+
+            # 5. Round 2 (8h later, still D=45): Airline_Direct WAF blocked -> prior-round reference appears, reminder NOT repeated!
+            rid2 = "life-test_20270316T0800Z"
+            _run("fx", "life-test", "--run-id", rid2, "--offline-json", str(fx_json))
+            p2 = root / "p2.json"
+            p2.write_text(json.dumps({
+                "run_utc": "2027-03-16T08:00:00+00:00",
+                "itineraries": [
+                    _make_roundtrip_itinerary("trip-r2", out_fno="CA929", ret_fno="CA930", price_orig="3400", seller="Trip.com", coverage_unit="Trip.com|BASE|PVG|TYO|2027-04-30"),
+                ],
+                "coverage": [
+                    {"unit_key": "Trip.com|BASE|PVG|TYO|2027-04-30", "source": "Trip.com", "dep_iata": "PVG", "status": "PRICED", "cycle_id": "2027-02-01"},
+                    {"unit_key": "Google_Flights|BASE|SHA|TYO|2027-04-30", "source": "Google_Flights", "dep_iata": "SHA", "status": "PRICED", "cycle_id": "2027-02-01"},
+                    {"unit_key": "Airline_Direct|BASE|PVG|TYO|2027-04-30", "source": "Airline_Direct", "dep_iata": "PVG", "status": "BLOCKED_BY_WAF", "cycle_id": "2027-02-01", "error_detail": "HTTP 503"},
+                ],
+            }), encoding="utf-8")
+            _run("ingest", "life-test", "--run-id", rid2, "--input", str(p2))
+            r_ex2 = json.loads(_run("export-excel", "life-test", "--run-id", rid2).stdout)
+            self.assertTrue(r_ex2["verified"])
+
+            brief1 = _run("render-brief", "life-test", "--run-id", rid1).stdout
+            brief2 = _run("render-brief", "life-test", "--run-id", rid2).stdout
+            # Reminder fires ONLY on rid1, NOT duplicated on rid2!
+            self.assertIn("【购票节点提醒】", brief1)
+            self.assertNotIn("【购票节点提醒】", brief2)
+            # Time-travel isolation: rid1 completed 2 units, rid2 completed 3 distinct units (SHA added)
+            self.assertIn("24h累计 2/4", brief1)
+            self.assertIn("24h累计 3/", brief2)
+            # Round 1 attaches rid1's Excel, NOT rid2's Excel!
+            self.assertIn(r_ex1_retry["filename"], brief1)
+            self.assertIn(r_ex2["filename"], brief2)
+            # Round 2 shows Airline_Direct prior-round read-only reference without polluting TOP1 (¥3400)!
+            self.assertIn("受阻源前轮参考（不入本轮榜）", brief2)
+            self.assertIn("Airline_Direct", brief2)
+            self.assertIn("¥2940.00", brief2)
+            self.assertIn("本轮已查最低 ¥3400.00", brief2)
+
+            # 6. Auto-stop locking on expiry + first_stop_notice once + terminal state guard
+            g_exp1 = json.loads(_run("gate", "life-test", "--now", "2027-05-03T00:00:00Z").stdout)
+            self.assertEqual(g_exp1["decision"], "STOPPED")
+            self.assertTrue(g_exp1["first_stop_notice"])
+            g_exp2 = json.loads(_run("gate", "life-test", "--now", "2027-05-03T08:00:00Z").stdout)
+            self.assertEqual(g_exp2["decision"], "STOPPED")
+            self.assertFalse(g_exp2["first_stop_notice"])
+            # Cannot resume from STOPPED without --force
+            self.assertNotEqual(_run("resume", "life-test", check=False).returncode, 0)
+            self.assertEqual(_run("resume", "life-test", "--force").returncode, 0)
+            _run("stop", "life-test", "--reason", "DONE_ARCHIVE")
+
+    def test_v1_rev4_round2_audit_regression_fixes(self) -> None:
+        """Regression suite verifying all 10 Round 2 audit findings remain permanently fixed."""
+        import os
+        from ledger_db import get_prior_source_reference
+        from time_gate import all_outbound_windows_expired, resolve_anchor
+
+        # 1. tz=None in all_outbound_windows_expired & anchor_tz='LOCAL' in resolve_anchor & custom far.days_gt
+        cfg_tz = _sample_config()
+        cfg_tz["airport_pool"] = {"airports": ["LIS", "LHR"], "mandatory": ["LHR"]}
+        cfg_tz["legs"][0]["origin"] = "EUROPE"
+        cfg_tz["legs"][0]["departure_windows"] = [
+            {"start": "2027-10-06T00:00:00", "end": "2027-10-06T23:59:59", "tz": None, "include_start": True, "include_end": True}
+        ]
+        # 2027-10-06T17:00Z = 18:00 London/Lisbon (6h left!) -> MUST NOT be expired!
+        self.assertFalse(all_outbound_windows_expired(cfg_tz, parse_dt_to_utc("2027-10-06T17:00:00Z")))
+
+        cfg_anc = dict(cfg_tz)
+        cfg_anc["airport_pool"] = {"airports": ["LIS", "IST"], "mandatory": ["IST"]}
+        cfg_anc["schedule"] = {
+            "tz": "Asia/Shanghai",
+            "anchor_date": "2027-05-01",
+            "anchor_tz": "LOCAL",
+            "far": {"days_gt": 60, "active_slots": ["08:00"]},
+            "near": {"days_lte": 60, "active_slots": ["00:00", "08:00", "16:00"]},
+        }
+        _, resolved_tz = resolve_anchor(cfg_anc)
+        self.assertEqual(resolved_tz, "Europe/Istanbul")
+        g_60 = evaluate_schedule_gate(cfg_anc, parse_dt_to_utc("2027-02-15T00:00:00Z"))
+        self.assertTrue(g_60["switch_at_local"].startswith("2027-03-02"), g_60["switch_at_local"])
+
+        # 2. Full CLI check: partial-retry lossless raw_itinerary, stale Excel prevention, PowerShell unquoted list,
+        #    selective anchor preservation, leading-space ' =' Excel sanitization, EXECUTABLE_TOTAL lowest_cny, Kiwi prefix match
+        cli = SCRIPTS_DIR / "flight_cli.py"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = dict(os.environ)
+            env["FLIGHT_MONITOR_DATA_DIR"] = str(root / "monitors")
+
+            def _run(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(cli), *args],
+                    capture_output=True, text=True, env=env, check=check,
+                )
+
+            cfg = _sample_config()
+            cfg["price_basis"] = "EXECUTABLE_TOTAL"
+            cfg["user_visas"] = {"held": [], "unsupported": ["CA"]}
+            cfg["schedule"]["anchor_date"] = "2027-05-05"  # explicit custom anchor
+            cfg_file = root / "cfg.yaml"
+            cfg_file.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+            _run("init", "r2-audit", "--config", str(cfg_file))
+
+            # PowerShell unquoted list [SCHENGEN,JP] parses into a real list; bare str on list rejected; legs.0.origin keeps custom anchor!
+            _run("update", "r2-audit", "--set", "user_visas.held=[SCHENGEN,JP]", "--set", "legs.0.origin=PVG", "--reason", "PS_LIST_AND_ANCHOR")
+            saved_cfg = yaml.safe_load((root / "monitors/r2-audit/config.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(saved_cfg["user_visas"]["held"], ["SCHENGEN", "JP"])
+            self.assertEqual(saved_cfg["schedule"]["anchor_date"], "2027-05-05")
+            self.assertNotEqual(_run("update", "r2-audit", "--set", "user_visas.held=NOT_A_LIST", check=False).returncode, 0)
+
+            # Ingest R1 with required_extras + unknown_extras + visa_note + leading-space ' =' formula + Kiwi.com(...) seller
+            rid1 = "r2-audit_20270201T0000Z"
+            p1 = root / "p1.json"
+            p1.write_text(json.dumps({
+                "run_utc": "2027-02-01T00:00:00+00:00",
+                "itineraries": [
+                    {
+                        "itinerary_id": "it-exec-1",
+                        "coverage_unit": "Google_Flights|BASE|PVG|TYO|2027-04-30",
+                        "required_extras": [
+                            {"label": "Bus", "amount_orig": 200, "currency": "CNY"},
+                            {"label": "Hotel", "amount_orig": None},
+                        ],
+                        "legs": [
+                            {"segments": [
+                                {"operating_flight_no": "AC26", "dep_iata": "PVG", "arr_iata": "YVR", "dep_local": "2027-05-01T10:00:00", "arr_local": "2027-05-01T05:30:00"},
+                                {"operating_flight_no": "AC3", "dep_iata": "YVR", "arr_iata": "NRT", "dep_local": "2027-05-01T13:00:00", "arr_local": "2027-05-02T15:00:00"},
+                            ]},
+                            {"segments": [
+                                {"operating_flight_no": "MU524", "dep_iata": "NRT", "arr_iata": "PVG", "dep_local": "2027-05-04T19:00:00", "arr_local": "2027-05-04T21:30:00"},
+                            ]},
+                        ],
+                        "tickets": [{
+                            "seller": "Kiwi.com(DIY2:AC+MU)", "seller_type": "OTA", "currency": "CNY",
+                            "price_orig": 3000, "fare_class": " =approx 100", "verification_tier": "REFRESHED",
+                        }],
+                    },
+                ],
+                "coverage": [
+                    {"unit_key": "Google_Flights|BASE|PVG|TYO|2027-04-30", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"},
+                    {"unit_key": "Trip.com|BASE|PVG|TYO|2027-04-30", "source": "Trip.com", "dep_iata": "PVG", "status": "FAILED"},
+                ],
+            }), encoding="utf-8")
+            ing1 = json.loads(_run("ingest", "r2-audit", "--run-id", rid1, "--input", str(p1)).stdout)
+            # EXECUTABLE_TOTAL uses 3000 + 200 = 3200.00!
+            self.assertEqual(ing1["summary"]["lowest_cny"], "3200.00")
+
+            # Export R1 Excel -> leading-space ' =' sanitized and passes verification!
+            ex1 = json.loads(_run("export-excel", "r2-audit", "--run-id", rid1).stdout)
+            self.assertTrue(ex1["verified"], ex1["verify_errors"])
+
+            # Partial retry on rid1 -> MUST preserve coverage_unit, required_extras (3200.00), unknown_extras (['Hotel']),
+            # NOT double visa_note, AND reset excel_verified so stale Attempt 1 Excel is NOT attached!
+            p1_retry = root / "p1_retry.json"
+            p1_retry.write_text(json.dumps({
+                "run_utc": "2027-02-01T00:05:00+00:00",
+                "itineraries": [
+                    _make_roundtrip_itinerary("it-trip-high", out_fno="CA929", ret_fno="CA930", price_orig="4500", seller="Trip.com", coverage_unit="Trip.com|BASE|PVG|TYO|2027-04-30"),
+                ],
+                "coverage": [
+                    {"unit_key": "Trip.com|BASE|PVG|TYO|2027-04-30", "source": "Trip.com", "dep_iata": "PVG", "status": "PRICED"},
+                ],
+            }), encoding="utf-8")
+            _run("ingest", "r2-audit", "--run-id", rid1, "--input", str(p1_retry), "--partial-retry")
+            conn = connect_db(root / "monitors/r2-audit/ledger.sqlite")
+            try:
+                th = conn.execute("SELECT * FROM top_history WHERE run_id = ? AND itinerary_id = 'it-exec-1'", (rid1,)).fetchone()
+                cq = conn.execute("SELECT * FROM candidate_quotes WHERE run_id = ? AND itinerary_id = 'it-exec-1'", (rid1,)).fetchone()
+                self.assertEqual(cq["coverage_unit"], "Google_Flights|BASE|PVG|TYO|2027-04-30")
+                self.assertEqual(th["executable_known_cny"], "3200.00")
+                self.assertEqual(json.loads(th["unknown_extras_json"]), ["Hotel"])
+                self.assertEqual(th["visa_note"].count("⚠需加拿大签(YVR)"), 1)
+
+                # Verify Kiwi prefix-anchored prior reference matches Kiwi.com(DIY2:...) even with empty coverage_unit!
+                conn.execute("UPDATE candidate_quotes SET coverage_unit = '' WHERE run_id = ? AND itinerary_id = 'it-exec-1'", (rid1,))
+                conn.commit()
+                ckey_cur = compute_conditions_key(saved_cfg)
+                refs = get_prior_source_reference(
+                    conn, current_run_id="r2-audit_20270201T0800Z", current_run_utc="2027-02-01T08:00:00+00:00",
+                    conditions_key=ckey_cur, price_basis="EXECUTABLE_TOTAL", blocked_sources=["Kiwi"],
+                )
+                self.assertEqual(len(refs), 1)
+                self.assertEqual(refs[0]["lowest_cny"], "3200.00")
+            finally:
+                conn.close()
+
+            # Before re-running export-excel after retry, render-brief MUST NOT attach stale Attempt 1 Excel!
+            brief_stale = _run("render-brief", "r2-audit", "--run-id", rid1).stdout
+            self.assertIn("尚未生成已核验 Excel", brief_stale)
+            ex1_new = json.loads(_run("export-excel", "r2-audit", "--run-id", rid1).stdout)
+            self.assertTrue(ex1_new["verified"])
+
+            # Ingest R2 (before R2 export-excel) -> MUST NOT attach R1's Excel!
+            rid2 = "r2-audit_20270201T0800Z"
+            p2 = root / "p2.json"
+            p2.write_text(json.dumps({
+                "run_utc": "2027-02-01T08:00:00+00:00",
+                "itineraries": [_make_roundtrip_itinerary("it-r2", price_orig="3800", coverage_unit="Google_Flights|BASE|PVG|TYO|2027-04-30")],
+                "coverage": [{"unit_key": "Google_Flights|BASE|PVG|TYO|2027-04-30", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}],
+            }), encoding="utf-8")
+            _run("ingest", "r2-audit", "--run-id", rid2, "--input", str(p2))
+            brief_r2_no_ex = _run("render-brief", "r2-audit", "--run-id", rid2).stdout
+            self.assertIn("尚未生成已核验 Excel", brief_r2_no_ex)
+            self.assertNotIn(ex1_new["filename"], brief_r2_no_ex)
+
+    def test_v1_rev5_holistic_audit_fixes_and_p1_upgrades(self) -> None:
+        """Verify all P0 anomalies and P1 upgrades from holistic release audit."""
+        import os
+
+        # 1. Asymmetric 5-seg 3-ticket DIY3 without segment_indices preserves 90m Cathay through-connection!
+        cfg = _sample_config()
+        cfg["legs"][0]["departure_windows"] = [
+            {"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+        ]
+        cfg["legs"][1]["departure_windows"] = [
+            {"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}
+        ]
+        cfg["legs"][1]["arrival_window"] = {
+            "start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False
+        }
+        fx = {"CNY": cny_identity_rate("2026-12-20T00:00:00+00:00")}
+        it_diy3 = {
+            "itinerary_id": "diy3-asym",
+            "risk_score": "",  # empty string must NOT crash int('')!
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "CX369", "dep_iata": "PVG", "arr_iata": "HKG", "dep_local": "2027-02-07T17:30:00", "arr_local": "2027-02-07T20:30:00"},
+                    {"operating_flight_no": "CX383", "dep_iata": "HKG", "arr_iata": "ZRH", "dep_local": "2027-02-07T22:00:00", "arr_local": "2027-02-08T06:00:00"},
+                    {"operating_flight_no": "VY1229", "dep_iata": "ZRH", "arr_iata": "BCN", "dep_local": "2027-02-08T10:00:00", "arr_local": "2027-02-08T12:00:00", "self_transfer": True},
+                ]},
+                {"segments": [
+                    {"operating_flight_no": "AH2015", "dep_iata": "BCN", "arr_iata": "ALG", "dep_local": "2027-02-12T19:05:00", "arr_local": "2027-02-12T20:25:00"},
+                    {"operating_flight_no": "AH3082", "dep_iata": "ALG", "arr_iata": "PVG", "dep_local": "2027-02-13T08:00:00", "arr_local": "2027-02-14T04:00:00"},
+                ]},
+            ],
+            "tickets": [
+                {"seller": "Cathay", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": 3000, "verification_tier": "REFRESHED"},
+                {"seller": "Vueling", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": 400, "verification_tier": "REFRESHED"},
+                {"seller": "AirAlgerie", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": 2800, "verification_tier": "REFRESHED"},
+            ],
+        }
+        ev_diy3 = evaluate_itinerary(it_diy3, cfg, fx, require_booking_evidence=False)
+        self.assertTrue(ev_diy3["eligible"], ev_diy3["elimination_reasons"])
+        self.assertEqual(ev_diy3["risk_score"], 2)
+
+        # Origin airport outside pool (NKG not in [PVG, SHA]) is rejected
+        it_nkg = json.loads(json.dumps(it_diy3))
+        it_nkg["legs"][0]["segments"][0]["dep_iata"] = "NKG"
+        ev_nkg = evaluate_itinerary(it_nkg, cfg, fx, require_booking_evidence=False)
+        self.assertFalse(ev_nkg["eligible"])
+        self.assertIn("ORIGIN_OUTSIDE_AIRPORT_POOL:NKG", ev_nkg["elimination_reasons"])
+
+        # 2. HARD_FILTER + SCHENGEN hash differentiation when held=['FR'] vs held=[]
+        c_sch_none = dict(cfg, visa_policy="HARD_FILTER", user_visas={"held": [], "unsupported": ["SCHENGEN"]})
+        c_sch_fr = dict(cfg, visa_policy="HARD_FILTER", user_visas={"held": ["FR"], "unsupported": ["SCHENGEN"]})
+        self.assertNotEqual(compute_conditions_key(c_sch_none), compute_conditions_key(c_sch_fr))
+
+        # 3. CLI tests: stateless `query`, `status`, `gate --dry-run`, `record-sync`, `price_triggers`,
+        #    invalid `--run-id` rejection, cycle_id auto-rotation, numeric Excel cells + updated 附件名, non-TOP5 export-for-travel
+        cli = SCRIPTS_DIR / "flight_cli.py"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = dict(os.environ)
+            env["FLIGHT_MONITOR_DATA_DIR"] = str(root / "monitors")
+
+            def _run(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(cli), *args],
+                    capture_output=True, text=True, env=env, check=check,
+                )
+
+            # Stateless `query` creates ZERO monitors/ files!
+            q_cfg = _sample_config()
+            q_cfg_path = root / "q_cfg.yaml"
+            q_cfg_path.write_text(yaml.safe_dump(q_cfg, allow_unicode=True), encoding="utf-8")
+            q_in_path = root / "q_in.json"
+            q_in_path.write_text(json.dumps({
+                "run_utc": "2027-02-01T00:00:00+00:00",
+                "itineraries": [_make_roundtrip_itinerary("q-1", price_orig="2100")],
+                "coverage": [{"unit_key": "Google_Flights|BASE|PVG|TYO|2027-04-30", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}],
+            }), encoding="utf-8")
+            fx_json = root / "fx.json"
+            fx_json.write_text(json.dumps({}), encoding="utf-8")
+            q_out = _run("query", "--config", str(q_cfg_path), "--input", str(q_in_path), "--offline-fx", str(fx_json)).stdout
+            self.assertIn("本次为单次查询，未建立定时任务与长期账本", q_out)
+            self.assertFalse((root / "monitors").exists())
+
+            # Init monitor with price_triggers and expired cycle deadline
+            m_cfg = _sample_config()
+            m_cfg["cycle"] = {"id": "2027-02-01", "deadline": "2027-02-02T00:00:00+08:00"}
+            m_cfg["notification"] = {"price_triggers": [{"label": "超值目标价", "max_cny": 2500}]}
+            m_cfg_path = root / "m_cfg.yaml"
+            m_cfg_path.write_text(yaml.safe_dump(m_cfg, allow_unicode=True), encoding="utf-8")
+            _run("init", "audit-mon", "--config", str(m_cfg_path))
+
+            # Invalid --run-id with colon rejected cleanly
+            self.assertNotEqual(_run("fx", "audit-mon", "--run-id", "bad:colon:id", "--offline-json", str(fx_json), check=False).returncode, 0)
+
+            # gate --dry-run on expired date does NOT mutate config.yaml to STOPPED
+            g_dry = json.loads(_run("gate", "audit-mon", "--now", "2027-05-05T00:00:00Z", "--dry-run").stdout)
+            self.assertEqual(g_dry["decision"], "STOPPED")
+            self.assertTrue(g_dry["dry_run"])
+            self.assertEqual(yaml.safe_load((root / "monitors/audit-mon/config.yaml").read_text(encoding="utf-8"))["task_state"], "ACTIVE")
+
+            # Ingest 6 itineraries (so #6 is outside TOP5) + check price_triggers + non-TOP5 export-for-travel!
+            rid1 = "audit-mon_20270201T0000Z"
+            its_6 = [
+                _make_roundtrip_itinerary(f"it-rank-{i}", out_fno=f"MU50{i}", ret_fno=f"MU60{i}", price_orig=str(2000 + i * 200), coverage_unit="Google_Flights|BASE|PVG|TYO|2027-04-30")
+                for i in range(1, 7)
+            ]
+            p1 = root / "p1.json"
+            p1.write_text(json.dumps({
+                "run_utc": "2027-02-01T00:00:00+00:00",
+                "itineraries": its_6,
+                "coverage": [{"unit_key": "Google_Flights|BASE|PVG|TYO|2027-04-30", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED", "cycle_id": "2027-02-01"}],
+            }), encoding="utf-8")
+            ing1 = json.loads(_run("ingest", "audit-mon", "--run-id", rid1, "--input", str(p1)).stdout)
+            self.assertEqual(len(ing1["price_trigger_hits"]), 1)
+
+            # plan-coverage on Day 2 (past cycle.deadline) auto-rotates to 2027-02-02 -> Day 1 unit NOT falsely marked done!
+            cov_d2 = json.loads(_run("plan-coverage", "audit-mon", "--now", "2027-02-02T01:00:00Z", "--remaining-runs", "1").stdout)
+            self.assertEqual(cov_d2["cycle_id"], "2027-02-02")
+            self.assertEqual(cov_d2["remaining_gaps_before_run"], 4)
+
+            # Non-TOP5 itinerary (#6) exports cleanly via export-for-travel!
+            tr6 = json.loads(_run("export-for-travel", "audit-mon", "--itinerary-id", "it-rank-6", "--run-id", rid1).stdout)
+            self.assertEqual(tr6["source_table"], "candidate_quotes")
+            self.assertEqual(len(tr6["flights"]), 2)
+
+            # record-sync + export-excel twice -> second workbook embeds NEW filename, numeric cells, relative path, 综合成本 column
+            _run("record-sync", "audit-mon", "--run-id", rid1, "--status", "SYNCED")
+            ex_a = json.loads(_run("export-excel", "audit-mon", "--run-id", rid1).stdout)
+            ex_b = json.loads(_run("export-excel", "audit-mon", "--run-id", rid1, "--keep-latest", "1").stdout)
+            self.assertTrue(ex_b["verified"], ex_b["verify_errors"])
+            self.assertEqual(len(list((root / "monitors/audit-mon/exports").glob("*.xlsx"))), 1)
+            wb = load_workbook(ex_b["excel_path"])
+            try:
+                self.assertEqual(wb["轮次汇总"]["S2"].value, ex_b["filename"])  # NEW filename, NOT ex_a!
+                self.assertIsInstance(wb["TOP5历史"]["F2"].value, (int, float))  # Numeric cell!
+                self.assertTrue(str(wb["总览"]["K2"].value).startswith("exports/"))  # Relative path!
+                cq_headers = [c.value for c in wb["候选报价"][1]]
+                self.assertIn("综合成本已知(CNY)", cq_headers)
+            finally:
+                wb.close()
+
+            # status + render-brief checks (price_trigger banner, SYNCED, no ¥N/A)
+            st = json.loads(_run("status", "audit-mon").stdout)
+            self.assertEqual(st["total_runs"], 1)
+            brief = _run("render-brief", "audit-mon", "--run-id", rid1).stdout
+            self.assertIn("【目标价触发】", brief)
+            self.assertIn("Sheets同步 SYNCED", brief)
+            self.assertNotIn("¥N/A", brief)
+            self.assertNotIn("¥暂无", brief)
+
+    def test_v1_rev6_top10_specialty_boards_openjaw_and_readable_excel(self):
+        """Verify ITINERARY_TOP10 default, ZERO_TRANSIT_TOP5 & CHECKED_BAG_TOP5, visa dedup/GB/KG, open-jaw composer & readable Excel."""
+        from ranking_engine import (
+            compose_open_jaw_itineraries,
+            describe_itinerary_structure,
+            has_checked_baggage_included,
+            has_pending_transit_visa,
+            rank_specialty_lists,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev_png = root / "l3_sample.png"
+            ev_png.write_bytes(b"\x89PNG\r\n\x1a\nfake-l3-png")
+            usd_rate = FxRate("USD", "7.0", "TEST", "https://example.test", "1", "DIRECT", "2026-12-20", "2026-12-20", "2026-12-20T13:00:00Z", "DIRECT", "7.0")
+            fx_snap = {"CNY": cny_identity_rate(), "USD": usd_rate}
+
+            cfg = {
+                "rules_version": "1.0-antigravity",
+                "revision_date": "2026-12-20",
+                "task_key": "eu-rev6-q",
+                "route_label": "上海⇄欧洲测试",
+                "mode": "QUERY",
+                "legs": [
+                    {
+                        "origin": "PVG/SHA",
+                        "destination": "EUROPE",
+                        "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-07T23:59:59", "tz": "Asia/Shanghai", "include_start": True, "include_end": True}],
+                        "arrival_window": None,
+                    },
+                    {
+                        "origin": "EUROPE",
+                        "destination": "PVG/SHA",
+                        "departure_windows": [{"start": "2027-02-11T00:00:00", "end": "2027-02-13T23:59:59", "tz": "LOCAL", "include_start": True, "include_end": True}],
+                        "arrival_window": {"start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False},
+                    },
+                ],
+                "passengers": {"adults": 1, "children": 0, "infants": 0},
+                "cabin": "ECONOMY",
+                "baggage": "UNKNOWN",
+                "visa_policy": "HARD_FILTER",
+                "user_visas": {"held": [], "unsupported": ["CA"]},
+                "excluded_transit_countries": ["CA"],
+                "price_basis": "TICKET_TOTAL",
+                "currency": "CNY",
+                # Omit rank_mode to verify default ITINERARY_TOP10
+                "airport_pool": {"airports": ["PVG", "SHA"], "mandatory": ["PVG"]},
+            }
+
+            # 1. Verify compose_open_jaw_itineraries builds valid chronological pairs with explicit segment_indices
+            out_ows = [
+                {
+                    "id": "cx-mad",
+                    "segments": [
+                        {"operating_flight_no": "CX369", "dep_iata": "PVG", "arr_iata": "HKG", "dep_local": "2027-02-07 17:30", "arr_local": "2027-02-07 20:35"},
+                        {"operating_flight_no": "CX297", "dep_iata": "HKG", "arr_iata": "MAD", "dep_local": "2027-02-08 12:40", "arr_local": "2027-02-08 20:30"},
+                    ],
+                    "ticket": {
+                        "seller": "Cathay Pacific Direct", "seller_type": "DIRECT_AIRLINE",
+                        "verification_tier": "BOOKING_CHECKED", "currency": "CNY", "price_orig": "2280",
+                        "baggage_summary": "1×7kg手提 + 1×23kg免费托运", "evidence_path": str(ev_png),
+                        "booking_url": "https://book.cathaypacific.com/test",
+                    },
+                },
+                {
+                    "id": "mf-lhr",
+                    "segments": [
+                        {"operating_flight_no": "MF8546", "dep_iata": "SHA", "arr_iata": "XMN", "dep_local": "2027-02-06 21:45", "arr_local": "2027-02-06 23:45"},
+                        {"operating_flight_no": "MF821", "dep_iata": "XMN", "arr_iata": "LHR", "dep_local": "2027-02-07 09:30", "arr_local": "2027-02-07 14:10"},
+                    ],
+                    "ticket": {
+                        "seller": "Booking.com", "seller_type": "OTA",
+                        "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2268",
+                        "baggage_summary": "1件免费手提，托运付费",
+                        "booking_url": "https://www.google.com/travel/flights/test-lhr",
+                    },
+                },
+            ]
+            in_ows = [
+                {
+                    "id": "ah-bcn-trip",
+                    "visa_note": "⚠核实阿尔及尔过境规定(ALG，Trip.com提示需提行李重挂)",
+                    "segments": [
+                        {"operating_flight_no": "AH2015", "dep_iata": "BCN", "arr_iata": "ALG", "dep_local": "2027-02-12 19:05", "arr_local": "2027-02-12 20:25"},
+                        {"operating_flight_no": "AH3082", "dep_iata": "ALG", "arr_iata": "PVG", "dep_local": "2027-02-13 08:00", "arr_local": "2027-02-14 04:00"},
+                    ],
+                    "ticket": {
+                        "seller": "Trip.com", "seller_type": "OTA",
+                        "verification_tier": "BOOKING_CHECKED", "currency": "CNY", "price_orig": "2672",
+                        "baggage_summary": "1×10kg手提 + 2×23kg免费托运", "evidence_path": str(ev_png),
+                        "booking_url": "https://www.trip.com/flights/test-ah",
+                    },
+                },
+                {
+                    "id": "demu-prg",
+                    "segments": [
+                        {"operating_flight_no": "DE4481", "dep_iata": "PRG", "arr_iata": "FRA", "dep_local": "2027-02-11 08:00", "arr_local": "2027-02-11 09:05"},
+                        {"operating_flight_no": "MU220", "dep_iata": "FRA", "arr_iata": "PVG", "dep_local": "2027-02-11 13:35", "arr_local": "2027-02-12 07:25"},
+                    ],
+                    "ticket": {
+                        "seller": "Kiwi.com", "seller_type": "OTA",
+                        "verification_tier": "BOOKING_CHECKED", "currency": "CNY", "price_orig": "3122.02",
+                        "baggage_summary": "1×6kg手提(+¥794加20kg托运)", "evidence_path": str(ev_png),
+                        "booking_url": "https://www.kiwi.com/test-prg",
+                    },
+                },
+            ]
+            composed = compose_open_jaw_itineraries(out_ows, in_ows)
+            self.assertEqual(len(composed), 4)
+            self.assertEqual(composed[0]["tickets"][0]["segment_indices"], [0, 1])
+            self.assertEqual(composed[0]["tickets"][1]["segment_indices"], [2, 3])
+
+            # Add bare-fare cheaper OTA on SAME flight set as cx-mad__ah-bcn-trip (¥4811 vs ¥4952 w/ checked bags!)
+            bare_same_flight = {
+                "itinerary_id": "bare-mad-bcn-ota",
+                "purchase_structure": "DIY2",
+                "visa_status": "OK",
+                "legs": composed[0]["legs"],
+                "tickets": [
+                    {"seller": "BudgetAir", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2244", "baggage_summary": "仅手提，托运付费", "booking_url": "https://budget.example/1", "segment_indices": [0, 1]},
+                    {"seller": "SmartFares", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2567", "baggage_summary": "托运需核实OTA口径", "booking_url": "https://smart.example/2", "segment_indices": [2, 3]},
+                ],
+            }
+            # Add a KG (BSZ) self-transfer itinerary, plus 8 clean itineraries to exceed TOP10, plus 1 Canada-transit alt
+            kg_self = {
+                "itinerary_id": "kg-bsz-self",
+                "purchase_structure": "DIY2",
+                "visa_status": "OK",
+                "legs": [
+                    {"segments": [{"operating_flight_no": "CA935", "dep_iata": "PVG", "arr_iata": "FRA", "dep_local": "2027-02-05 11:05", "arr_local": "2027-02-05 16:35"}]},
+                    {"segments": [
+                        {"operating_flight_no": "VF279", "dep_iata": "FRA", "arr_iata": "BSZ", "dep_local": "2027-02-11 20:50", "arr_local": "2027-02-12 05:05"},
+                        {"operating_flight_no": "CZ6006", "dep_iata": "BSZ", "arr_iata": "PVG", "dep_local": "2027-02-12 09:50", "arr_local": "2027-02-12 20:15", "self_transfer": True},
+                    ]},
+                ],
+                "tickets": [
+                    {"seller": "Kiwi.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "5700", "baggage_summary": "仅随身小包", "booking_url": "https://kiwi.example/kg", "segment_indices": [0, 1, 2]},
+                ],
+            }
+            clean_extras = [
+                {
+                    "itinerary_id": f"clean-single-{i}",
+                    "purchase_structure": "SINGLE",
+                    "visa_status": "OK",
+                    "legs": [
+                        {"segments": [{"operating_flight_no": f"CZ60{i:02d}", "dep_iata": "SHA", "arr_iata": "FRA", "dep_local": f"2027-02-05 0{i % 9 + 1}:00", "arr_local": f"2027-02-05 1{i % 9 + 1}:30"}]},
+                        {"segments": [{"operating_flight_no": f"CZ61{i:02d}", "dep_iata": "AMS", "arr_iata": "SHA", "dep_local": "2027-02-11 20:00", "arr_local": "2027-02-12 13:00"}]},
+                    ],
+                    "tickets": [
+                        {"seller": "China Southern Direct", "seller_type": "DIRECT_AIRLINE", "verification_tier": "BOOKING_CHECKED", "currency": "CNY", "price_orig": str(5800 + i * 100), "baggage_summary": "全程含1×23kg免费托运", "evidence_path": str(ev_png), "booking_url": f"https://csair.example/{i}", "segment_indices": [0, 1]},
+                    ],
+                }
+                for i in range(1, 9)
+            ]
+            ca_alt = {
+                "itinerary_id": "ca-yvr-alt",
+                "purchase_structure": "SINGLE",
+                "visa_status": "VISA_REQUIRED",
+                "legs": [
+                    {"segments": [
+                        {"operating_flight_no": "AC26", "dep_iata": "PVG", "arr_iata": "YVR", "dep_local": "2027-02-05 16:00", "arr_local": "2027-02-05 10:30"},
+                        {"operating_flight_no": "AC844", "dep_iata": "YVR", "arr_iata": "FRA", "dep_local": "2027-02-05 16:00", "arr_local": "2027-02-06 10:30"},
+                    ]},
+                    {"segments": [
+                        {"operating_flight_no": "AC845", "dep_iata": "FRA", "arr_iata": "YVR", "dep_local": "2027-02-12 10:00", "arr_local": "2027-02-12 11:30"},
+                        {"operating_flight_no": "AC25", "dep_iata": "YVR", "arr_iata": "PVG", "dep_local": "2027-02-12 14:30", "arr_local": "2027-02-13 18:30"},
+                    ]},
+                ],
+                "tickets": [
+                    {"seller": "Trip.com (Air Canada)", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "6578", "baggage_summary": "1×23kg免费托运", "booking_url": "https://trip.example/ac", "segment_indices": [0, 1, 2, 3]},
+                ],
+            }
+
+            all_raw = composed + [bare_same_flight, kg_self, ca_alt] + clean_extras
+            ev_all = [evaluate_itinerary(it, cfg, fx_snap) for it in all_raw]
+            by_id = {e["itinerary_id"]: e for e in ev_all}
+
+            # Verify smart ALG dedup (only 1 ALG warning, not duplicated!)
+            alg_it = by_id["oj-cx-mad__ah-bcn-trip"]
+            self.assertEqual(sum(1 for w in alg_it["visa_warnings"] if "ALG" in w), 1)
+            self.assertIn("Trip.com提示需提行李重挂", alg_it["visa_note"])
+            self.assertTrue(has_pending_transit_visa(alg_it))
+            self.assertTrue(has_checked_baggage_included(alg_it))
+
+            # Verify UK destination auto-warning & KG (BSZ) self-transfer auto-warning
+            lhr_it = by_id["oj-mf-lhr__demu-prg"]
+            self.assertIn("⚠需英国签证(LHR入境)", lhr_it["visa_note"])
+            self.assertTrue(has_pending_transit_visa(lhr_it))
+            self.assertIn("⚠自转入境需吉尔吉斯斯坦签(BSZ)", by_id["kg-bsz-self"]["visa_note"])
+            self.assertTrue(has_pending_transit_visa(by_id["kg-bsz-self"]))
+            self.assertFalse(has_checked_baggage_included(by_id["oj-cx-mad__demu-prg"]))  # PRG leg only has paid add-on hint!
+
+            # Verify ITINERARY_TOP10 default + L3 same-flight highlight + specialty TOP5 boards!
+            ranked, _ = rank_itineraries(ev_all, cfg)
+            self.assertEqual(len(ranked), 10)  # Default TOP10!
+            self.assertEqual(ranked[0]["itinerary_id"], "bare-mad-bcn-ota")  # ¥4811
+            self.assertIn("同程L3已核 ¥4952.00", ranked[0]["direct_airline_note"])
+
+            spec = rank_specialty_lists(ev_all, cfg, top_n=5)
+            self.assertEqual(len(spec["ZERO_TRANSIT_TOP5"]), 5)
+            self.assertTrue(all(not has_pending_transit_visa(x) for x in spec["ZERO_TRANSIT_TOP5"]))
+            self.assertEqual(spec["ZERO_TRANSIT_TOP5"][0]["itinerary_id"], "oj-cx-mad__demu-prg")  # ¥5402.02!
+            self.assertEqual(len(spec["CHECKED_BAG_TOP5"]), 5)
+            self.assertTrue(all(has_checked_baggage_included(x) for x in spec["CHECKED_BAG_TOP5"]))
+            # Checked-bag #1 MUST surface ¥4952 even though ¥4811 won main board on the same flight_set_key!
+            self.assertEqual(spec["CHECKED_BAG_TOP5"][0]["itinerary_id"], "oj-cx-mad__ah-bcn-trip")
+
+            # Verify human-readable structure formatter
+            desc = describe_itinerary_structure(alg_it["legs"], alg_it["tickets"], purchase_structure="DIY2")
+            self.assertIn("开口程", desc["route_overview"])
+            self.assertIn("2张单独出票", desc["ticket_structure_summary"])
+            self.assertIn("航程3h05m", desc["outbound_detail_text"])
+            self.assertIn("HKG同票中转等待 16h05m", desc["outbound_detail_text"])
+
+            # End-to-end CLI `query` test with --export-excel-dir verifying 精选方案速览, 任务配置(1 row!), hyperlinks & brief
+            cfg_p = root / "q_cfg.yaml"
+            in_p = root / "q_in.json"
+            fx_p = root / "q_fx.json"
+            ex_dir = root / "exports"
+            cfg_p.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+            fx_p.write_text(json.dumps({"USD": usd_rate.to_dict()}), encoding="utf-8")
+            in_p.write_text(
+                json.dumps(
+                    {
+                        "run_utc": "2026-12-20T13:30:00Z",
+                        "outbound_oneways": out_ows,
+                        "inbound_oneways": in_ows,
+                        "itineraries": [bare_same_flight, kg_self, ca_alt] + clean_extras,
+                        "coverage": [{"unit_key": "Google_Flights|BASE|PVG|EUROPE|2027-02-05", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            cli_path = SCRIPTS_DIR / "flight_cli.py"
+            res = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "query", "--config", str(cfg_p), "--input", str(in_p), "--offline-fx", str(fx_p), "--export-excel-dir", str(ex_dir)],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            self.assertIn("TOP10", res.stdout)
+            self.assertIn("【专题 · 零待核过境签最优 TOP5】", res.stdout)
+            self.assertIn("【专题 · 含托运行李最优 TOP5】", res.stdout)
+            xlsx_files = list(ex_dir.glob("*.xlsx"))
+            self.assertEqual(len(xlsx_files), 1)
+            wb = load_workbook(xlsx_files[0])
+            try:
+                self.assertEqual(wb.sheetnames[0], "精选方案速览")
+                self.assertIn("TOP10历史", wb.sheetnames)
+                self.assertIn("专题TOP5历史", wb.sheetnames)
+                self.assertEqual(wb["任务配置"].max_row - 1, 1)  # One-shot QUERY now records config!
+                # Verify clickable hyperlink in 分票明细 col W (23)
+                self.assertIsNotNone(wb["分票明细"]["W2"].hyperlink)
+                self.assertIn("航程", str(wb["精选方案速览"]["H2"].value))
+                # Verify 精选方案速览 contains all 4 sections
+                groups = {wb["精选方案速览"].cell(r, 1).value for r in range(2, wb["精选方案速览"].max_row + 1)}
+                self.assertEqual(groups, {"主榜TOP10", "零待核过境签最优TOP5", "含托运行李最优TOP5", "签证剔除备选(有签可备选)"})
+            finally:
+                wb.close()
+
+    def test_v1_rev7_global_199_visa_engine_and_workflow_audit_fixes(self) -> None:
+        """Verify 199-country PRC passport visa DB, default-closed fallback, baggage regex, Kiwi non-through label, partial-retry specialty preservation, and rank-ordered 分票明细."""
+        from ranking_engine import (
+            country_visa_policy,
+            describe_itinerary_structure,
+            has_pending_transit_visa,
+            is_visa_free_for_airport,
+            load_visa_policy,
+            ticket_has_checked_baggage,
+        )
+        from time_gate import load_airports
+
+        # 1. Verify 199-country visa DB completeness & 100% airports.min.json country coverage
+        vdb = load_visa_policy()
+        countries = vdb["countries"]
+        self.assertGreaterEqual(len(countries), 199)
+        self.assertEqual(sum(1 for v in countries.values() if v.get("schengen")), 29)
+        apt_ccs = {v["country"] for v in load_airports().values() if v.get("country")}
+        self.assertEqual(apt_ccs - set(countries.keys()), set())
+
+        # Port-limited visa-free checks (PH MNL/CEB yes, CRK/DVO no; KR CJU yes, ICN no)
+        self.assertTrue(is_visa_free_for_airport("PH", "MNL"))
+        self.assertTrue(is_visa_free_for_airport("PH", "CEB"))
+        self.assertFalse(is_visa_free_for_airport("PH", "CRK"))
+        self.assertFalse(is_visa_free_for_airport("PH", "DVO"))
+        self.assertTrue(is_visa_free_for_airport("KR", "CJU"))
+        self.assertFalse(is_visa_free_for_airport("KR", "ICN"))
+        # 2026 verified visa-free hubs
+        for cc, iata in [("TR", "IST"), ("TR", "SAW"), ("RU", "SVO"), ("BR", "GRU"), ("AE", "DXB"), ("QA", "DOH"), ("SG", "SIN"), ("KZ", "ALA"), ("RS", "BEG")]:
+            self.assertTrue(is_visa_free_for_airport(cc, iata), f"{cc}/{iata} should be visa-free")
+        # Default-closed for unlisted foreign territories (e.g. BM Bermuda)
+        self.assertEqual(country_visa_policy("BM")["entry"], "VISA_REQUIRED")
+        self.assertFalse(is_visa_free_for_airport("BM", "BDA"))
+
+        # 2. Verify every transit & destination visa category on real itinerary evaluation
+        fx = {"CNY": cny_identity_rate("2026-12-20T00:00:00+00:00")}
+        cfg_eu = _sample_config()
+        cfg_eu["route_label"] = "上海⇄欧洲"
+        cfg_eu["visa_policy"] = "ANNOTATE_ONLY"
+        cfg_eu["user_visas"] = {"held": [], "unsupported": []}
+        cfg_eu["legs"] = [
+            {"origin": "PVG/SHA", "destination": "EUROPE", "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-07T23:59:59", "tz": "Asia/Shanghai", "include_start": True, "include_end": True}], "arrival_window": None},
+            {"origin": "EUROPE", "destination": "PVG/SHA", "departure_windows": [{"start": "2027-02-11T00:00:00", "end": "2027-02-13T23:59:59", "tz": "LOCAL", "include_start": True, "include_end": True}], "arrival_window": {"start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}},
+        ]
+
+        def _make_trip(out_segs: list[dict], in_segs: list[dict]) -> dict:
+            return {
+                "legs": [{"segments": out_segs}, {"segments": in_segs}],
+                "tickets": [{"seller": "TestOTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 5000, "verification_tier": "REFRESHED"}],
+            }
+
+        ret_clean = [{"operating_flight_no": "MU554", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T06:00:00"}]
+
+        # (a) Visa-free hubs (SAW/AUH/SVO/HKG) -> ZERO ⚠ transit warning, only clean non-⚠ destination Schengen label!
+        for hub in ("SAW", "AUH", "SVO", "HKG", "ALA"):
+            ev_vf = evaluate_itinerary(
+                _make_trip(
+                    [
+                        {"operating_flight_no": "XX1", "dep_iata": "PVG", "arr_iata": hub, "dep_local": "2027-02-05T06:00:00", "arr_local": "2027-02-05T11:00:00"},
+                        {"operating_flight_no": "XX2", "dep_iata": hub, "arr_iata": "MAD", "dep_local": "2027-02-05T15:00:00", "arr_local": "2027-02-05T20:00:00"},
+                    ],
+                    ret_clean,
+                ),
+                cfg_eu, fx, require_booking_evidence=False,
+            )
+            self.assertFalse(has_pending_transit_visa(ev_vf), f"{hub} wrongly flagged: {ev_vf['visa_note']}")
+            self.assertIn("目的地需申根签(MAD)", ev_vf["visa_note"])
+
+        # (b) Non-visa-free airside-OK hubs (CAI Egypt, ADD Ethiopia, HAN Vietnam) -> MUST flag ⚠过境核实!
+        for hub, zh in [("CAI", "埃及"), ("ADD", "埃塞俄比亚"), ("HAN", "越南")]:
+            ev_ok = evaluate_itinerary(
+                _make_trip(
+                    [
+                        {"operating_flight_no": "XX1", "dep_iata": "PVG", "arr_iata": hub, "dep_local": "2027-02-05T06:00:00", "arr_local": "2027-02-05T12:00:00"},
+                        {"operating_flight_no": "XX2", "dep_iata": hub, "arr_iata": "MAD", "dep_local": "2027-02-05T16:00:00", "arr_local": "2027-02-05T21:00:00"},
+                    ],
+                    ret_clean,
+                ),
+                cfg_eu, fx, require_booking_evidence=False,
+            )
+            self.assertTrue(has_pending_transit_visa(ev_ok))
+            self.assertIn(f"⚠过境核实({zh}·{hub}", ev_ok["visa_note"])
+
+        # (c) Airside REQUIRED (US JFK, CA YVR, NZ AKL) + AU SYD + CHECK (JP NRT, KR ICN, SA RUH, PH CRK)
+        for hub, expect_sub in [
+            ("JFK", "⚠过境需美国签(JFK)"),
+            ("YVR", "⚠过境需加拿大签(YVR)"),
+            ("AKL", "⚠过境需新西兰签(AKL)"),
+            ("SYD", "⚠过境需澳大利亚签(SYD)"),
+            ("NRT", "⚠核实日本过境规定(NRT)"),
+            ("ICN", "⚠核实韩国过境规定(ICN)"),
+            ("RUH", "⚠核实沙特阿拉伯过境规定(RUH)"),
+            ("CRK", "⚠核实菲律宾过境规定(CRK)"),
+        ]:
+            ev_t = evaluate_itinerary(
+                _make_trip(
+                    [
+                        {"operating_flight_no": "XX1", "dep_iata": "PVG", "arr_iata": hub, "dep_local": "2027-02-05T06:00:00", "arr_local": "2027-02-05T12:00:00"},
+                        {"operating_flight_no": "XX2", "dep_iata": hub, "arr_iata": "MAD", "dep_local": "2027-02-05T16:00:00", "arr_local": "2027-02-05T22:00:00"},
+                    ],
+                    ret_clean,
+                ),
+                cfg_eu, fx, require_booking_evidence=False,
+            )
+            self.assertIn(expect_sub, ev_t["visa_note"], f"Hub {hub}: {ev_t['visa_note']}")
+
+        # (d) Double-Schengen transit on non-Schengen trip (PVG -> FRA -> AMS -> LHR) -> MUST flag ⚠双申根中转需申根签!
+        ev_dsch = evaluate_itinerary(
+            _make_trip(
+                [
+                    {"operating_flight_no": "LH729", "dep_iata": "PVG", "arr_iata": "FRA", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T18:00:00"},
+                    {"operating_flight_no": "LH996", "dep_iata": "FRA", "arr_iata": "AMS", "dep_local": "2027-02-05T20:00:00", "arr_local": "2027-02-05T21:15:00"},
+                    {"operating_flight_no": "KL1001", "dep_iata": "AMS", "arr_iata": "LHR", "dep_local": "2027-02-06T07:00:00", "arr_local": "2027-02-06T07:30:00"},
+                ],
+                [{"operating_flight_no": "MU552", "dep_iata": "LHR", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}],
+            ),
+            cfg_eu, fx, require_booking_evidence=False,
+        )
+        self.assertIn("⚠双申根中转需申根签(FRA→AMS)", ev_dsch["visa_note"])
+        self.assertIn("⚠需英国签证(LHR入境)", ev_dsch["visa_note"])
+
+        # (d2) Foreign domestic hop inside a non-visa-free country (PVG -> HND -> KIX -> MAD) -> MUST require Japan entry visa!
+        ev_jp_dom = evaluate_itinerary(
+            _make_trip(
+                [
+                    {"operating_flight_no": "JL872", "dep_iata": "PVG", "arr_iata": "HND", "dep_local": "2027-02-05T09:00:00", "arr_local": "2027-02-05T13:00:00"},
+                    {"operating_flight_no": "JL225", "dep_iata": "HND", "arr_iata": "KIX", "dep_local": "2027-02-05T16:00:00", "arr_local": "2027-02-05T17:15:00"},
+                    {"operating_flight_no": "IB282", "dep_iata": "KIX", "arr_iata": "MAD", "dep_local": "2027-02-05T20:00:00", "arr_local": "2027-02-06T06:00:00"},
+                ],
+                ret_clean,
+            ),
+            cfg_eu, fx, require_booking_evidence=False,
+        )
+        self.assertIn("⚠境内中转入境需日本签(HND→KIX)", ev_jp_dom["visa_note"])
+
+        # (e) Pure SHA<->LON trip (destination LON, NOT broad Europe) -> non-⚠ destination label so ZERO_TRANSIT_TOP5 stays usable!
+        cfg_lon = dict(cfg_eu, route_label="上海⇄伦敦")
+        cfg_lon["legs"] = [dict(cfg_eu["legs"][0], destination="LON"), dict(cfg_eu["legs"][1], origin="LON")]
+        ev_lon = evaluate_itinerary(
+            _make_trip(
+                [{"operating_flight_no": "MU551", "dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T17:30:00"}],
+                [{"operating_flight_no": "MU552", "dep_iata": "LHR", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}],
+            ),
+            cfg_lon, fx, require_booking_evidence=False,
+        )
+        self.assertIn("目的地需英国签证(LHR)", ev_lon["visa_note"])
+        self.assertFalse(has_pending_transit_visa(ev_lon))
+
+        # (f) Unlisted foreign territory (BM) and unknown airport code (ZZZ) -> default-closed ⚠!
+        ev_unk = evaluate_itinerary(
+            _make_trip(
+                [
+                    {"operating_flight_no": "XX1", "dep_iata": "PVG", "arr_iata": "BDA", "arr_country": "BM", "dep_local": "2027-02-05T06:00:00", "arr_local": "2027-02-05T12:00:00", "arr_tz": "Atlantic/Bermuda"},
+                    {"operating_flight_no": "XX2", "dep_iata": "BDA", "dep_country": "BM", "arr_iata": "MAD", "dep_local": "2027-02-05T16:00:00", "arr_local": "2027-02-06T04:00:00", "dep_tz": "Atlantic/Bermuda"},
+                ],
+                ret_clean,
+            ),
+            cfg_eu, fx, require_booking_evidence=False,
+        )
+        self.assertIn("⚠核实BM过境规定(BDA)", ev_unk["visa_note"])
+
+        # 3. Verify checked-baggage regex handles false-positive traps ('不含免费托运' -> False!) and varied positive wording
+        self.assertFalse(ticket_has_checked_baggage({"baggage_summary": "不含免费托运，仅随身7kg"}))
+        self.assertFalse(ticket_has_checked_baggage({"baggage_summary": "无免费托运行李"}))
+        self.assertFalse(ticket_has_checked_baggage({"baggage_summary": "Hand baggage only (+€55 checked)"}))
+        self.assertFalse(ticket_has_checked_baggage({"baggage_summary": "1×7kg手提(+¥794加20kg托运)"}))
+        self.assertTrue(ticket_has_checked_baggage({"baggage_summary": "1×7kg手提 + 含23kg托运"}))
+        self.assertTrue(ticket_has_checked_baggage({"baggage_summary": "托运行李23kg"}))
+        self.assertTrue(ticket_has_checked_baggage({"baggage_summary": "1pc 23kg checked"}))
+
+        # 4. Verify single-ticket Kiwi self-transfer is NEVER mislabeled as '单一联程'
+        kiwi_desc = describe_itinerary_structure(
+            [
+                {"segments": [
+                    {"operating_flight_no": "CX369", "dep_iata": "PVG", "arr_iata": "HKG", "dep_local": "2027-02-05 10:00", "arr_local": "2027-02-05 13:00"},
+                    {"operating_flight_no": "FR101", "dep_iata": "HKG", "arr_iata": "MAD", "dep_local": "2027-02-05 18:00", "arr_local": "2027-02-06 02:00", "self_transfer": True},
+                ]},
+                {"segments": ret_clean},
+            ],
+            [{"seller": "Kiwi.com", "currency": "CNY", "price_orig": "4900", "booking_url": "https://kiwi.example/k1"}],
+            purchase_structure="DIY2",
+        )
+        self.assertNotIn("单一联程", kiwi_desc["per_ticket_labels"][0])
+        self.assertIn("非联程打包", kiwi_desc["per_ticket_labels"][0])
+
+        # 5. Verify CLI doctor reports 199-country visa DB, partial-retry preserves #12 CHECKED_BAG_TOP5 leader,
+        #    and 分票明细 is exported in rank order (TOP1 first!) with candidate_quotes.visa_note preserved!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(root / "monitors"))
+            cli_path = SCRIPTS_DIR / "flight_cli.py"
+
+            doc_out = json.loads(subprocess.check_output([sys.executable, "-B", "-X", "utf8", str(cli_path), "doctor"], env=env, text=True, encoding="utf-8"))
+            self.assertEqual(doc_out["status"], "OK")
+            self.assertGreaterEqual(doc_out["visa_policy_countries_loaded"], 199)
+            self.assertEqual(doc_out["visa_policy_schengen_count"], 29)
+
+            tk = "audit-rev7-e2e"
+            cfg_m = dict(cfg_eu, task_key=tk, mode="MONITOR", visa_policy="HARD_FILTER", excluded_transit_countries=["US"], user_visas={"held": [], "unsupported": ["US"]})
+            cfg_p = root / "cfg.yaml"
+            cfg_p.write_text(yaml.safe_dump(cfg_m, allow_unicode=True), encoding="utf-8")
+            subprocess.check_call([sys.executable, "-B", "-X", "utf8", str(cli_path), "init", tk, "--config", str(cfg_p)], env=env, stdout=subprocess.DEVNULL)
+
+            rid = f"{tk}_20261220T0000Z"
+            # Attempt 1: 11 cheap bare-fare itineraries (z-01..z-11) + 1 pricier (#12!) checked-bag leader (a-bag-leader) + 1 US+UK alt
+            its_a1 = [
+                {
+                    "itinerary_id": f"z-bare-{i:02d}",
+                    "purchase_structure": "SINGLE",
+                    "visa_status": "OK",
+                    "legs": [
+                        {"segments": [{"operating_flight_no": f"MU7{i:02d}", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": f"2027-02-05 {10 + i % 10:02d}:00", "arr_local": f"2027-02-05 {21 + i % 2:02d}:30"}]},
+                        {"segments": [{"operating_flight_no": f"MU8{i:02d}", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12 11:00", "arr_local": "2027-02-13 05:30"}]},
+                    ],
+                    "tickets": [{"seller": "BareOTA", "seller_type": "OTA", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": str(4000 + i * 50), "baggage_summary": "不含免费托运", "booking_url": f"https://bare.example/{i}"}],
+                }
+                for i in range(1, 12)
+            ]
+            its_a1.append(
+                {
+                    "itinerary_id": "a-bag-leader-12",
+                    "purchase_structure": "SINGLE",
+                    "visa_status": "OK",
+                    "legs": [
+                        {"segments": [{"operating_flight_no": "CA845", "dep_iata": "PVG", "arr_iata": "BCN", "dep_local": "2027-02-05 00:30", "arr_local": "2027-02-05 08:00"}]},
+                        {"segments": [{"operating_flight_no": "CA846", "dep_iata": "BCN", "arr_iata": "PVG", "dep_local": "2027-02-12 12:00", "arr_local": "2027-02-13 06:30"}]},
+                    ],
+                    "tickets": [{"seller": "AirChina Direct", "seller_type": "DIRECT_AIRLINE", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "6200", "baggage_summary": "含1×23kg免费托运", "booking_url": "https://airchina.example/bag"}],
+                }
+            )
+            its_a1.append(
+                {
+                    "itinerary_id": "us-uk-alt",
+                    "purchase_structure": "SINGLE",
+                    "visa_status": "VISA_REQUIRED",
+                    "legs": [
+                        {"segments": [
+                            {"operating_flight_no": "MU587", "dep_iata": "PVG", "arr_iata": "JFK", "dep_local": "2027-02-05 11:30", "arr_local": "2027-02-05 13:30"},
+                            {"operating_flight_no": "BA178", "dep_iata": "JFK", "arr_iata": "LHR", "dep_local": "2027-02-05 18:00", "arr_local": "2027-02-06 06:00"},
+                        ]},
+                        {"segments": [
+                            {"operating_flight_no": "BA117", "dep_iata": "LHR", "arr_iata": "JFK", "dep_local": "2027-02-12 08:30", "arr_local": "2027-02-12 11:30"},
+                            {"operating_flight_no": "MU588", "dep_iata": "JFK", "arr_iata": "PVG", "dep_local": "2027-02-12 15:00", "arr_local": "2027-02-13 19:00"},
+                        ]},
+                    ],
+                    "tickets": [{"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "3900", "baggage_summary": "含1×23kg免费托运", "booking_url": "https://trip.example/usuk"}],
+                }
+            )
+            in1 = root / "in1.json"
+            in1.write_text(json.dumps({"run_utc": "2026-12-20T00:00:00Z", "itineraries": its_a1, "coverage": [{"unit_key": "Google_Flights|BASE|PVG|EUROPE|2027-02-05", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}]}, ensure_ascii=False), encoding="utf-8")
+            subprocess.check_call([sys.executable, "-B", "-X", "utf8", str(cli_path), "ingest", tk, "--run-id", rid, "--input", str(in1)], env=env, stdout=subprocess.DEVNULL)
+
+            # Attempt 2 partial-retry with only 1 new bare-fare itinerary -> MUST preserve #12 checked-bag leader a-bag-leader-12!
+            in2 = root / "in2.json"
+            in2.write_text(json.dumps({"run_utc": "2026-12-20T00:05:00Z", "itineraries": [
+                {
+                    "itinerary_id": "z-retry-new",
+                    "purchase_structure": "SINGLE",
+                    "visa_status": "OK",
+                    "legs": [
+                        {"segments": [{"operating_flight_no": "MU799", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-06 10:00", "arr_local": "2027-02-06 21:00"}]},
+                        {"segments": [{"operating_flight_no": "MU899", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12 13:00", "arr_local": "2027-02-13 07:30"}]},
+                    ],
+                    "tickets": [{"seller": "RetryOTA", "seller_type": "OTA", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "3950", "baggage_summary": "无免费托运", "booking_url": "https://retry.example/1"}],
+                }
+            ], "coverage": [{"unit_key": "Trip.com|BASE|PVG|EUROPE|2027-02-05", "source": "Trip.com", "dep_iata": "PVG", "status": "PRICED"}]}, ensure_ascii=False), encoding="utf-8")
+            ing2_out = json.loads(subprocess.check_output([sys.executable, "-B", "-X", "utf8", str(cli_path), "ingest", tk, "--run-id", rid, "--input", str(in2), "--partial-retry"], env=env, text=True, encoding="utf-8"))
+            self.assertEqual(ing2_out["specialty_counts"]["CHECKED_BAG_TOP5"], 1)
+
+            ex_out = json.loads(subprocess.check_output([sys.executable, "-B", "-X", "utf8", str(cli_path), "export-excel", tk, "--run-id", rid], env=env, text=True, encoding="utf-8"))
+            self.assertTrue(ex_out["verified"], ex_out["verify_errors"])
+            wb = load_workbook(ex_out["excel_path"])
+            try:
+                # 分票明细 MUST start with TOP1 (z-retry-new ¥3950), NOT alphabetical a-bag-leader-12!
+                self.assertEqual(wb["分票明细"]["B2"].value, "z-retry-new")
+                # 精选方案速览 visa-alt row MUST expose BOTH US AND UK visa warnings via candidate_quotes.visa_note!
+                alt_rows = [
+                    wb["精选方案速览"].cell(r, 12).value
+                    for r in range(2, wb["精选方案速览"].max_row + 1)
+                    if wb["精选方案速览"].cell(r, 1).value == "签证剔除备选(有签可备选)"
+                ]
+                self.assertEqual(len(alt_rows), 1)
+                self.assertIn("⚠需美国签(JFK)", str(alt_rows[0]))
+                self.assertIn("⚠需英国签证(LHR入境)", str(alt_rows[0]))
+                # 候选报价 MUST contain 签证提示 header
+                cq_hdrs = [wb["候选报价"].cell(1, c).value for c in range(1, wb["候选报价"].max_column + 1)]
+                self.assertIn("签证提示", cq_hdrs)
+            finally:
+                wb.close()
+
+    def test_v1_rev8_audit_pass3_regression_fixes(self) -> None:
+        """Regression tests for all 10 code/data bugs uncovered in Audit Pass 3."""
+        from ranking_engine import (
+            _extract_paren_iatas,
+            compose_open_jaw_itineraries,
+            describe_itinerary_structure,
+            has_pending_transit_visa,
+            is_visa_free_for_airport,
+            ticket_has_checked_baggage,
+        )
+
+        fx = {"CNY": cny_identity_rate("2026-12-20T00:00:00+00:00")}
+
+        # 1. Non-Schengen 1-stop domestic connection (PVG->HND->KIX to destination KIX) -> ZERO ⚠ transit warnings!
+        cfg_kix = _sample_config()
+        cfg_kix["route_label"] = "上海⇄大阪"
+        cfg_kix["visa_policy"] = "ANNOTATE_ONLY"
+        cfg_kix["user_visas"] = {"held": [], "unsupported": []}
+        cfg_kix["legs"] = [
+            {"origin": "PVG", "destination": "KIX", "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-07T23:59:59", "tz": "Asia/Shanghai", "include_start": True, "include_end": True}], "arrival_window": None},
+            {"origin": "KIX", "destination": "PVG", "departure_windows": [{"start": "2027-02-11T00:00:00", "end": "2027-02-13T23:59:59", "tz": "Asia/Tokyo", "include_start": True, "include_end": True}], "arrival_window": None},
+        ]
+        it_kix = {
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "JL872", "dep_iata": "PVG", "arr_iata": "HND", "dep_local": "2027-02-05T09:00:00", "arr_local": "2027-02-05T13:00:00"},
+                    {"operating_flight_no": "JL225", "dep_iata": "HND", "arr_iata": "KIX", "dep_local": "2027-02-05T15:30:00", "arr_local": "2027-02-05T16:45:00"},
+                ]},
+                {"segments": [
+                    {"operating_flight_no": "JL224", "dep_iata": "KIX", "arr_iata": "HND", "dep_local": "2027-02-12T08:00:00", "arr_local": "2027-02-12T09:15:00"},
+                    {"operating_flight_no": "JL873", "dep_iata": "HND", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-12T14:30:00"},
+                ]},
+            ],
+            "tickets": [{"seller": "JAL Direct", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": 3500, "verification_tier": "REFRESHED"}],
+        }
+        ev_kix = evaluate_itinerary(it_kix, cfg_kix, fx, require_booking_evidence=False)
+        self.assertFalse(has_pending_transit_visa(ev_kix), ev_kix["visa_note"])
+        self.assertIn("目的地需日本签证(KIX)", ev_kix["visa_note"])
+
+        # 1b. Port-limited visa-free destination CJU via non-visa-free ICN MUST STILL flag ⚠境内中转入境需韩国签(ICN→CJU)!
+        cfg_cju = dict(cfg_kix, route_label="上海⇄济州")
+        cfg_cju["legs"] = [
+            {"origin": "PVG", "destination": "CJU", "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-07T23:59:59", "tz": "Asia/Shanghai", "include_start": True, "include_end": True}], "arrival_window": None},
+            {"origin": "CJU", "destination": "PVG", "departure_windows": [{"start": "2027-02-11T00:00:00", "end": "2027-02-13T23:59:59", "tz": "Asia/Seoul", "include_start": True, "include_end": True}], "arrival_window": None},
+        ]
+        ev_cju = evaluate_itinerary(
+            {
+                "legs": [
+                    {"segments": [
+                        {"operating_flight_no": "KE898", "dep_iata": "PVG", "arr_iata": "ICN", "dep_local": "2027-02-05T09:00:00", "arr_local": "2027-02-05T12:00:00"},
+                        {"operating_flight_no": "KE1205", "dep_iata": "ICN", "arr_iata": "CJU", "dep_local": "2027-02-05T14:30:00", "arr_local": "2027-02-05T15:40:00"},
+                    ]},
+                    {"segments": [{"operating_flight_no": "9C8570", "dep_iata": "CJU", "arr_iata": "PVG", "dep_local": "2027-02-12T10:00:00", "arr_local": "2027-02-12T10:30:00"}]},
+                ],
+                "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 2100, "verification_tier": "REFRESHED"}],
+            },
+            cfg_cju, fx, require_booking_evidence=False,
+        )
+        self.assertIn("⚠境内中转入境需韩国签(ICN→CJU)", ev_cju["visa_note"])
+
+        # 1c. Third-country domestic hop PVG->HND->KIX->MAD emits ONLY ⚠境内中转入境需日本签(HND→KIX), NOT contradictory ⚠核实日本过境规定(KIX)
+        cfg_eu = dict(cfg_kix, route_label="上海⇄欧洲")
+        cfg_eu["legs"] = [
+            {"origin": "PVG", "destination": "EUROPE", "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-07T23:59:59", "tz": "Asia/Shanghai", "include_start": True, "include_end": True}], "arrival_window": None},
+            {"origin": "EUROPE", "destination": "PVG", "departure_windows": [{"start": "2027-02-11T00:00:00", "end": "2027-02-13T23:59:59", "tz": "LOCAL", "include_start": True, "include_end": True}], "arrival_window": None},
+        ]
+        ev_jp_3rd = evaluate_itinerary(
+            {
+                "legs": [
+                    {"segments": [
+                        {"operating_flight_no": "JL872", "dep_iata": "PVG", "arr_iata": "HND", "dep_local": "2027-02-05T09:00:00", "arr_local": "2027-02-05T13:00:00"},
+                        {"operating_flight_no": "JL225", "dep_iata": "HND", "arr_iata": "KIX", "dep_local": "2027-02-05T15:30:00", "arr_local": "2027-02-05T16:45:00"},
+                        {"operating_flight_no": "IB282", "dep_iata": "KIX", "arr_iata": "MAD", "dep_local": "2027-02-05T20:00:00", "arr_local": "2027-02-06T06:00:00"},
+                    ]},
+                    {"segments": [{"operating_flight_no": "MU554", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T06:00:00"}]},
+                ],
+                "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 5500, "verification_tier": "REFRESHED"}],
+            },
+            cfg_eu, fx, require_booking_evidence=False,
+        )
+        self.assertIn("⚠境内中转入境需日本签(HND→KIX)", ev_jp_3rd["visa_note"])
+        self.assertNotIn("⚠核实日本过境规定(KIX)", ev_jp_3rd["visa_note"])
+
+        # 2. VN PQC Phu Quoc direct visa-free
+        self.assertTrue(is_visa_free_for_airport("VN", "PQC"))
+        self.assertFalse(is_visa_free_for_airport("VN", "HAN"))
+
+        # 3. _extract_paren_iatas keeps real airports HKD & MCT while rejecting ANA/ETA/KLM
+        self.assertEqual(_extract_paren_iatas("⚠核实函馆过境规定(HKD，ANA提示过夜需日签)"), {"HKD"})
+        self.assertEqual(_extract_paren_iatas("⚠过境核实(MCT，ETA不适用)"), {"MCT"})
+        ev_hkd = evaluate_itinerary(
+            {
+                "visa_note": "⚠核实函馆过境规定(HKD，ANA提示过夜关场需日签)",
+                "legs": [
+                    {"segments": [
+                        {"operating_flight_no": "NH1", "dep_iata": "PVG", "arr_iata": "HKD", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T12:00:00"},
+                        {"operating_flight_no": "NH2", "dep_iata": "HKD", "arr_iata": "MAD", "dep_local": "2027-02-05T16:00:00", "arr_local": "2027-02-06T03:00:00"},
+                    ]},
+                    {"segments": [{"operating_flight_no": "MU554", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T06:00:00"}]},
+                ],
+                "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 5200, "verification_tier": "REFRESHED"}],
+            },
+            cfg_eu, fx, require_booking_evidence=False,
+        )
+        self.assertEqual(sum(1 for w in ev_hkd["visa_warnings"] if "HKD" in w), 1)
+
+        # 4. ticket_has_checked_baggage false-positive & false-negative hardening (Pass 3 + Pass 4)
+        for neg_s in [
+            "仅含7kg手提，不含托运",
+            "含7kg行李（随身）",
+            "0×23kg托运",
+            "0件23kg托运",
+            "23kg托运需付费",
+            "1×7kg手提(+€55 20kg checked)",
+            "20kg checked (paid)",
+            "Checked baggage: 23kg (paid)",
+            "托运行李23kg(付费)",
+            "23kg托运(另付费)",
+            "含7kg手提，加购20kg托运¥300",
+        ]:
+            self.assertFalse(ticket_has_checked_baggage({"requested_baggage_included": True, "baggage_summary": neg_s}), f"False positive: {neg_s}")
+        for pos_s in [
+            "托运行李：23kg",
+            "Checked baggage: 23kg",
+            "Checked bag: 1pc 23kg",
+            "1pc checked bag",
+            "2 pieces checked baggage",
+            "1×23kg hold bag",
+            "托运1件23kg",
+            "托运: 1x23kg",
+            "100kg托运",
+            "1 checked bag (23kg)",
+            "2 checked bags",
+        ]:
+            self.assertTrue(ticket_has_checked_baggage({"baggage_summary": pos_s}), f"False negative: {pos_s}")
+
+        # 5. compose_open_jaw_itineraries with >=2 tickets on outbound without explicit segment_indices + required_extras
+        comp_multi = compose_open_jaw_itineraries(
+            [{
+                "id": "ob2",
+                "required_extras": [{"label": "shuttle", "amount_orig": "50", "currency": "CNY"}],
+                "segments": [
+                    {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "HKG", "dep_local": "2027-02-05 08:00", "arr_local": "2027-02-05 11:00"},
+                    {"operating_flight_no": "CX2", "dep_iata": "HKG", "arr_iata": "MAD", "dep_local": "2027-02-05 16:00", "arr_local": "2027-02-06 00:00", "self_transfer": True},
+                ],
+                "tickets": [
+                    {"seller": "S1", "currency": "CNY", "price_orig": "900"},
+                    {"seller": "S2", "currency": "CNY", "price_orig": "1900"},
+                ],
+            }],
+            [{
+                "id": "ib1",
+                "segments": [{"operating_flight_no": "MU3", "dep_iata": "PRG", "arr_iata": "PVG", "dep_local": "2027-02-12 12:00", "arr_local": "2027-02-13 06:00"}],
+                "tickets": [{"seller": "S3", "currency": "CNY", "price_orig": "2500"}],
+            }],
+        )
+        self.assertEqual([t["segment_indices"] for t in comp_multi[0]["tickets"]], [[0], [1], [2]])
+        self.assertEqual(len(comp_multi[0]["required_extras"]), 1)
+
+        # 6. route_overview origin open-jaw vs same-city diff-airport
+        d_same_city = describe_itinerary_structure(
+            [
+                {"segments": [{"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05 10:00", "arr_local": "2027-02-05 19:00"}]},
+                {"segments": [{"operating_flight_no": "MU2", "dep_iata": "MAD", "arr_iata": "SHA", "dep_local": "2027-02-12 12:00", "arr_local": "2027-02-13 06:00"}]},
+            ],
+            [{"seller": "MU", "currency": "CNY", "price_orig": "5000"}],
+        )
+        self.assertIn("同城异场往返", d_same_city["route_overview"])
+        d_diff_city = describe_itinerary_structure(
+            [
+                {"segments": [{"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05 10:00", "arr_local": "2027-02-05 19:00"}]},
+                {"segments": [{"operating_flight_no": "MU2", "dep_iata": "MAD", "arr_iata": "PEK", "dep_local": "2027-02-12 12:00", "arr_local": "2027-02-13 06:00"}]},
+            ],
+            [{"seller": "MU", "currency": "CNY", "price_orig": "5000"}],
+        )
+        self.assertIn("异地回程开口", d_diff_city["route_overview"])
+
+        # 7. E2E CLI checks: legacy empty raw_itinerary_json export (no KeyError!), 3-leg multi-city Leg 3 preservation,
+        #    omitted itinerary_id seller separation, --partial-retry preserving non-top L3 direct_airline_note,
+        #    and relative --export-excel-dir absolute file:/// URI!
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(root / "monitors"))
+            cli_path = SCRIPTS_DIR / "flight_cli.py"
+            ev_png = root / "l3.png"
+            ev_png.write_bytes(b"\x89PNG\r\n\x1a\nAUDITPASS3")
+
+            # (7a) Legacy ledger with empty raw_itinerary_json exports cleanly without KeyError
+            legacy_db = root / "legacy.sqlite"
+            conn = connect_db(legacy_db)
+            try:
+                conn.execute(
+                    "INSERT INTO candidate_quotes (run_id, quote_key, itinerary_id, flight_set_key, seller_summary, effective_tier, eligible, alt_tag, raw_itinerary_json) VALUES ('r0','qk0','it0','fk0','OTA','DISCOVERED',0,'如果有签证可备选','')"
+                )
+                conn.execute(
+                    "INSERT INTO run_summary (run_id, task_key, run_utc, beijing_time, conditions_key, price_basis, rank_mode, exec_status, fare_status) VALUES ('r0','legacy-tk','2026-12-20T00:00:00+00:00','2026-12-20 08:00','ck','TICKET_TOTAL','ITINERARY_TOP10','SUCCESS','FOUND')"
+                )
+                conn.commit()
+                leg_ex = export_and_verify_excel(conn, task_key="legacy-tk", route_label="legacy", exports_dir=root / "leg_ex", run_id="r0")
+                self.assertTrue(leg_ex["verified"], leg_ex["verify_errors"])
+            finally:
+                conn.close()
+
+            # (7b) 3-leg multi-city + relative --export-excel-dir produces absolute file:/// URI & preserves Leg 3!
+            cfg_mc = dict(cfg_eu, task_key="mc-3leg", route_label="上海多城")
+            cfg_mc["legs"] = [
+                {"origin": "PVG", "destination": "MAD", "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-07T23:59:59", "tz": "Asia/Shanghai", "include_start": True, "include_end": True}], "arrival_window": None},
+                {"origin": "MAD", "destination": "CDG", "departure_windows": [{"start": "2027-02-09T00:00:00", "end": "2027-02-10T23:59:59", "tz": "Europe/Madrid", "include_start": True, "include_end": True}], "arrival_window": None},
+                {"origin": "CDG", "destination": "PVG", "departure_windows": [{"start": "2027-02-12T00:00:00", "end": "2027-02-13T23:59:59", "tz": "Europe/Paris", "include_start": True, "include_end": True}], "arrival_window": None},
+            ]
+            cfg_mc_p = root / "mc.yaml"
+            cfg_mc_p.write_text(yaml.safe_dump(cfg_mc, allow_unicode=True), encoding="utf-8")
+            in_mc_p = root / "mc_in.json"
+            in_mc_p.write_text(json.dumps({
+                "run_utc": "2026-12-20T01:00:00Z",
+                "itineraries": [{
+                    "itinerary_id": "mc-1",
+                    "legs": [
+                        {"segments": [{"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05 10:00", "arr_local": "2027-02-05 19:00"}]},
+                        {"segments": [{"operating_flight_no": "AF2", "dep_iata": "MAD", "arr_iata": "CDG", "dep_local": "2027-02-09 10:00", "arr_local": "2027-02-09 12:15"}]},
+                        {"segments": [{"operating_flight_no": "MU3", "dep_iata": "CDG", "arr_iata": "PVG", "dep_local": "2027-02-12 13:00", "arr_local": "2027-02-13 07:30"}]},
+                    ],
+                    "tickets": [{"seller": "AirFrance", "seller_type": "DIRECT_AIRLINE", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "6100", "baggage_summary": "含1×23kg免费托运", "booking_url": "https://af.example/mc"}],
+                }],
+                "coverage": [{"unit_key": "Google_Flights|BASE|PVG|MAD|2027-02-05", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}],
+            }, ensure_ascii=False), encoding="utf-8")
+            fx_p = root / "fx.json"
+            fx_p.write_text("{}", encoding="utf-8")
+            q_out = subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "query", "--config", str(cfg_mc_p), "--input", str(in_mc_p), "--offline-fx", str(fx_p), "--export-excel-dir", "rel_exports"],
+                cwd=str(root), env=env, text=True, encoding="utf-8",
+            )
+            self.assertNotIn("file:///rel_exports/", q_out)
+            self.assertIn("file:///", q_out)
+            mc_xlsx = list((root / "rel_exports").glob("*.xlsx"))[0]
+            wb_mc = load_workbook(mc_xlsx)
+            try:
+                cell_ret = str(wb_mc["精选方案速览"]["I2"].value)
+                self.assertIn("AF2", cell_ret)
+                self.assertIn("[第3段]", cell_ret)
+                self.assertIn("MU3", cell_ret)
+            finally:
+                wb_mc.close()
+
+            # (7c) Omitted itinerary_id seller separation + --partial-retry preserves non-top L3 direct_airline_note!
+            tk = "retry-l3-preserve"
+            cfg_r = dict(cfg_eu, task_key=tk, mode="MONITOR", rank_mode="ITINERARY_TOP10")
+            cfg_r_p = root / "r.yaml"
+            cfg_r_p.write_text(yaml.safe_dump(cfg_r, allow_unicode=True), encoding="utf-8")
+            subprocess.check_call([sys.executable, "-B", "-X", "utf8", str(cli_path), "init", tk, "--config", str(cfg_r_p)], env=env, stdout=subprocess.DEVNULL)
+            rid = f"{tk}_20261220T0000Z"
+            shared_legs = [
+                {"segments": [{"operating_flight_no": "MU709", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05 11:00", "arr_local": "2027-02-05 19:30"}]},
+                {"segments": [{"operating_flight_no": "MU710", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12 12:00", "arr_local": "2027-02-13 06:30"}]},
+            ]
+            # Attempt 1: 2 quotes on SAME flight WITHOUT itinerary_id: Bare OTA ¥4800 (DISCOVERED) + Direct L3 ¥4880 (BOOKING_CHECKED, w/ checked bag)
+            a1_p = root / "a1.json"
+            a1_p.write_text(json.dumps({
+                "run_utc": "2026-12-20T00:00:00Z",
+                "itineraries": [
+                    {"legs": shared_legs, "tickets": [{"seller": "BareOTA", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "4800", "baggage_summary": "不含免费托运", "booking_url": "https://bare.example/1"}]},
+                    {"legs": shared_legs, "tickets": [{"seller": "MU Direct", "seller_type": "DIRECT_AIRLINE", "verification_tier": "BOOKING_CHECKED", "currency": "CNY", "price_orig": "4880", "baggage_summary": "含1×23kg免费托运", "evidence_path": str(ev_png), "booking_url": "https://ceair.example/1"}]},
+                ],
+                "coverage": [{"unit_key": "Google_Flights|BASE|PVG|EUROPE|2027-02-05", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}],
+            }, ensure_ascii=False), encoding="utf-8")
+            subprocess.check_call([sys.executable, "-B", "-X", "utf8", str(cli_path), "ingest", tk, "--run-id", rid, "--input", str(a1_p)], env=env, stdout=subprocess.DEVNULL)
+
+            # Attempt 2 --partial-retry adds unrelated flight -> MUST preserve direct_airline_note on TOP1 AND both split_ticket_details!
+            a2_p = root / "a2.json"
+            a2_p.write_text(json.dumps({
+                "run_utc": "2026-12-20T00:05:00Z",
+                "itineraries": [{
+                    "itinerary_id": "other-flight",
+                    "legs": [
+                        {"segments": [{"operating_flight_no": "CA845", "dep_iata": "PVG", "arr_iata": "BCN", "dep_local": "2027-02-06 01:00", "arr_local": "2027-02-06 08:30"}]},
+                        {"segments": [{"operating_flight_no": "CA846", "dep_iata": "BCN", "arr_iata": "PVG", "dep_local": "2027-02-12 13:00", "arr_local": "2027-02-13 07:30"}]},
+                    ],
+                    "tickets": [{"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "5500", "baggage_summary": "不含托运", "booking_url": "https://trip.example/2"}],
+                }],
+                "coverage": [{"unit_key": "Trip.com|BASE|PVG|EUROPE|2027-02-05", "source": "Trip.com", "dep_iata": "PVG", "status": "PRICED"}],
+            }, ensure_ascii=False), encoding="utf-8")
+            subprocess.check_call([sys.executable, "-B", "-X", "utf8", str(cli_path), "ingest", tk, "--run-id", rid, "--input", str(a2_p), "--partial-retry"], env=env, stdout=subprocess.DEVNULL)
+
+            conn2 = connect_db(root / "monitors" / tk / "ledger.sqlite")
+            try:
+                top1_r = conn2.execute("SELECT direct_airline_note, itinerary_id FROM top_history WHERE run_id = ? AND rank_mode = 'ITINERARY_TOP10' AND rank_num = 1", (rid,)).fetchone()
+                bag1_r = conn2.execute("SELECT itinerary_id FROM top_history WHERE run_id = ? AND rank_mode = 'CHECKED_BAG_TOP5' AND rank_num = 1", (rid,)).fetchone()
+                self.assertIn("官网直出 ¥4880.00", str(top1_r["direct_airline_note"]))
+                self.assertNotEqual(top1_r["itinerary_id"], bag1_r["itinerary_id"])
+                sp_ids = {r["itinerary_id"] for r in conn2.execute("SELECT DISTINCT itinerary_id FROM split_ticket_details WHERE run_id = ?", (rid,)).fetchall()}
+                self.assertIn(top1_r["itinerary_id"], sp_ids)
+                self.assertIn(bag1_r["itinerary_id"], sp_ids)
+            finally:
+                conn2.close()
+
+            # (7d) Pass 4+5: omitted-ID --partial-retry MUST NOT resurrect stale ¥4800 when refreshed to ¥5100,
+            #      AND MUST preserve same-seller bare vs checked-bag variants when fare_class is omitted!
+            a3_p = root / "a3.json"
+            a3_p.write_text(json.dumps({
+                "run_utc": "2026-12-20T00:10:00Z",
+                "itineraries": [
+                    {"legs": shared_legs, "tickets": [{"seller": "BareOTA", "seller_type": "OTA", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "5100", "baggage_summary": "不含免费托运", "booking_url": "https://bare.example/1"}]},
+                    {"itinerary_id": "trip-bare-same", "legs": shared_legs, "tickets": [{"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "4950", "baggage_summary": "不含托运", "booking_url": "https://trip.example/bare"}]},
+                    {"itinerary_id": "trip-bag-same", "legs": shared_legs, "tickets": [{"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "5300", "baggage_summary": "1 checked bag (23kg)", "booking_url": "https://trip.example/bag"}]},
+                ],
+                "coverage": [{"unit_key": "Google_Flights|BASE|PVG|EUROPE|2027-02-05", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}],
+            }, ensure_ascii=False), encoding="utf-8")
+            ing3 = json.loads(subprocess.check_output([sys.executable, "-B", "-X", "utf8", str(cli_path), "ingest", tk, "--run-id", rid, "--input", str(a3_p), "--partial-retry"], env=env, text=True, encoding="utf-8"))
+            # MU Direct ¥4880 now beats refreshed BareOTA ¥5100 (stale ¥4800 MUST NOT resurrect!)
+            self.assertEqual(ing3["summary"]["lowest_cny"], "4880.00")
+
+            # Attempt 4 --partial-retry with an unrelated quote MUST preserve BOTH trip-bare-same AND trip-bag-same!
+            a4_p = root / "a4.json"
+            a4_p.write_text(json.dumps({
+                "run_utc": "2026-12-20T00:15:00Z",
+                "itineraries": [
+                    {"itinerary_id": "other-flight-2", "legs": [
+                        {"segments": [{"operating_flight_no": "CA847", "dep_iata": "PVG", "arr_iata": "FRA", "dep_local": "2027-02-06 10:00", "arr_local": "2027-02-06 16:00"}]},
+                        {"segments": [{"operating_flight_no": "CA848", "dep_iata": "FRA", "arr_iata": "PVG", "dep_local": "2027-02-12 14:00", "arr_local": "2027-02-13 07:30"}]},
+                    ], "tickets": [{"seller": "GoogleOTA", "seller_type": "OTA", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "5900", "baggage_summary": "不含托运", "booking_url": "https://gf.example/4"}]},
+                ],
+                "coverage": [{"unit_key": "Google_Flights|BASE|PVG|EUROPE|2027-02-06", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}],
+            }, ensure_ascii=False), encoding="utf-8")
+            subprocess.check_call([sys.executable, "-B", "-X", "utf8", str(cli_path), "ingest", tk, "--run-id", rid, "--input", str(a4_p), "--partial-retry"], env=env, stdout=subprocess.DEVNULL)
+            conn3 = connect_db(root / "monitors" / tk / "ledger.sqlite")
+            try:
+                cq_ids = {r["itinerary_id"] for r in conn3.execute("SELECT itinerary_id FROM candidate_quotes WHERE run_id = ?", (rid,)).fetchall()}
+                self.assertIn("trip-bare-same", cq_ids)
+                self.assertIn("trip-bag-same", cq_ids)
+            finally:
+                conn3.close()
+
+            # (7e) Pass 4: get_prior_source_reference matches 'Trip.com (Air Canada)' with space before paren!
+            from ledger_db import get_prior_source_reference
+            db_ref = root / "ref_space.sqlite"
+            c_ref = connect_db(db_ref)
+            try:
+                c_ref.execute("INSERT INTO run_summary (run_id, task_key, run_utc, beijing_time, conditions_key, price_basis, rank_mode, exec_status, fare_status) VALUES ('r1','tk','2026-12-19T00:00:00+00:00','2026-12-19 08:00','ck1','TICKET_TOTAL','ITINERARY_TOP10','SUCCESS','FOUND')")
+                c_ref.execute("INSERT INTO candidate_quotes (run_id, quote_key, itinerary_id, flight_set_key, coverage_unit, seller_summary, ticket_total_cny, effective_tier, eligible) VALUES ('r1','qk1','it1','fk1','','Trip.com (Air Canada)','5200.00','REFRESHED',1)")
+                c_ref.commit()
+                refs = get_prior_source_reference(c_ref, current_run_id="r2", current_run_utc="2026-12-20T00:00:00+00:00", conditions_key="ck1", price_basis="TICKET_TOTAL", blocked_sources=["Trip.com"])
+                self.assertEqual(len(refs), 1)
+                self.assertEqual(refs[0]["lowest_cny"], "5200.00")
+            finally:
+                c_ref.close()
+
+    def test_v1_rev9_perf_slimming_pipeline_and_compression(self) -> None:
+        """Regression & verification suite for lazy imports, single-process ingest, compress-evidence, minified assets, streaming Excel verify, and fcli.ps1."""
+        import struct
+        import time
+        import zlib
+        from openpyxl import Workbook
+        from openpyxl.worksheet.hyperlink import Hyperlink
+        from excel_exporter import verify_excel_workbook
+        from ledger_db import compact_ledger
+
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+        assets_dir = SCRIPTS_DIR.parent / "assets"
+        project_root = SCRIPTS_DIR.parents[3]
+
+        # 1. Lazy imports: --help and doctor MUST NOT import openpyxl (or yaml/excel_exporter)
+        for label, argv_expr in [
+            ("help", "['--help']"),
+            ("doctor", "['doctor']"),
+        ]:
+            probe = (
+                f"import json, sys\n"
+                f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+                f"import flight_cli\n"
+                f"rc = 0\n"
+                f"try:\n"
+                f"    rc = flight_cli.main({argv_expr})\n"
+                f"except SystemExit as e:\n"
+                f"    rc = int(e.code or 0)\n"
+                f"assert 'openpyxl' not in sys.modules, 'openpyxl eagerly imported!'\n"
+                f"assert 'excel_exporter' not in sys.modules, 'excel_exporter eagerly imported!'\n"
+                f"assert 'yaml' not in sys.modules, 'yaml eagerly imported!'\n"
+                f"print('__LAZY_OK__' + json.dumps({{'rc': rc, 'openpyxl': 'openpyxl' in sys.modules}}))\n"
+            )
+            p = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", "-c", probe],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=True,
+            )
+            marker_line = [ln for ln in p.stdout.splitlines() if "__LAZY_OK__" in ln][-1]
+            meta = json.loads(marker_line.split("__LAZY_OK__", 1)[1])
+            self.assertEqual(meta["rc"], 0, f"{label} failed")
+            self.assertFalse(meta["openpyxl"], f"{label} imported openpyxl!")
+            if label == "doctor":
+                json_part = p.stdout.split("__LAZY_OK__", 1)[0].strip()
+                doc_out = json.loads(json_part)
+                self.assertEqual(doc_out["status"], "OK")
+                self.assertEqual(doc_out["airports_loaded"], 405)
+                self.assertEqual(doc_out["visa_policy_countries_loaded"], 199)
+                self.assertEqual(doc_out["visa_policy_schengen_count"], 29)
+
+        # 2. Minified JSON static assets integrity (405 airports; 199 countries, 29 Schengen)
+        airports_raw = (assets_dir / "airports.min.json").read_text(encoding="utf-8")
+        visa_raw = (assets_dir / "cn_passport_visa_policy.json").read_text(encoding="utf-8")
+        self.assertNotIn("\n  ", airports_raw)
+        self.assertNotIn("\n  ", visa_raw)
+        airports_obj = json.loads(airports_raw)
+        visa_obj = json.loads(visa_raw)
+        self.assertEqual(sum(1 for k in airports_obj if k != "_meta"), 405)
+        self.assertEqual(airports_obj["PVG"]["tz"], "Asia/Shanghai")
+        self.assertEqual(airports_obj["LHR"]["country"], "GB")
+        v_countries = visa_obj["countries"]
+        self.assertEqual(len(v_countries), 199)
+        self.assertEqual(sum(1 for v in v_countries.values() if isinstance(v, dict) and v.get("schengen")), 29)
+        self.assertIn("CJU", v_countries["KR"]["visa_free_airports"])
+        self.assertIn("PQC", v_countries["VN"]["visa_free_airports"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(root / "monitors"))
+
+            def _run_cli(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(cli_path), *args],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    env=env,
+                    check=check,
+                )
+
+            # 3. Single-process ingest --export-excel --keep-latest 2 --render-brief + exit code 2 on verify failure
+            tk = "rev9-pipe"
+            cfg = _sample_config()
+            cfg["task_key"] = tk
+            cfg["rank_mode"] = "ITINERARY_TOP10"
+            cfg_p = root / "cfg.yaml"
+            cfg_p.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+            _run_cli("init", tk, "--config", str(cfg_p))
+
+            # Verify SQLite PRAGMA auto_vacuum = INCREMENTAL (2) & secondary indexes on fresh ledger
+            fresh_db = root / "monitors" / tk / "ledger.sqlite"
+            c_fresh = connect_db(fresh_db)
+            try:
+                self.assertEqual(int(c_fresh.execute("PRAGMA auto_vacuum").fetchone()[0]), 2)
+                idx_names = {
+                    r[0]
+                    for r in c_fresh.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()
+                }
+                for req_idx in (
+                    "idx_rs_task_utc",
+                    "idx_th_run_mode",
+                    "idx_cq_run_elig",
+                    "idx_cq_run_fkey",
+                    "idx_ca_run_plan",
+                    "idx_fl_run_uid",
+                ):
+                    self.assertIn(req_idx, idx_names)
+                compact_ledger(c_fresh)
+            finally:
+                c_fresh.close()
+
+            # Pre-seed 2 older dummy .xlsx files in exports/ so --keep-latest 2 prunes 1 old file
+            exp_dir = root / "monitors" / tk / "exports"
+            old1 = exp_dir / "old_1.xlsx"
+            old2 = exp_dir / "old_2.xlsx"
+            old1.write_bytes(b"old1")
+            old2.write_bytes(b"old2")
+            t_now = time.time()
+            os.utime(old1, (t_now - 200, t_now - 200))
+            os.utime(old2, (t_now - 100, t_now - 100))
+
+            rid = f"{tk}_20270201T0000Z"
+            in_p = root / "in.json"
+            in_p.write_text(
+                json.dumps(
+                    {
+                        "run_utc": "2027-02-01T00:00:00+00:00",
+                        "itineraries": [_make_roundtrip_itinerary("rev9-1", price_orig="2300")],
+                        "coverage": [
+                            {
+                                "unit_key": "Google_Flights|BASE|PVG|TYO|2027-05-01",
+                                "source": "Google_Flights",
+                                "dep_iata": "PVG",
+                                "status": "PRICED",
+                            }
+                        ],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            p_comb = _run_cli(
+                "ingest", tk, "--run-id", rid, "--input", str(in_p),
+                "--export-excel", "--keep-latest", "2", "--render-brief",
+            )
+            comb_out = json.loads(p_comb.stdout)
+            self.assertIn("summary", comb_out)
+            self.assertIn("excel", comb_out)
+            self.assertIn("brief", comb_out)
+            self.assertTrue(comb_out["excel"]["verified"], comb_out["excel"]["verify_errors"])
+            self.assertEqual(comb_out["excel"]["pruned_old_exports"], ["old_1.xlsx"])
+            self.assertFalse(old1.exists())
+            self.assertTrue(old2.exists())
+            standalone_brief = _run_cli("render-brief", tk, "--run-id", rid).stdout.rstrip("\r\n")
+            self.assertEqual(comb_out["brief"].rstrip("\r\n"), standalone_brief)
+
+            # Verify exit code 2 if Excel verification fails inside combined ingest
+            fail_probe = (
+                f"import sys\n"
+                f"sys.path.insert(0, {str(SCRIPTS_DIR)!r})\n"
+                f"import excel_exporter, flight_cli\n"
+                f"excel_exporter.verify_excel_workbook = lambda p, c: ['INJECTED_VERIFY_FAIL']\n"
+                f"rc = flight_cli.main(['ingest', {tk!r}, '--run-id', {rid!r}, '--input', {str(in_p)!r}, '--export-excel'])\n"
+                f"sys.exit(rc)\n"
+            )
+            p_fail = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", "-c", fail_probe],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env,
+            )
+            self.assertEqual(p_fail.returncode, 2)
+            fail_out = json.loads(p_fail.stdout)
+            self.assertFalse(fail_out["excel"]["verified"])
+            self.assertIn("INJECTED_VERIFY_FAIL", fail_out["excel"]["verify_errors"])
+
+            # 4. compress-evidence on synthetic PNG, corrupt PNG safety, --keep-latest, & ranking_engine sibling fallback
+            def _make_synthetic_png(path: Path, width: int = 640, height: int = 480) -> None:
+                def _chunk(tag: bytes, data: bytes) -> bytes:
+                    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+                rows = bytearray()
+                for y in range(height):
+                    rows.append(0)
+                    for x in range(width):
+                        rows.extend(((x * 3 + y) & 255, (x + y * 5) & 255, ((x ^ y) * 7) & 255))
+                ihdr = struct.pack("!IIBBBBB", width, height, 8, 2, 0, 0, 0)
+                idat = zlib.compress(bytes(rows), level=1)
+                path.write_bytes(b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b""))
+
+            ev_root = root / "ev_test"
+            ev_root.mkdir()
+            png_a = ev_root / "shot_a.png"
+            _make_synthetic_png(png_a)
+            orig_png_size = png_a.stat().st_size
+            self.assertGreater(orig_png_size, 10000)
+
+            p_comp = _run_cli("compress-evidence", str(png_a), "--in-place")
+            comp_res = json.loads(p_comp.stdout)
+            self.assertIn(comp_res["status"], ("OK", "SKIPPED_NO_ENCODER"))
+            if comp_res["backend"] != "none":
+                self.assertEqual(comp_res["files_compressed"], 1)
+                out_img = Path(comp_res["items"][0]["output"])
+                self.assertTrue(out_img.is_file())
+                self.assertGreater(out_img.stat().st_size, 0)
+                self.assertLess(out_img.stat().st_size, orig_png_size)
+                self.assertFalse(png_a.exists())
+                # ranking_engine MUST accept both direct .webp/.jpg path AND stale .png sibling fallback!
+                fx = {"CNY": cny_identity_rate("2027-02-01T00:00:00+00:00")}
+                ev_direct = evaluate_itinerary(
+                    _make_roundtrip_itinerary("ev-direct", tier="BOOKING_CHECKED", evidence_path=str(out_img)),
+                    cfg, fx, require_booking_evidence=True,
+                )
+                ev_sibling = evaluate_itinerary(
+                    _make_roundtrip_itinerary("ev-sib", tier="BOOKING_CHECKED", evidence_path=str(png_a)),
+                    cfg, fx, require_booking_evidence=True,
+                )
+                self.assertEqual(ev_direct["effective_tier"], "BOOKING_CHECKED")
+                self.assertEqual(ev_sibling["effective_tier"], "BOOKING_CHECKED")
+            else:
+                self.assertTrue(png_a.is_file())
+
+            # Corrupt PNG must NOT crash or delete the original file
+            bad_png = ev_root / "corrupt.png"
+            bad_png.write_bytes(b"NOT_A_REAL_PNG_FILE_BYTES")
+            p_bad = _run_cli("compress-evidence", str(bad_png), "--in-place")
+            bad_res = json.loads(p_bad.stdout)
+            self.assertTrue(bad_png.is_file())
+            self.assertEqual(bad_png.read_bytes(), b"NOT_A_REAL_PNG_FILE_BYTES")
+            if bad_res["backend"] != "none":
+                self.assertEqual(bad_res["files_failed"], 1)
+
+            # --keep-latest 2 prunes oldest run subdirs safely
+            runs_dir = root / "ev_runs"
+            runs_dir.mkdir()
+            for idx in range(1, 5):
+                rd = runs_dir / f"run_0{idx}"
+                rd.mkdir()
+                (rd / "meta.txt").write_text(f"r{idx}", encoding="utf-8")
+                ts = t_now - (5 - idx) * 100
+                os.utime(rd, (ts, ts))
+            p_keep = _run_cli("compress-evidence", str(runs_dir), "--keep-latest", "2")
+            keep_res = json.loads(p_keep.stdout)
+            self.assertEqual(keep_res["pruned_count"], 2)
+            remaining_dirs = sorted(p.name for p in runs_dir.iterdir() if p.is_dir())
+            self.assertEqual(remaining_dirs, ["run_03", "run_04"])
+
+            # 5. Streaming read_only=True + zip-rels verifier catches formula, external & internal bad hyperlinks, and missing header!
+            bad_xlsx = root / "injected_bad.xlsx"
+            wb_bad = Workbook()
+            wb_bad.remove(wb_bad.active)
+            for sn in CORE_SHEETS:
+                ws = wb_bad.create_sheet(sn)
+                ws.append(["H1", "H2"])
+                ws.append(["ok", "val"])
+            wb_bad["精选方案速览"]["A2"] = "=SUM(1,2)"
+            wb_bad["精选方案速览"]["B2"].hyperlink = "javascript:alert(1)"
+            wb_bad["分票明细"]["A2"] = "#REF!"
+            wb_bad["总览"]["A2"].hyperlink = Hyperlink(ref="A2", location="javascript:alert(1)")
+            wb_bad.save(bad_xlsx)
+            wb_bad.close()
+            errs = verify_excel_workbook(bad_xlsx, {sn: 1 for sn in CORE_SHEETS})
+            self.assertTrue(any("=SUM(1,2)" in e for e in errs), errs)
+            self.assertTrue(any("#REF!" in e for e in errs), errs)
+            self.assertTrue(any("INVALID_HYPERLINK:精选方案速览" in e and "javascript:alert(1)" in e for e in errs), errs)
+            self.assertTrue(any("INVALID_HYPERLINK:总览" in e and "javascript:alert(1)" in e for e in errs), errs)
+
+            empty_hdr_xlsx = root / "missing_hdr.xlsx"
+            wb_eh = Workbook()
+            wb_eh.remove(wb_eh.active)
+            for sn in CORE_SHEETS:
+                ws = wb_eh.create_sheet(sn)
+                if sn != "提醒记录":
+                    ws.append(["H1"])
+            wb_eh.save(empty_hdr_xlsx)
+            wb_eh.close()
+            errs_eh = verify_excel_workbook(empty_hdr_xlsx, {sn: 0 for sn in CORE_SHEETS})
+            self.assertTrue(any("提醒记录" in e for e in errs_eh), errs_eh)
+
+            # Export a read-only temp copy of any local monitor ledger.sqlite if present (skipped cleanly in clean CI checkouts)
+            local_monitors_dir = project_root / "monitors"
+            local_ledgers = sorted(local_monitors_dir.glob("*/ledger.sqlite")) if local_monitors_dir.is_dir() else []
+            if local_ledgers:
+                legacy_src = local_ledgers[0]
+                legacy_tk = legacy_src.parent.name
+                leg_copy = root / "legacy_prod_copy.sqlite"
+                shutil.copy2(legacy_src, leg_copy)
+                c_leg = connect_db(leg_copy)
+                try:
+                    last_r = c_leg.execute("SELECT run_id FROM run_summary ORDER BY run_utc DESC LIMIT 1").fetchone()
+                    ex_leg = export_and_verify_excel(
+                        c_leg,
+                        task_key=legacy_tk,
+                        route_label=legacy_tk,
+                        exports_dir=root / "leg_exports",
+                        run_id=str(last_r["run_id"]) if last_r else None,
+                    )
+                    self.assertTrue(ex_leg["verified"], ex_leg["verify_errors"])
+                    self.assertGreaterEqual(len(ex_leg["sheet_names"]), len(CORE_SHEETS))
+                finally:
+                    c_leg.close()
+
+            # Verify sidecar-template includes fcli.ps1 grant
+            sc_tpl = json.loads(_run_cli("sidecar-template", tk).stdout)
+            self.assertIn("command(./fcli.ps1)", sc_tpl["agent_permissions"]["access_grants"])
+
+        # 6. Verify .\fcli.ps1 doctor returns exit code 0 and valid JSON on Windows
+        fcli_ps1 = project_root / "fcli.ps1"
+        self.assertTrue(fcli_ps1.is_file())
+        if os.name == "nt":
+            ps_bin = shutil.which("powershell.exe") or shutil.which("powershell")
+            self.assertIsNotNone(ps_bin)
+            p_ps = subprocess.run(
+                [str(ps_bin), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(fcli_ps1), "doctor"],
+                cwd=str(project_root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+            self.assertEqual(p_ps.returncode, 0, p_ps.stderr)
+            ps_doc = json.loads(p_ps.stdout)
+            self.assertEqual(ps_doc["status"], "OK")
+            self.assertEqual(ps_doc["airports_loaded"], 405)
+
+    def test_v1_rev10_multi_passport_and_intake_support(self) -> None:
+        """Verify multi-passport visa logic (CN/US/DE/dual + aliases), conditions_key stability, and brief passport header."""
+        import copy
+        from ranking_engine import has_pending_transit_visa, rank_specialty_lists
+        from time_gate import normalize_country_code
+
+        # 1. Alias normalization & backwards-compatible conditions_key for default CN
+        self.assertEqual(normalize_country_code("prc"), "CN")
+        self.assertEqual(normalize_country_code("UK"), "GB")
+        self.assertEqual(normalize_country_code("USA"), "US")
+        cfg_default = _sample_config()
+        cfg_cn_expl = copy.deepcopy(cfg_default)
+        cfg_cn_expl["user_visas"] = {"passport": "PRC", "held": [], "unsupported": []}
+        self.assertEqual(compute_conditions_key(cfg_default), compute_conditions_key(cfg_cn_expl))
+
+        cfg_us = copy.deepcopy(cfg_default)
+        cfg_us["legs"][0]["departure_windows"] = [
+            {"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+        ]
+        cfg_us["legs"][1]["departure_windows"] = [
+            {"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}
+        ]
+        cfg_us["legs"][1]["arrival_window"] = {
+            "start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False
+        }
+        cfg_us["user_visas"] = {"passport": "USA", "held": [], "unsupported": []}
+        cfg_us2 = copy.deepcopy(cfg_us)
+        cfg_us2["user_visas"] = {"passport": "US", "held": [], "unsupported": []}
+        self.assertEqual(compute_conditions_key(cfg_us), compute_conditions_key(cfg_us2))
+        self.assertNotEqual(compute_conditions_key(cfg_us), compute_conditions_key(cfg_default))
+
+        fx = {"CNY": cny_identity_rate("2026-12-20T00:00:00+00:00")}
+
+        # 2. US passport transiting JFK -> MAD: ZERO US transit warning, accurate ETIAS authorization note!
+        it_us_jfk = {
+            "itinerary_id": "us-jfk-mad",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "MU587", "dep_iata": "PVG", "arr_iata": "JFK", "dep_local": "2027-02-05T11:30:00", "arr_local": "2027-02-05T13:30:00"},
+                    {"operating_flight_no": "IB6250", "dep_iata": "JFK", "arr_iata": "MAD", "dep_local": "2027-02-05T18:00:00", "arr_local": "2027-02-06T07:30:00"},
+                ]},
+                {"segments": [
+                    {"operating_flight_no": "IB6889", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"},
+                ]},
+            ],
+            "tickets": [{"seller": "Iberia Direct", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": 5100, "verification_tier": "REFRESHED"}],
+        }
+        ev_us_jfk = evaluate_itinerary(it_us_jfk, cfg_us, fx, require_booking_evidence=False)
+        self.assertTrue(ev_us_jfk["eligible"], ev_us_jfk["elimination_reasons"])
+        self.assertNotIn("JFK", ev_us_jfk["visa_note"])
+        self.assertIn("目的地电子授权(ETIAS", ev_us_jfk["visa_note"])
+        self.assertFalse(has_pending_transit_visa(ev_us_jfk))
+
+        # 3. US passport (40+ passport global ETA matrix): visa-free in JP (HND->KIX), ETIAS on double-Schengen (FRA->AMS),
+        #    UK ETA on London airport swap (LHR->STN), and cross-border LHR->CDG; unlisted passport (BR) stays default-closed!
+        it_us_jp_dom = {
+            "itinerary_id": "us-jp-dom",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "JL82", "dep_iata": "PVG", "arr_iata": "HND", "dep_local": "2027-02-05T09:00:00", "arr_local": "2027-02-05T12:30:00"},
+                    {"operating_flight_no": "JL225", "dep_iata": "HND", "arr_iata": "KIX", "dep_local": "2027-02-05T14:30:00", "arr_local": "2027-02-05T15:45:00"},
+                    {"operating_flight_no": "LH741", "dep_iata": "KIX", "arr_iata": "MAD", "dep_local": "2027-02-05T18:00:00", "arr_local": "2027-02-06T01:00:00"},
+                ]},
+                {"segments": [
+                    {"operating_flight_no": "IB6889", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"},
+                ]},
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 5200, "verification_tier": "REFRESHED"}],
+        }
+        ev_jp_dom = evaluate_itinerary(it_us_jp_dom, cfg_us, fx, require_booking_evidence=False)
+        self.assertTrue(ev_jp_dom["eligible"], ev_jp_dom["elimination_reasons"])
+        self.assertNotIn("HND", ev_jp_dom["visa_note"])  # US passport enters Japan visa-free!
+        # Unlisted passport (BR) MUST fall back conservatively (default-closed) on HND->KIX!
+        cfg_br = copy.deepcopy(cfg_us)
+        cfg_br["user_visas"] = {"passport": "BR", "held": [], "unsupported": []}
+        ev_br_jp = evaluate_itinerary(it_us_jp_dom, cfg_br, fx, require_booking_evidence=False)
+        self.assertIn("⚠境内中转入境核签(巴西护照·HND→KIX)", ev_br_jp["visa_note"])
+        self.assertEqual(ev_br_jp["visa_note"].count("KIX"), 1)
+
+        it_us_dbl_sch = {
+            "itinerary_id": "us-dbl-sch",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "LH729", "dep_iata": "PVG", "arr_iata": "FRA", "dep_local": "2027-02-05T13:00:00", "arr_local": "2027-02-05T19:00:00"},
+                    {"operating_flight_no": "LH998", "dep_iata": "FRA", "arr_iata": "AMS", "dep_local": "2027-02-05T21:00:00", "arr_local": "2027-02-05T22:10:00"},
+                    {"operating_flight_no": "BA443", "dep_iata": "AMS", "arr_iata": "LHR", "dep_local": "2027-02-06T07:00:00", "arr_local": "2027-02-06T07:20:00"},
+                ]},
+                {"segments": [
+                    {"operating_flight_no": "MU552", "dep_iata": "LHR", "arr_iata": "PVG", "dep_local": "2027-02-12T21:00:00", "arr_local": "2027-02-13T16:30:00"},
+                ]},
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 5300, "verification_tier": "REFRESHED"}],
+        }
+        ev_dbl_sch = evaluate_itinerary(it_us_dbl_sch, cfg_us, fx, require_booking_evidence=False)
+        self.assertTrue(ev_dbl_sch["eligible"], ev_dbl_sch["elimination_reasons"])
+        self.assertIn("⚠双申根中转需电子授权(ETIAS", ev_dbl_sch["visa_note"])
+        self.assertIn("FRA→AMS", ev_dbl_sch["visa_note"])
+        self.assertIn("目的地电子授权(UK ETA·LHR)", ev_dbl_sch["visa_note"])
+
+        it_us_lhr_stn = {
+            "itinerary_id": "us-lhr-stn",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "MU551", "dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T17:30:00"},
+                    {"operating_flight_no": "FR201", "dep_iata": "STN", "arr_iata": "MAD", "dep_local": "2027-02-06T08:00:00", "arr_local": "2027-02-06T11:30:00"},
+                ]},
+                {"segments": [{"operating_flight_no": "IB6889", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}]},
+            ],
+            "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 4700, "verification_tier": "REFRESHED"}],
+        }
+        ev_lhr_stn = evaluate_itinerary(it_us_lhr_stn, cfg_us, fx, require_booking_evidence=False)
+        self.assertTrue(ev_lhr_stn["eligible"], ev_lhr_stn["elimination_reasons"])
+        self.assertIn("⚠跨机场换场需电子授权(UK ETA·LHR→STN)", ev_lhr_stn["visa_note"])
+
+        # Cross-border airport swap (LHR -> CDG) emits ONLY ONE unified cross-border warning (no duplicate!)
+        it_us_lhr_cdg = {
+            "itinerary_id": "us-lhr-cdg",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "MU551", "dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T17:30:00"},
+                    {"operating_flight_no": "AF1300", "dep_iata": "CDG", "arr_iata": "MAD", "dep_local": "2027-02-06T10:00:00", "arr_local": "2027-02-06T12:15:00"},
+                ]},
+                {"segments": [{"operating_flight_no": "IB6889", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}]},
+            ],
+            "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 4650, "verification_tier": "REFRESHED"}],
+        }
+        ev_lhr_cdg = evaluate_itinerary(it_us_lhr_cdg, cfg_us, fx, require_booking_evidence=False)
+        self.assertTrue(ev_lhr_cdg["eligible"], ev_lhr_cdg["elimination_reasons"])
+        self.assertEqual(len([w for w in ev_lhr_cdg["visa_warnings"] if "LHR" in w or "CDG" in w]), 1)
+        self.assertIn("⚠跨国换场核签(美国护照·英国LHR→法国CDG)", ev_lhr_cdg["visa_note"])
+
+        # Domestic origin feeder self-transfer (PVG -> PEK [self] -> MAD) for US passport has ZERO PEK warning!
+        it_us_dom_feeder = {
+            "itinerary_id": "us-pvg-pek-mad",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "CA1502", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T10:20:00"},
+                    {"operating_flight_no": "CA907", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T15:00:00", "arr_local": "2027-02-05T20:00:00", "self_transfer": True},
+                ]},
+                {"segments": [{"operating_flight_no": "IB6889", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}]},
+            ],
+            "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 4400, "verification_tier": "REFRESHED"}],
+        }
+        ev_dom_feeder = evaluate_itinerary(it_us_dom_feeder, cfg_us, fx, require_booking_evidence=False)
+        self.assertTrue(ev_dom_feeder["eligible"], ev_dom_feeder["elimination_reasons"])
+        self.assertNotIn("PEK", ev_dom_feeder["visa_note"])
+        self.assertFalse(has_pending_transit_visa(ev_dom_feeder))
+
+        # HK passport: JFK third-country transit requires US visa and is excluded from ZERO_TRANSIT_TOP5; HKG->MAD direct enters ZERO_TRANSIT_TOP5!
+        cfg_hk = copy.deepcopy(cfg_us)
+        cfg_hk["airport_pool"] = {"airports": ["PVG", "HKG"], "mandatory": ["HKG"]}
+        cfg_hk["user_visas"] = {"passport": "HKSAR", "held": [], "unsupported": []}
+        ev_hk_jfk = evaluate_itinerary(it_us_jfk, cfg_hk, fx, require_booking_evidence=False)
+        self.assertTrue(ev_hk_jfk["eligible"])
+        self.assertIn("⚠过境需美国签(JFK)", ev_hk_jfk["visa_note"])
+        self.assertTrue(has_pending_transit_visa(ev_hk_jfk))
+        it_hk_direct = {
+            "itinerary_id": "hk-direct-mad",
+            "legs": [
+                {"segments": [{"operating_flight_no": "CX315", "dep_iata": "HKG", "arr_iata": "MAD", "dep_local": "2027-02-05T00:45:00", "arr_local": "2027-02-05T08:10:00"}]},
+                {"segments": [{"operating_flight_no": "CX320", "dep_iata": "MAD", "arr_iata": "HKG", "dep_local": "2027-02-12T11:15:00", "arr_local": "2027-02-13T06:50:00"}]},
+            ],
+            "tickets": [{"seller": "Cathay Direct", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": 5600, "verification_tier": "REFRESHED"}],
+        }
+        ev_hk_dir = evaluate_itinerary(it_hk_direct, cfg_hk, fx, require_booking_evidence=False)
+        self.assertTrue(ev_hk_dir["eligible"], ev_hk_dir["elimination_reasons"])
+        self.assertFalse(has_pending_transit_visa(ev_hk_dir))
+        spec_hk = rank_specialty_lists([ev_hk_jfk, ev_hk_dir], cfg_hk, top_n=5)
+        self.assertEqual([x["itinerary_id"] for x in spec_hk["ZERO_TRANSIT_TOP5"]], ["hk-direct-mad"])
+
+        # CN passport with held US visa covers Puerto Rico (PR) SJU transit; segment arr_country alias 'UK' normalizes to GB!
+        cfg_cn_usvisa = copy.deepcopy(cfg_us)
+        cfg_cn_usvisa["user_visas"] = {"passport": "CN", "held": ["US"], "unsupported": []}
+        it_sju = {
+            "itinerary_id": "cn-usvisa-sju",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "MU587", "dep_iata": "PVG", "arr_iata": "SJU", "arr_country": "PR", "dep_local": "2027-02-05T11:30:00", "arr_local": "2027-02-05T16:30:00"},
+                    {"operating_flight_no": "IB6300", "dep_iata": "SJU", "dep_country": "PR", "arr_iata": "MAD", "dep_local": "2027-02-05T20:00:00", "arr_local": "2027-02-06T09:00:00"},
+                ]},
+                {"segments": [{"operating_flight_no": "IB6889", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}]},
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 5500, "verification_tier": "REFRESHED"}],
+        }
+        ev_sju = evaluate_itinerary(it_sju, cfg_cn_usvisa, fx, require_booking_evidence=False)
+        self.assertNotIn("SJU", ev_sju["visa_note"])
+
+        cfg_uk_alias = copy.deepcopy(cfg_us)
+        cfg_uk_alias["user_visas"] = {"passport": "CN", "held": [], "unsupported": ["GB"]}
+        it_seg_uk = {
+            "itinerary_id": "seg-uk-alias",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "XX1", "dep_iata": "PVG", "arr_iata": "ZZZ", "arr_country": "UK", "arr_tz": "Europe/London", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T16:00:00"},
+                    {"operating_flight_no": "XX2", "dep_iata": "ZZZ", "dep_country": "UK", "dep_tz": "Europe/London", "arr_iata": "MAD", "dep_local": "2027-02-05T19:00:00", "arr_local": "2027-02-05T22:30:00"},
+                ]},
+                {"segments": [{"operating_flight_no": "IB6889", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}]},
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 5100, "verification_tier": "REFRESHED"}],
+        }
+        ev_seg_uk = evaluate_itinerary(it_seg_uk, cfg_uk_alias, fx, require_booking_evidence=False)
+        self.assertIn("⚠需英国签(ZZZ)", ev_seg_uk["visa_note"])
+
+        # YAML 1.1 boolean safety (passport: False, held: True) never crashes!
+        cfg_bool_safe = copy.deepcopy(cfg_us)
+        cfg_bool_safe["user_visas"] = {"passport": False, "held": True, "unsupported": 123}
+        self.assertTrue(len(compute_conditions_key(cfg_bool_safe)) == 16)
+        self.assertTrue(evaluate_itinerary(it_us_jfk, cfg_bool_safe, fx, require_booking_evidence=False)["eligible"])
+
+        cfg_us_hf_ca = copy.deepcopy(cfg_us)
+        cfg_us_hf_ca["visa_policy"] = "HARD_FILTER"
+        cfg_us_hf_ca["user_visas"] = {"passport": "US", "held": [], "unsupported": ["CA"]}
+        it_us_yvr = {
+            "itinerary_id": "us-yvr-excl",
+            "visa_status": "OK",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "AC26", "dep_iata": "PVG", "arr_iata": "YVR", "dep_local": "2027-02-05T16:00:00", "arr_local": "2027-02-05T10:30:00"},
+                    {"operating_flight_no": "AC844", "dep_iata": "YVR", "arr_iata": "FRA", "dep_local": "2027-02-05T16:00:00", "arr_local": "2027-02-06T10:30:00"},
+                ]},
+                {"segments": [{"operating_flight_no": "CA936", "dep_iata": "FRA", "arr_iata": "PVG", "dep_local": "2027-02-12T14:00:00", "arr_local": "2027-02-13T07:30:00"}]},
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 4900, "verification_tier": "REFRESHED"}],
+        }
+        ev_us_yvr = evaluate_itinerary(it_us_yvr, cfg_us_hf_ca, fx, require_booking_evidence=False)
+        self.assertFalse(ev_us_yvr["eligible"])
+        self.assertTrue(ev_us_yvr["excluded_by_visa_alt"])
+        self.assertIn("⚠需加拿大签(YVR)", ev_us_yvr["visa_note"])
+
+        # 4. Schengen passport (DE) flying PVG -> MAD // PRG -> PVG gets ZERO Schengen visa warning!
+        cfg_de = copy.deepcopy(cfg_us)
+        cfg_de["user_visas"] = {"passport": "DE", "held": [], "unsupported": []}
+        it_de_oj = {
+            "itinerary_id": "de-eu-oj",
+            "legs": [
+                {"segments": [{"operating_flight_no": "IB6888", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T11:00:00", "arr_local": "2027-02-05T18:30:00"}]},
+                {"segments": [{"operating_flight_no": "HU7938", "dep_iata": "PRG", "arr_iata": "PVG", "dep_local": "2027-02-12T13:00:00", "arr_local": "2027-02-13T07:00:00"}]},
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 4900, "verification_tier": "REFRESHED"}],
+        }
+        ev_de = evaluate_itinerary(it_de_oj, cfg_de, fx, require_booking_evidence=False)
+        self.assertTrue(ev_de["eligible"])
+        self.assertEqual(ev_de["visa_note"], "")
+
+        # 5. Dual passport [CN, UK] (UK->GB alias): AUH (CN visa-free) + LHR (GB home) -> ZERO warning; BSZ self-transfer flagged!
+        cfg_dual = copy.deepcopy(cfg_us)
+        cfg_dual["user_visas"] = {"passport": ["CN", "UK"], "held": [], "unsupported": []}
+        it_dual_clean = {
+            "itinerary_id": "dual-auh-lhr",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "EY867", "dep_iata": "PVG", "arr_iata": "AUH", "dep_local": "2027-02-05T01:00:00", "arr_local": "2027-02-05T07:00:00"},
+                    {"operating_flight_no": "EY11", "dep_iata": "AUH", "arr_iata": "LHR", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T14:30:00"},
+                ]},
+                {"segments": [{"operating_flight_no": "MU552", "dep_iata": "LHR", "arr_iata": "PVG", "dep_local": "2027-02-12T21:00:00", "arr_local": "2027-02-13T16:30:00"}]},
+            ],
+            "tickets": [{"seller": "Etihad Direct", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": 5400, "verification_tier": "REFRESHED"}],
+        }
+        ev_dual_clean = evaluate_itinerary(it_dual_clean, cfg_dual, fx, require_booking_evidence=False)
+        self.assertTrue(ev_dual_clean["eligible"])
+        self.assertEqual(ev_dual_clean["visa_note"], "")
+
+        it_dual_bsz = {
+            "itinerary_id": "dual-bsz-self",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "CZ6005", "dep_iata": "PVG", "arr_iata": "BSZ", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T13:00:00"},
+                    {"operating_flight_no": "VF278", "dep_iata": "BSZ", "arr_iata": "LHR", "dep_local": "2027-02-05T18:00:00", "arr_local": "2027-02-05T21:30:00", "self_transfer": True},
+                ]},
+                {"segments": [{"operating_flight_no": "MU552", "dep_iata": "LHR", "arr_iata": "PVG", "dep_local": "2027-02-12T21:00:00", "arr_local": "2027-02-13T16:30:00"}]},
+            ],
+            "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "currency": "CNY", "price_orig": 4800, "verification_tier": "REFRESHED"}],
+        }
+        # Dual [CN, GB]: BSZ is visa-free via GB passport, while ICN->CJU domestic entry flags K-ETA (not visa-free at ICN)!
+        ev_dual_bsz = evaluate_itinerary(it_dual_bsz, cfg_dual, fx, require_booking_evidence=False)
+        self.assertTrue(ev_dual_bsz["eligible"], ev_dual_bsz["elimination_reasons"])
+        self.assertNotIn("BSZ", ev_dual_bsz["visa_note"])  # GB passport enters Kyrgyzstan visa-free!
+        # Unlisted dual [CN, BR] stays conservative on BSZ!
+        cfg_dual_br = copy.deepcopy(cfg_dual)
+        cfg_dual_br["user_visas"] = {"passport": ["CN", "BR"], "held": [], "unsupported": []}
+        ev_dual_br_bsz = evaluate_itinerary(it_dual_bsz, cfg_dual_br, fx, require_booking_evidence=False)
+        self.assertIn("BSZ", ev_dual_br_bsz["visa_note"])
+
+        # Dual [CN, GB] flying PVG -> ICN -> CJU MUST flag ICN->CJU domestic entry (port-limited CJU waiver does NOT cover ICN; GB needs K-ETA!)
+        it_dual_cju = {
+            "itinerary_id": "dual-icn-cju",
+            "legs": [
+                {"segments": [
+                    {"operating_flight_no": "OZ362", "dep_iata": "PVG", "arr_iata": "ICN", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T15:00:00"},
+                    {"operating_flight_no": "OZ8901", "dep_iata": "ICN", "arr_iata": "CJU", "dep_local": "2027-02-05T17:30:00", "arr_local": "2027-02-05T18:40:00"},
+                ]},
+                {"segments": [{"operating_flight_no": "9C8568", "dep_iata": "CJU", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-12T12:30:00"}]},
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 2100, "verification_tier": "REFRESHED"}],
+        }
+        ev_dual_cju = evaluate_itinerary(it_dual_cju, cfg_dual, fx, require_booking_evidence=False)
+        self.assertTrue(ev_dual_cju["eligible"], ev_dual_cju["elimination_reasons"])
+        self.assertIn("⚠境内中转需电子授权(K-ETA·ICN→CJU)", ev_dual_cju["visa_note"])
+
+        # Port-limited return exit (PVG->CJU // CJU->ICN->PVG) MUST still flag ICN for BOTH CN-only and dual [CN, GB]!
+        it_cju_ret_icn = {
+            "itinerary_id": "cju-ret-icn",
+            "legs": [
+                {"segments": [{"operating_flight_no": "9C8567", "dep_iata": "PVG", "arr_iata": "CJU", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T12:30:00"}]},
+                {"segments": [
+                    {"operating_flight_no": "OZ8902", "dep_iata": "CJU", "arr_iata": "ICN", "dep_local": "2027-02-12T08:00:00", "arr_local": "2027-02-12T09:10:00"},
+                    {"operating_flight_no": "OZ361", "dep_iata": "ICN", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-12T13:10:00"},
+                ]},
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "currency": "CNY", "price_orig": 2200, "verification_tier": "REFRESHED"}],
+        }
+        cfg_cn_clean = copy.deepcopy(cfg_us)
+        cfg_cn_clean["user_visas"] = {"passport": "CN", "held": [], "unsupported": []}
+        ev_cn_cju_ret = evaluate_itinerary(it_cju_ret_icn, cfg_cn_clean, fx, require_booking_evidence=False)
+        self.assertTrue(ev_cn_cju_ret["eligible"], ev_cn_cju_ret["elimination_reasons"])
+        self.assertIn("ICN", ev_cn_cju_ret["visa_note"])
+        self.assertTrue(has_pending_transit_visa(ev_cn_cju_ret))
+        ev_dual_cju_ret = evaluate_itinerary(it_cju_ret_icn, cfg_dual, fx, require_booking_evidence=False)
+        self.assertTrue(ev_dual_cju_ret["eligible"], ev_dual_cju_ret["elimination_reasons"])
+        self.assertIn("ICN", ev_dual_cju_ret["visa_note"])
+        self.assertTrue(has_pending_transit_visa(ev_dual_cju_ret))
+
+        # 6. End-to-end CLI `query` (effective unsupported subtracts home/held!) AND `update` passport toggle/validation
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(root / "monitors"))
+            cfg_q = copy.deepcopy(cfg_us)
+            cfg_q["user_visas"] = {"passport": "US", "held": ["SCHENGEN"], "unsupported": ["US", "FR", "CA"]}
+            cfg_p = root / "us_cfg.yaml"
+            in_p = root / "us_in.json"
+            cfg_p.write_text(yaml.safe_dump(cfg_q, allow_unicode=True), encoding="utf-8")
+            in_p.write_text(
+                json.dumps(
+                    {
+                        "run_utc": "2026-12-20T13:30:00Z",
+                        "itineraries": [it_us_jfk],
+                        "coverage": [{"unit_key": "Google_Flights|BASE|PVG|EUROPE|2027-02-05", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            res = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "flight_cli.py"), "query", "--config", str(cfg_p), "--input", str(in_p)],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            # US (home passport) & FR (covered by SCHENGEN) MUST be subtracted -> only 加拿大 shown!
+            self.assertIn("证件口径：美国护照｜已有签证：申根｜未持/避开：加拿大｜策略：ANNOTATE_ONLY", res.stdout)
+
+            # Verify cmd_update toggles user_visas.passport between list [CN,US], padded scalar " US ", null, and rejects int/bool!
+            subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "flight_cli.py"), "init", "pp-toggle", "--config", str(cfg_p)],
+                env=env, capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "flight_cli.py"), "update", "pp-toggle", "--set", "user_visas.passport=[CN,US]", "--reason", "DUAL"],
+                env=env, capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "flight_cli.py"), "update", "pp-toggle", "--set", " user_visas.passport = US ", "--reason", "SINGLE"],
+                env=env, capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            saved_pp = yaml.safe_load((root / "monitors/pp-toggle/config.yaml").read_text(encoding="utf-8"))
+            self.assertEqual(saved_pp["user_visas"]["passport"], "US")
+            subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "flight_cli.py"), "update", "pp-toggle", "--set", "user_visas.passport=[CN,US]", "--reason", "DUAL2"],
+                env=env, capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "flight_cli.py"), "update", "pp-toggle", "--set", "user_visas.passport=null", "--reason", "RESET"],
+                env=env, capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            saved_null = yaml.safe_load((root / "monitors/pp-toggle/config.yaml").read_text(encoding="utf-8"))
+            self.assertIsNone(saved_null["user_visas"]["passport"])
+            p_bad_int = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "flight_cli.py"), "update", "pp-toggle", "--set", "user_visas.passport=123", "--reason", "BAD"],
+                env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertNotEqual(p_bad_int.returncode, 0)
+            self.assertIn("expects a country-code string", p_bad_int.stderr)
+            p_bad_bool = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "flight_cli.py"), "update", "pp-toggle", "--set", "user_visas.passport=true", "--reason", "BAD"],
+                env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertNotEqual(p_bad_bool.returncode, 0)
+            self.assertIn("expects a country-code string", p_bad_bool.stderr)
+
+    def test_v1_rev11_fast_search_bilingual_mcp_and_advisor(self) -> None:
+        """Verify zero-API-key fast search (Google/Kiwi/Ryanair/Wizz), advisor, bilingual Excel+chart, notify, MCP stdio, and showcase assets."""
+        import copy
+        import re
+        from unittest import mock
+        import zipfile
+
+        import search_engine as se
+        from excel_exporter import CORE_SHEETS_EN, verify_excel_workbook
+        from ranking_engine import localize_structure_text, localize_visa_note
+        from travel_bridge import sanitize_text
+
+        project_root = SCRIPTS_DIR.parents[3]
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+        mcp_path = SCRIPTS_DIR / "mcp_server.py"
+
+        # 1. Google Flights Protobuf `tfs` encoder & URL builder (one-way, round-trip, open-jaw=MULTI_CITY, unpadded)
+        import base64
+
+        tfs_ow = se.encode_google_tfs(
+            [{"origin": "PVG", "destination": "MAD", "date": "2027-02-05", "max_stops": 1, "airlines": ["MU", "IB"]}],
+            cabin="ECONOMY", adults=1,
+        )
+        self.assertTrue(tfs_ow and "=" not in tfs_ow)
+        tfs_oj = se.encode_google_tfs(
+            [
+                {"origin": "PVG", "destination": "MAD", "date": "2027-02-05"},
+                {"origin": "PRG", "destination": "PVG", "date": "2027-02-12"},
+            ],
+            cabin="BUSINESS", adults=2,
+        )
+        self.assertNotIn("=", tfs_oj)
+        oj_raw = base64.urlsafe_b64decode(tfs_oj + "=" * (-len(tfs_oj) % 4))
+        # Field 19 (tag 0x98 0x01) MUST encode trip_val=3 (MULTI_CITY) for open-jaw!
+        self.assertIn(b"\x98\x01\x03", oj_raw)
+        gf_url = se.build_google_flights_url(
+            [
+                {"origin": "PVG", "destination": "MAD", "date": "2027-02-05"},
+                {"origin": "PRG", "destination": "PVG", "date": "2027-02-12"},
+            ],
+            cabin="BUSINESS", adults=2, currency="EUR",
+        )
+        self.assertIn("https://www.google.com/travel/flights/search?tfs=", gf_url)
+        self.assertIn("curr=EUR", gf_url)
+
+        # 2. Google Flights RPC batchexecute + HTML ds:1 + CAPTCHA circuit-breaker + Price Insights + Calendar
+        sample_gf_payload = [
+            None,
+            None,
+            [
+                [
+                    [
+                        [
+                            "MU",
+                            ["China Eastern"],
+                            [
+                                [None, None, None, "PVG", None, None, "MAD", None, [11, 30], None, [19, 15], 885, None, None, None, None, None, "A350", None, None, [2027, 2, 5], [2027, 2, 5], ["MU", "709", None, "China Eastern"]],
+                            ],
+                            None, None, None, None, None, None, None, 885,
+                        ],
+                        [[None, 4280], "token-abc"],
+                    ]
+                ]
+            ],
+            None, None,
+            [4280, "low", [4900, 6200]],
+        ]
+        rpc_envelope = ')]}\'\n123\n' + json.dumps([["wrb.fr", "GetShoppingResults", json.dumps(sample_gf_payload), None, None, None, "generic"]])
+        parsed_rpc = se.parse_google_batchexecute(rpc_envelope)
+        self.assertEqual(len(parsed_rpc), 1)
+        gf_its, gf_ins = se.decode_google_payload(parsed_rpc[0], currency="CNY", booking_url=gf_url)
+        self.assertEqual(len(gf_its), 1)
+        self.assertEqual(gf_its[0]["legs"][0]["segments"][0]["operating_flight_no"], "MU709")
+        self.assertEqual(gf_its[0]["tickets"][0]["price_orig"], "4280.0")
+        self.assertIsNotNone(gf_ins)
+        self.assertEqual(gf_ins["level"], "low")
+        self.assertEqual(gf_ins["typical_low"], 4900.0)
+        self.assertEqual(gf_ins["typical_high"], 6200.0)
+
+        # HTML ds:1 happy path AND strict CAPTCHA circuit-breaker
+        html_ok = f"<html><script>AF_initDataCallback({{key:'ds:1', hash:'1', data:{json.dumps(sample_gf_payload)}, sideChannel:{{}}}});</script></html>"
+        ds1 = se.parse_google_html_ds1(html_ok)
+        self.assertEqual(len(se.decode_google_payload(ds1, currency="CNY")[0]), 1)
+        with self.assertRaises(se.ProviderChallengeError) as cm_cap:
+            se.parse_google_html_ds1("<html><head><title>Verifying...</title></head><body>captcha</body></html>")
+        self.assertEqual(cm_cap.exception.status, "BLOCKED_BY_CAPTCHA")
+
+        with self.assertRaises(se.ProviderChallengeError) as cm_err:
+            se.parse_google_batchexecute(')]}\'\n[["er",null,null,null,null,400,null,null,null,13]]')
+        self.assertEqual(cm_err.exception.status, "UPSTREAM_CHALLENGE")
+
+        cal_pts = se.parse_google_calendar_payload([None, [["2027-02-05", "2027-02-12", [[None, 4390]]], ["2027-02-06", "2027-02-13", [[None, 4120]]]]], currency="CNY")
+        self.assertEqual(len(cal_pts), 2)
+        self.assertEqual(cal_pts[1]["price"], 4120.0)
+
+        # 3. Kiwi virtual interline + Ryanair one-way/round-trip + Wizz Air one-way/round-trip safety
+        kiwi_raw = {
+            "currency": "CNY",
+            "itineraries": [
+                {
+                    "price": 3890,
+                    "bookingUrl": "https://www.kiwi.com/deep/1",
+                    "outbound": {
+                        "segments": [
+                            {"from": "PVG", "to": "STN", "departureTime": "2027-02-05T10:00:00", "arrivalTime": "2027-02-05T16:30:00", "carrier": "MU", "flightNumber": "551", "durationSeconds": 45000},
+                            {"from": "STN", "to": "MAD", "departureTime": "2027-02-05T20:00:00", "arrivalTime": "2027-02-05T23:25:00", "carrier": "FR", "flightNumber": "5996", "durationSeconds": 8700},
+                        ]
+                    },
+                }
+            ],
+        }
+        k_its = se.parse_kiwi_response(kiwi_raw)
+        self.assertEqual(len(k_its), 1)
+        self.assertEqual(k_its[0]["purchase_structure"], "DIY2")
+        self.assertTrue(k_its[0]["legs"][0]["segments"][1].get("self_transfer"))
+        self.assertEqual(se.parse_kiwi_response(kiwi_raw, max_stops=0), [])
+        self.assertEqual(len(se.parse_kiwi_response(kiwi_raw, airlines=["FR"])), 1)
+        self.assertEqual(se.parse_kiwi_response(kiwi_raw, airlines=["CA"]), [])
+
+        ry_raw = {
+            "fares": [
+                {
+                    "outbound": {
+                        "departureAirport": {"iataCode": "STN"},
+                        "arrivalAirport": {"iataCode": "BCN"},
+                        "departureDate": "2027-02-05T07:15:00",
+                        "arrivalDate": "2027-02-05T10:25:00",
+                        "flightNumber": "FR 9014",
+                        "price": {"value": 16.99, "currencyCode": "EUR"},
+                    },
+                    "inbound": {
+                        "departureAirport": {"iataCode": "BCN"},
+                        "arrivalAirport": {"iataCode": "STN"},
+                        "departureDate": "2027-02-12T18:00:00",
+                        "arrivalDate": "2027-02-12T19:15:00",
+                        "flightNumber": "FR 9015",
+                        "price": {"value": 19.99, "currencyCode": "EUR"},
+                    },
+                    "summary": {"price": {"value": 36.98, "currencyCode": "EUR"}},
+                }
+            ]
+        }
+        ry_its, ry_cal = se.parse_ryanair_fares(ry_raw, is_roundtrip=True)
+        self.assertEqual(len(ry_its), 1)
+        self.assertEqual(len(ry_its[0]["legs"]), 2)
+        self.assertEqual(ry_its[0]["tickets"][0]["price_orig"], "36.98")
+        self.assertEqual(ry_cal[0]["return_date"], "2027-02-12")
+
+        wizz_raw = {
+            "outboundFlights": [
+                {"departureStation": "BUD", "arrivalStation": "LTN", "departureDates": ["2027-02-05T06:10:00"], "price": {"amount": 24.99, "currencyCode": "EUR"}}
+            ],
+            "returnFlights": [
+                {"departureStation": "LTN", "arrivalStation": "BUD", "departureDates": ["2027-02-12T20:10:00"], "price": {"amount": 29.99, "currencyCode": "EUR"}}
+            ],
+        }
+        w_rt_its, w_cal = se.parse_wizzair_timetable(wizz_raw, target_date="2027-02-05", target_return_date="2027-02-12")
+        self.assertEqual(len(w_rt_its), 1)
+        self.assertEqual(len(w_rt_its[0]["legs"]), 2)
+        self.assertEqual(w_rt_its[0]["tickets"][0]["price_orig"], "54.98")
+        self.assertEqual(len(w_cal), 1)
+        # Round-trip search with missing returnFlights MUST NOT leak a 1-way Wizz Air fare!
+        w_no_ret, _ = se.parse_wizzair_timetable({"outboundFlights": wizz_raw["outboundFlights"], "returnFlights": []}, target_date="2027-02-05", target_return_date="2027-02-12")
+        self.assertEqual(w_no_ret, [])
+
+        # 4. Concurrent orchestrator partial degradation + strict single-shot CAPTCHA circuit-breaker + curr param!
+        gf_calls: list[str] = []
+
+        def _fake_http(url: str, *, method: str = "GET", headers=None, data=None, timeout: float = 15.0, want_response_headers: bool = False, follow_redirects: bool = True):
+            if "google.com" in url:
+                gf_calls.append(url)
+                return (429, b"Too Many Requests", {})
+            if "mcp.kiwi.com" in url:
+                body_txt = (data or b"").decode("utf-8", errors="replace")
+                if '"initialize"' in body_txt:
+                    return (200, b'{"jsonrpc":"2.0","id":1,"result":{}}', {"mcp-session-id": "sid-1"})
+                rpc = {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": json.dumps(kiwi_raw)}]}}
+                return (200, json.dumps(rpc).encode("utf-8"), {})
+            if "ryanair.com" in url:
+                return (200, json.dumps(ry_raw).encode("utf-8"), {})
+            if "wizzair.com" in url:
+                return (200, json.dumps(wizz_raw).encode("utf-8"), {})
+            return (404, b"", {})
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_http):
+            conc = se.search_flights_concurrent("STN", "BCN", "2027-02-05", providers="all", currency="THB")
+            # Google 429 MUST circuit-break immediately on Path A (ONLY 1 Google call, ZERO Path B fall-through!) and include curr=THB
+            self.assertEqual(len(gf_calls), 1, f"Expected strict 1-shot circuit break, got: {gf_calls}")
+            self.assertIn("curr=THB", gf_calls[0])
+            st_map = {p["provider"]: p["status"] for p in conc["provider_statuses"]}
+            self.assertEqual(st_map["Google_Flights"], "BLOCKED_BY_CAPTCHA")
+            self.assertEqual(st_map["Kiwi"], "PRICED")
+            self.assertEqual(st_map["Ryanair"], "PRICED")
+            self.assertEqual(st_map["WizzAir"], "PRICED")
+            self.assertGreaterEqual(conc["itineraries_count"], 3)
+
+            # Airline filter MU skips Ryanair & Wizz Air without querying them
+            conc_mu = se.search_flights_concurrent("PVG", "MAD", "2027-02-05", providers="ryanair,wizzair", airlines=["MU"])
+            self.assertEqual(conc_mu["itineraries_count"], 0)
+            self.assertTrue(all(p["method"] == "FILTERED_BY_AIRLINES" for p in conc_mu["provider_statuses"]))
+
+            cal_conc = se.search_price_calendar("STN", "BCN", "2027-02-05", "2027-02-12", providers="google,ryanair,wizzair", currency="EUR")
+            self.assertGreaterEqual(cal_conc["calendar_days_count"], 2)
+            # Round-trip calendar pairs Wizz Air (outbound+return) and NEVER mixes 1-way points when returnFlights absent
+            cal_rt = se.search_price_calendar("BUD", "LTN", "2027-02-05", "2027-02-05", return_trip_days=7, providers="wizzair", currency="EUR")
+            self.assertEqual(cal_rt["calendar_days_count"], 1)
+            self.assertEqual(cal_rt["calendar"][0]["return_date"], "2027-02-12")
+            self.assertEqual(cal_rt["calendar"][0]["price"], 54.98)
+
+        # 5. Deterministic Booking-Timing Advisor
+        self.assertEqual(se.compute_buy_recommendation(current_lowest_cny=None, days_remaining=60)["action"], "INSUFFICIENT_DATA")
+        self.assertEqual(se.compute_buy_recommendation(current_lowest_cny="4200", days_remaining=20)["action"], "BOOK_SOON")
+        self.assertEqual(
+            se.compute_buy_recommendation(current_lowest_cny="4200", days_remaining=60, price_insights={"level": "low"})["action"],
+            "BUY_NOW",
+        )
+        self.assertEqual(
+            se.compute_buy_recommendation(
+                current_lowest_cny="4800", days_remaining=40,
+                history_stats={"percentile": 50.0, "sample_count": 4},
+                recent_prices_cny=["4300", "4500", "4800"],
+            )["action"],
+            "BOOK_SOON",
+        )
+        self.assertEqual(
+            se.compute_buy_recommendation(
+                current_lowest_cny="5900", days_remaining=75,
+                history_stats={"percentile": 85.0, "sample_count": 6},
+                price_insights={"level": "high"},
+            )["action"],
+            "WATCH_WAIT",
+        )
+
+        # 6. Visa / structure English localization (all non-CN/unknown/multi-regime cases) & sanitize_text PII/path redaction
+        self.assertIn("UK visa required for London airport swap (LHR→STN)", localize_visa_note("⚠伦敦跨机场需英签(LHR→STN)", "en"))
+        self.assertIn("US transit visa required (JFK)", localize_visa_note("⚠过境需美国签(JFK)", "en"))
+        for zh_alert in (
+            "⚠跨机场换场核签(美国护照·LHR→STN)",
+            "⚠自转入境核签(美国护照·BSZ)",
+            "⚠需爱尔兰签证(DUB入境)",
+            "⚠需土耳其电子签(IST入境)",
+            "⚠多签区需英国签证(LHR入境)",
+            "⚠多签区需泰国落地签(BKK入境)",
+            "⚠未知机场国籍核签(ZZZ)",
+            "目的地需港澳通行证(HKG)",
+        ):
+            en_alert = localize_visa_note(zh_alert, "en")
+            self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", en_alert)), f"Leaked CJK in {zh_alert!r} -> {en_alert!r}")
+        self.assertIn("Separate tickets", localize_structure_text("分票拼接（2张独立票）", "en"))
+        self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", localize_structure_text("平台分票打包(1笔下单·往返分票·2段)", "en"))))
+        redacted = sanitize_text(r"Path C:\demo\workspace\secret.db email user@example.com passport:E12345678 passport holder fare ¥4180")
+        self.assertNotIn(r"C:\demo", redacted)
+        self.assertNotIn("user@example.com", redacted)
+        self.assertNotIn("E12345678", redacted)
+        self.assertIn("passport holder", redacted)
+        self.assertIn("¥4180", redacted)
+
+        # 7. Bilingual Excel (--lang en & zh) + embedded LineChart + buy-advice + notify --dry-run + MCP stdio server
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(root / "monitors"))
+            tk = "rev11-bilingual"
+            cfg = copy.deepcopy(_sample_config())
+            cfg["task_key"] = tk
+            cfg["route_label"] = "PVG <-> Europe"
+            cfg["rank_mode"] = "ITINERARY_TOP10"
+            cfg["legs"][0]["departure_windows"] = [
+                {"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+            ]
+            cfg["legs"][1]["departure_windows"] = [
+                {"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}
+            ]
+            cfg["legs"][1]["arrival_window"] = {"start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+            cfg["schedule"]["anchor_date"] = "2027-02-05"
+            cfg_p = root / "cfg.yaml"
+            cfg_p.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(cli_path), *cli_args],
+                    capture_output=True, text=True, encoding="utf-8", env=env, check=True,
+                )
+
+            _run_cli("init", tk, "--config", str(cfg_p))
+
+            it_lhr_stn = {
+                "itinerary_id": "rev11-lhr-stn",
+                "legs": [
+                    {"segments": [
+                        {"operating_flight_no": "MU551", "dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T17:30:00"},
+                        {"operating_flight_no": "FR201", "dep_iata": "STN", "arr_iata": "MAD", "dep_local": "2027-02-06T08:00:00", "arr_local": "2027-02-06T11:30:00"},
+                    ]},
+                    {"segments": [
+                        {"operating_flight_no": "IB6889", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"},
+                    ]},
+                ],
+                "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "4700", "baggage_summary": "仅随身小包", "booking_url": "https://www.kiwi.com/1"}],
+            }
+            it_bag = {
+                "itinerary_id": "rev11-bag",
+                "legs": [
+                    {"segments": [{"operating_flight_no": "MU709", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T11:00:00", "arr_local": "2027-02-05T19:00:00"}]},
+                    {"segments": [{"operating_flight_no": "MU710", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}]},
+                ],
+                "tickets": [{"seller": "China Eastern", "seller_type": "DIRECT_AIRLINE", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "5100", "baggage_summary": "含1×23kg免费托运", "booking_url": "https://www.ceair.com/1"}],
+            }
+
+            # Ingest 2 runs so embedded LineChart is generated on Run Summary!
+            for idx, (rid, r_utc, p_low) in enumerate([
+                (f"{tk}_20261219T0000Z", "2026-12-19T00:00:00+00:00", "4700"),
+                (f"{tk}_20261220T0000Z", "2026-12-20T00:00:00+00:00", "4180"),
+            ]):
+                it_a = copy.deepcopy(it_lhr_stn)
+                it_a["tickets"][0]["price_orig"] = p_low
+                in_p = root / f"in_{idx}.json"
+                in_p.write_text(json.dumps({
+                    "run_utc": r_utc,
+                    "price_insights": {"level": "low", "typical_range": [4800, 6200]},
+                    "itineraries": [it_a, it_bag],
+                    "coverage": [{"unit_key": "Google_Flights|BASE|PVG|EUROPE|2027-02-05", "source": "Google_Flights", "dep_iata": "PVG", "status": "PRICED"}],
+                }, ensure_ascii=False), encoding="utf-8")
+                res_ing = json.loads(_run_cli(
+                    "ingest", tk, "--run-id", rid, "--input", str(in_p),
+                    "--export-excel", "--render-brief", "--lang", "en",
+                ).stdout)
+                self.assertTrue(res_ing["excel"]["verified"], res_ing["excel"]["verify_errors"])
+                self.assertEqual(res_ing["excel"]["lang"], "en")
+                if idx == 1:
+                    self.assertTrue(res_ing["excel"]["has_trend_chart"])
+                    xlsx_en = Path(res_ing["excel"]["excel_path"])
+                    with zipfile.ZipFile(xlsx_en, "r") as zf:
+                        self.assertTrue(any(n.startswith("xl/charts/chart") for n in zf.namelist()), zf.namelist())
+                    self.assertIn("Flight Deals", res_ing["brief"])
+                    self.assertIn("Booking Advice: [BUY_NOW", res_ing["brief"])
+                    self.assertIn("UK visa required for London airport swap (LHR→STN)", res_ing["brief"])
+
+            # Standalone buy-advice & notify --dry-run across all 5 webhook providers
+            ba_out = json.loads(_run_cli("buy-advice", tk, "--lang", "en").stdout)
+            self.assertEqual(ba_out["recommendation"]["action"], "BUY_NOW")
+            self.assertEqual(ba_out["lang"], "en")
+            for prov in ("generic", "telegram", "feishu", "discord", "bark"):
+                nf_args = ["notify", tk, "--provider", prov, "--lang", "en", "--dry-run"]
+                if prov == "telegram":
+                    nf_args.extend(["--chat-id", "12345"])
+                nf_out = json.loads(_run_cli(*nf_args).stdout)
+                self.assertTrue(nf_out["dry_run"])
+                self.assertEqual(nf_out["provider"], prov)
+
+            # SSRF & cleartext HTTP guard on cmd_notify (incl. loopback, link-local, and multicast!)
+            for bad_hook in ("http://example.com/hook", "https://127.0.0.1/hook", "https://localhost/hook", "https://169.254.169.254/latest", "https://224.0.0.1/hook"):
+                p_ssrf = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(cli_path), "notify", tk, "--webhook-url", bad_hook],
+                    capture_output=True, text=True, encoding="utf-8", env=env,
+                )
+                self.assertNotEqual(p_ssrf.returncode, 0, f"SSRF hook should have been rejected: {bad_hook}")
+
+            # 8. Real stdio MCP server subprocess test (newline-delimited + Content-Type/Content-Length framed + bad flag safety)
+            mcp_out_dir = root / "mcp_exports"
+            msgs = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+                {
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {
+                        "name": "rank_and_export_excel",
+                        "arguments": {
+                            "config": cfg,
+                            "itineraries": [it_lhr_stn, it_bag],
+                            "price_insights": {"level": "low"},
+                            "lang": "en",
+                            "export_excel_dir": str(mcp_out_dir),
+                        },
+                    },
+                },
+                {
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "manage_flight_monitor", "arguments": {"action": "buy_advice", "task_key": tk, "lang": "en"}},
+                },
+                {
+                    "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {"name": "manage_flight_monitor", "arguments": {"action": "status", "task_key": "--help"}},
+                },
+            ]
+            # Mix newline-delimited (first 3) and Content-Type + Content-Length framed (last 4)
+            raw_in = bytearray()
+            for i, m in enumerate(msgs):
+                b = json.dumps(m, ensure_ascii=False).encode("utf-8")
+                if i < 3:
+                    raw_in.extend(b + b"\n")
+                else:
+                    raw_in.extend(f"Content-Type: application/json\r\nContent-Length: {len(b)}\r\n\r\n".encode("ascii") + b)
+            p_mcp = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(mcp_path)],
+                input=bytes(raw_in), capture_output=True, env=env, check=True,
+            )
+            # Parse mixed responses back out
+            out_b = p_mcp.stdout
+            pos = 0
+            responses: dict[int, dict[str, Any]] = {}
+            while pos < len(out_b):
+                while pos < len(out_b) and out_b[pos:pos + 1] in (b"\r", b"\n", b" "):
+                    pos += 1
+                if pos >= len(out_b):
+                    break
+                if out_b[pos:pos + 15].lower() == b"content-length:":
+                    hdr_end = out_b.index(b"\r\n\r\n", pos)
+                    cl = int(out_b[pos:hdr_end].decode("ascii").split(":", 1)[1].strip())
+                    body_start = hdr_end + 4
+                    obj = json.loads(out_b[body_start:body_start + cl].decode("utf-8"))
+                    pos = body_start + cl
+                else:
+                    nl = out_b.find(b"\n", pos)
+                    chunk = out_b[pos:] if nl == -1 else out_b[pos:nl]
+                    obj = json.loads(chunk.decode("utf-8"))
+                    pos = len(out_b) if nl == -1 else nl + 1
+                if "id" in obj:
+                    responses[int(obj["id"])] = obj
+            self.assertEqual(sorted(responses.keys()), [1, 2, 3, 4, 5, 6])
+            self.assertEqual(responses[1]["result"]["serverInfo"]["name"], "flight-monitor")
+            self.assertEqual(len(responses[3]["result"]["tools"]), 4)
+            r4_payload = json.loads(responses[4]["result"]["content"][0]["text"])
+            self.assertFalse(responses[4]["result"]["isError"])
+            self.assertTrue(r4_payload["excel"]["verified"], r4_payload["excel"])
+            self.assertIn("Flight Deals", r4_payload["brief"])
+            r5_payload = json.loads(responses[5]["result"]["content"][0]["text"])
+            self.assertEqual(r5_payload["recommendation"]["action"], "BUY_NOW")
+            self.assertTrue(responses[6]["result"]["isError"])
+
+        # 9. Lazy import guard still excludes search_engine on --help / doctor + cross-platform/showcase assets exist & verify
+        lazy_probe = (
+            f"import sys; sys.path.insert(0, {str(SCRIPTS_DIR)!r}); import flight_cli\n"
+            "rc = flight_cli.main(['doctor'])\n"
+            "for mod in ('search_engine', 'openpyxl', 'excel_exporter', 'yaml'):\n"
+            "    assert mod not in sys.modules, f'{mod} eagerly imported!'\n"
+            "assert rc == 0\n"
+        )
+        subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", lazy_probe], capture_output=True, text=True, check=True)
+
+        self.assertTrue((project_root / "fcli.sh").is_file())
+        self.assertTrue((project_root / "LICENSE").is_file())
+        self.assertTrue((project_root / ".github" / "workflows" / "ci.yml").is_file())
+        self.assertTrue((project_root / ".github" / "workflows" / "canary.yml").is_file())
+        # Strictly separated EN & ZH showcase visuals (zero mixed-language root WebPs!)
+        for lang_sub in ("en", "zh"):
+            for img_name in ("hero-workflow.webp", "html-dashboard.webp", "excel-top-picks.webp"):
+                img_p = project_root / "docs" / "images" / lang_sub / img_name
+                self.assertTrue(img_p.is_file() and 10_000 < img_p.stat().st_size < 500_000, f"Invalid showcase image: {img_p}")
+        for lang_code, sample_name, html_name in [
+            ("en", "sample-flight-deals-en.xlsx", "sample-flight-deals-en.html"),
+            ("zh", "sample-flight-deals-zh.xlsx", "sample-flight-deals-zh.html"),
+        ]:
+            sp = project_root / "docs" / "examples" / sample_name
+            hp = project_root / "docs" / "examples" / html_name
+            self.assertTrue(sp.is_file(), f"Missing sample workbook: {sp}")
+            self.assertTrue(hp.is_file() and hp.stat().st_size > 10_000, f"Missing sample HTML dashboard: {hp}")
+            htxt = hp.read_text(encoding="utf-8")
+            self.assertIsNone(re.search(r"(?<![a-z])[a-z]:[/\\]", htxt.lower()), f"Host drive leak in {html_name}")
+            if lang_code == "en":
+                self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", htxt)), f"CJK leaked in {html_name}")
+            # Verify sample workbook integrity (every core sheet exists, zero formula errors, valid hyperlinks)
+            from openpyxl import load_workbook as _lw
+            wb_s = _lw(sp, read_only=True)
+            try:
+                counts = {sn: max(0, (wb_s[sn].max_row or 1) - 1) for sn in wb_s.sheetnames}
+            finally:
+                wb_s.close()
+            v_errs = verify_excel_workbook(sp, counts, lang=lang_code)
+            self.assertEqual(v_errs, [], f"{sample_name} failed verification: {v_errs}")
+            if lang_code == "en":
+                for cs in CORE_SHEETS_EN:
+                    self.assertIn(cs, counts)
+            with zipfile.ZipFile(sp, "r") as zf:
+                self.assertTrue(any(n.startswith("xl/charts/chart") for n in zf.namelist()), f"{sample_name} missing trend chart")
+                # Hard privacy assertion: zero personal usernames or host paths inside shipped sample .xlsx XML
+                for member in zf.namelist():
+                    if member.endswith(".xml"):
+                        xml_txt = zf.read(member).decode("utf-8", errors="ignore").lower()
+                        for forbidden in ("/users/", "appdata", "local\\temp"):
+                            self.assertNotIn(forbidden, xml_txt, f"Privacy leak {forbidden!r} in {sample_name}:{member}")
+                        self.assertIsNone(
+                            re.search(r"(?<![a-z])[a-z]:[/\\]", xml_txt),
+                            f"Absolute Windows drive path leaked in {sample_name}:{member}",
+                        )
+
+    def test_v1_rev12_multi_airport_baggage_multipassport_html_and_packaging(self) -> None:
+        """Verify all 5 v1.0 final upgrades: multi-airport open-jaw sweep & concurrency caps, 54-carrier baggage estimator, 40+ multi-passport ETA matrix, offline HTML dashboard, flex-date advisor & uvx/wheel packaging."""
+        import copy
+        import re
+        from unittest import mock
+
+        import search_engine as se
+        from excel_exporter import verify_excel_workbook
+        from html_exporter import export_interactive_html
+        from ranking_engine import (
+            estimate_checked_bag_addon,
+            load_baggage_fees,
+            load_multi_passport_visa_policy,
+            localize_visa_note,
+            multi_passport_airside_ok,
+            multi_passport_country_status,
+        )
+
+        project_root = SCRIPTS_DIR.parents[3]
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+
+        # 1. Region presets (every documented preset exists & all IATAs valid in airports.min.json; MED never shadows Medina!)
+        from time_gate import load_airports
+        ap_db = load_airports()
+        self.assertEqual(se.DEFAULT_MAX_CONCURRENCY, 6)
+        self.assertEqual(se.PROVIDER_HARD_CEILING["kiwi"], 8)
+        self.assertEqual(se.PROVIDER_HARD_CEILING["google"], 2)
+        self.assertEqual(set(se.REGION_PRESETS) & set(ap_db), set(), "No REGION_PRESETS key may shadow a real airport IATA!")
+        self.assertEqual(se.expand_airport_spec("MED"), ["MED"])
+        self.assertEqual(se.expand_airport_spec("SEA"), ["SEA"])
+        for req_preset in ("EUROPE", "JP", "UK", "SE_ASIA", "US_WEST", "US_EAST", "AU_NZ", "MEDITERRANEAN", "NORDIC", "GULF"):
+            self.assertIn(req_preset, se.REGION_PRESETS, f"Missing documented preset: {req_preset}")
+            for iata_c in se.REGION_PRESETS[req_preset]:
+                self.assertIn(iata_c, ap_db, f"Preset {req_preset} contains unknown airport {iata_c}")
+        # Idempotency check across EVERY preset (double expansion must NEVER corrupt Seattle or any airport!)
+        for pk in se.REGION_PRESETS:
+            once = se.expand_airport_spec(pk)
+            twice = se.expand_airport_spec(once)
+            self.assertEqual(twice, once, f"Preset {pk} failed idempotent expansion: {once} -> {twice}")
+        self.assertGreaterEqual(len(se.expand_airport_spec("EUROPE")), 16)
+        self.assertEqual(se.expand_airport_spec("pvg,sha,PVG"), ["PVG", "SHA"])
+
+        g_calls = 0
+
+        def _fake_multi_http(url: str, *, method: str = "GET", headers=None, data=None, timeout: float = 15.0, want_response_headers: bool = False, follow_redirects: bool = True):
+            nonlocal g_calls
+            if "google.com" in url:
+                g_calls += 1
+                return (429, b"Too Many Requests", {})
+            if "mcp.kiwi.com" in url:
+                body_txt = (data or b"").decode("utf-8", errors="replace")
+                if '"initialize"' in body_txt:
+                    return (200, b'{"jsonrpc":"2.0","id":1,"result":{}}', {"mcp-session-id": "sid-multi"})
+                req_obj = json.loads(body_txt)
+                a = req_obj["params"]["arguments"]
+                orig, dest = a["flyFrom"], a["flyTo"]
+                is_in = orig in ("MAD", "BCN")
+                # Return one timely flight & one late-arriving inbound flight (to test --arrive-before pruning!)
+                if is_in:
+                    its_k = [
+                        {
+                            "price": 320, "currency": "EUR", "bookingUrl": f"https://kiwi.com/u/{orig.lower()}",
+                            "baggage": {"personalItem": 1, "cabinBag": 1, "checkedBag": 0},
+                            "outbound": {"segments": [{"from": orig, "to": dest, "departureTime": "2027-02-12T10:00:00", "arrivalTime": "2027-02-13T05:00:00", "carrier": "MU", "flightNumber": "710", "durationSeconds": 43200}]},
+                        },
+                        {
+                            "price": 210, "currency": "EUR", "bookingUrl": f"https://kiwi.com/u/{orig.lower()}late",
+                            "baggage": {"personalItem": 1, "cabinBag": 0, "checkedBag": 0},
+                            "outbound": {"segments": [{"from": orig, "to": dest, "departureTime": "2027-02-13T20:00:00", "arrivalTime": "2027-02-14T15:00:00", "carrier": "MU", "flightNumber": "712", "durationSeconds": 43200}]},
+                        },
+                    ]
+                else:
+                    its_k = [
+                        {
+                            "price": 340, "currency": "EUR", "bookingUrl": f"https://kiwi.com/u/{dest.lower()}",
+                            "baggage": {"personalItem": 1, "cabinBag": 1, "checkedBag": 1},
+                            "outbound": {"segments": [{"from": orig, "to": dest, "departureTime": "2027-02-06T09:00:00", "arrivalTime": "2027-02-06T18:00:00", "carrier": "CX", "flightNumber": "297", "durationSeconds": 54000}]},
+                        }
+                    ]
+                rpc = {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": json.dumps({"currency": "EUR", "itineraries": its_k})}]}}
+                return (200, json.dumps(rpc).encode("utf-8"), {})
+            return (404, b"", {})
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_multi_http):
+            ms = se.search_multi_airport(
+                ["PVG", "SHA"], ["MAD", "BCN"], "2027-02-06", return_date="2027-02-12",
+                open_jaw=True, arrive_before_local="2027-02-14T09:00:00", arrive_before_tz="Asia/Shanghai",
+                providers="kiwi,google", max_concurrency=6,
+            )
+            # Shared Google circuit breaker caps total Google calls <= 2 even across 8 directional pairs!
+            self.assertLessEqual(g_calls, 2, f"Google circuit breaker leaked calls: {g_calls}")
+            self.assertEqual(ms["provider_summary"]["Kiwi"]["priced"], 8)
+            self.assertEqual(ms["provider_summary"]["Kiwi"]["failed"], 0)
+            self.assertGreater(ms["itineraries_count"], 0)
+            # Late 2027-02-14T15:00 inbound MUST be pruned by --arrive-before 09:00!
+            for it in ms["itineraries"]:
+                arr_t = it["legs"][1]["segments"][-1]["arr_local"]
+                self.assertLess(arr_t, "2027-02-14T09:00:00")
+            # Kiwi checkedBag=1 on outbound & checkedBag=0 on inbound MUST parse accurately!
+            self.assertIn("免费托运", ms["itineraries"][0]["tickets"][0]["baggage_summary"])
+            self.assertIn("无免费托运", ms["itineraries"][0]["tickets"][1]["baggage_summary"])
+
+            # Verify --arrive-before ALSO prunes non-open-jaw (open_jaw=False) direct itineraries!
+            ms_dir = se.search_multi_airport(
+                ["MAD"], ["PVG"], "2027-02-12", open_jaw=False,
+                arrive_before_local="2027-02-14T09:00:00", arrive_before_tz="Asia/Shanghai",
+                providers="kiwi", max_concurrency=2, check_flex=True,
+            )
+            self.assertEqual(ms_dir["itineraries_count"], 1)
+            self.assertLess(ms_dir["itineraries"][0]["legs"][-1]["segments"][-1]["arr_local"], "2027-02-14T09:00:00")
+            # check_flex=True with providers="kiwi" MUST NOT call google/ryanair/wizzair!
+            self.assertEqual(ms_dir["calendar_points"], [])
+
+            # check_flex=True with ryanair MUST forward cabin, adults, max_stops, airlines & return_trip_days!
+            with mock.patch.object(se, "search_price_calendar", return_value={"calendar": []}) as mock_cal:
+                se.search_multi_airport(
+                    ["STN"], ["BCN"], "2027-02-06", return_date="2027-02-12",
+                    cabin="BUSINESS", adults=2, max_stops=0, airlines=["FR"],
+                    providers="ryanair", max_concurrency=2, check_flex=True,
+                )
+                self.assertEqual(mock_cal.call_count, 1)
+                ckw = mock_cal.call_args.kwargs
+                self.assertEqual(ckw["return_trip_days"], 6)
+                self.assertEqual(ckw["cabin"], "BUSINESS")
+                self.assertEqual(ckw["adults"], 2)
+                self.assertEqual(ckw["max_stops"], 0)
+                self.assertEqual(ckw["airlines"], ["FR"])
+
+        # 2. Flex-date ±3d savings advisor (and require_return=True guard against comparing OW vs RT!)
+        flex_res = se.compute_flex_date_savings(
+            target_dates=["2027-02-06"],
+            current_lowest_cny="4286",
+            calendar_points=[
+                {"date": "2027-02-04", "return_date": "2027-02-10", "price": 3719, "currency": "CNY"},
+                {"date": "2027-02-08", "return_date": "2027-02-14", "price": 4500, "currency": "CNY"},
+            ],
+            fx_to_cny={"CNY": 1.0},
+            require_return=True,
+        )
+        self.assertIsNotNone(flex_res)
+        self.assertEqual(flex_res["best_alt_date"], "2027-02-04")
+        self.assertEqual(flex_res["shift_days"], -2)
+        self.assertGreater(float(flex_res["savings_cny"]), 500.0)
+        self.assertIsNone(
+            se.compute_flex_date_savings(
+                target_dates=["2027-02-06"],
+                current_lowest_cny="4286",
+                calendar_points=[{"date": "2027-02-04", "price": 1900, "currency": "CNY"}],  # one-way only!
+                fx_to_cny={"CNY": 1.0},
+                require_return=True,
+            )
+        )
+
+        # 3. 54-carrier checked-baggage estimator: UTC long-haul (PVG->DXB 9h same continent!) & virtual-interline (MU+FR)
+        bag_db = load_baggage_fees()
+        self.assertGreaterEqual(len(bag_db.get("carriers") or {}), 50)
+        fx_map = {"CNY": cny_identity_rate(), "EUR": FxRate("EUR", "7.80", "TEST", "https://example.test", "1", "DIRECT", "2026-12-21", "2026-12-21", "2026-12-21T00:00:00Z", "DIRECT", "7.80")}
+        est_vi = estimate_checked_bag_addon(
+            [{"segments": [
+                {"operating_flight_no": "MU551", "dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-06T12:20:00", "arr_local": "2027-02-06T17:45:00"},
+                {"operating_flight_no": "FR5995", "dep_iata": "STN", "arr_iata": "MAD", "dep_local": "2027-02-07T06:40:00", "arr_local": "2027-02-07T10:10:00", "self_transfer": True},
+            ]}],
+            [{"seller": "Kiwi", "baggage_summary": "仅随身小包"}],
+            fx_map,
+            ticket_total_cny=Decimal("4155.00"),
+            already_checked_bag=False,
+        )
+        self.assertIn("MU", est_vi["bag_fee_note_en"])
+        self.assertIn("FR", est_vi["bag_fee_note_en"])
+        # Same-continent long-haul (PVG->DXB 9h without duration_min) MUST use long_haul rate!
+        est_dxb = estimate_checked_bag_addon(
+            [{"segments": [{"operating_flight_no": "MU245", "dep_iata": "PVG", "arr_iata": "DXB", "dep_local": "2027-02-06T00:05:00", "arr_local": "2027-02-06T05:55:00"}]}],
+            [{"seller": "OTA", "baggage_summary": "仅随身小包"}],
+            fx_map,
+            ticket_total_cny=Decimal("2500.00"),
+            already_checked_bag=False,
+        )
+        self.assertEqual(est_dxb["estimated_bag_addon_cny"], "650.00")
+        est_fr = estimate_checked_bag_addon(
+            [{"segments": [{"operating_flight_no": "FR100", "dep_iata": "STN", "arr_iata": "BCN", "duration_min": 130}]}],
+            [{"seller": "Ryanair", "baggage_summary": "仅随身小包"}],
+            fx_map,
+            ticket_total_cny=Decimal("500.00"),
+            already_checked_bag=False,
+        )
+        self.assertEqual(est_fr["bag_fee_status"], "ESTIMATED")
+        self.assertGreater(Decimal(est_fr["estimated_bag_addon_cny"]), Decimal("0"))
+        self.assertGreater(Decimal(est_fr["estimated_with_bag_cny"]), Decimal("500.00"))
+        self.assertIn("FR", est_fr["bag_fee_note_en"])
+
+        est_incl = estimate_checked_bag_addon(
+            [{"segments": [{"operating_flight_no": "CX297", "dep_iata": "HKG", "arr_iata": "MAD"}]}],
+            [{"seller": "Cathay", "baggage_summary": "全程含1×23kg免费托运"}],
+            fx_map,
+            ticket_total_cny=Decimal("4286.00"),
+            already_checked_bag=True,
+        )
+        self.assertEqual(est_incl["bag_fee_status"], "INCLUDED")
+        self.assertEqual(est_incl["estimated_bag_addon_cny"], "0.00")
+
+        # 4. 40+ global multi-passport ETA matrix & English localization zero-CJK assertion
+        mp_db = load_multi_passport_visa_policy()
+        self.assertGreaterEqual(len(mp_db.get("passports") or {}), 11)
+        self.assertEqual(multi_passport_country_status(["US"], "JP", "HND"), ("VISA_FREE", ""))
+        self.assertEqual(multi_passport_country_status(["US"], "GB", "LHR"), ("ETA", "UK ETA"))
+        self.assertEqual(multi_passport_country_status(["GB"], "US", "JFK"), ("ETA", "US ESTA"))
+        self.assertEqual(multi_passport_country_status(["SG"], "CN", "PVG"), ("VISA_FREE", ""))
+        self.assertEqual(multi_passport_country_status(["HK"], "US", "JFK"), ("VISA_REQUIRED", ""))
+        self.assertEqual(multi_passport_country_status(["DE"], "ES", "MAD"), ("VISA_FREE", ""))
+        self.assertEqual(multi_passport_country_status(["BR"], "JP", "HND"), ("UNKNOWN", ""))  # Default-closed!
+        self.assertTrue(multi_passport_airside_ok(["US"], "AE"))
+        for eta_zh in (
+            "⚠跨机场换场需电子授权(UK ETA·LHR→STN)",
+            "⚠自转入境需电子授权(US ESTA·JFK)",
+            "⚠双申根中转需电子授权(ETIAS (check effective date)·FRA→AMS)",
+            "⚠境内中转需电子授权(K-ETA·ICN→CJU)",
+            "⚠过境需电子授权(eTA·YVR)",
+            "目的地电子授权(ETIAS (check effective date)·MAD)",
+            "⚠境内中转入境需英签(LHR→MAN)",
+            "⚠过境按白俄罗斯护照核签(刚果(金)·FIH)",
+            "⚠需刚果(金)签(FIH)",
+            "⚠需刚果(布)电子签(BZV入境)",
+            "⚠过境按巴布亚新几内亚护照核签(赤道几内亚·SSG)",
+            "⚠过境按南苏丹护照核签(索马里·MGQ)",
+            "⚠过境按几内亚比绍护照核签(白俄罗斯·MSQ)",
+            "⚠多签区需港澳通行证(HKG入境)",
+            "⚠需港澳通行证(MFM入境)",
+        ):
+            eta_en = localize_visa_note(eta_zh, "en")
+            self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", eta_en)), f"CJK leaked in visa translation: {eta_zh!r} -> {eta_en!r}")
+        from ranking_engine import localize_structure_text
+        for zh_st in (
+            "PVG→MAD // MAD→BCN // BCN→PVG (多城)",
+            "单一联程多城(1张票·含3段)",
+            "单一联程单程(1张票·含2段)",
+            "单一单程直飞(1张票·含1段)",
+        ):
+            en_st = localize_structure_text(zh_st, "en")
+            self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", en_st)), f"CJK leaked in structure: {zh_st!r} -> {en_st!r}")
+        # Excel formula-injection guard (_sanitize_cell)
+        from excel_exporter import _sanitize_cell
+        for bad_cell in ("=1+1", "@SUM(A1)", "+cmd|' /C calc'!A0", "-2+3"):
+            self.assertTrue(str(_sanitize_cell(bad_cell)).startswith("'"), f"Formula not neutralized: {bad_cell!r}")
+        self.assertEqual(_sanitize_cell("-10.5%"), "-10.5%")
+        self.assertEqual(_sanitize_cell("+¥450"), "+¥450")
+
+        # 5. End-to-end bilingual Excel cols O-P + offline single-file HTML dashboard (EN/ZH + XSS escape) + wheel shim lazy guard
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(root / "monitors"))
+            tk = "rev12-e2e"
+            cfg = copy.deepcopy(_sample_config())
+            cfg["task_key"] = tk
+            cfg["route_label"] = "PVG-EU</script><img onerror=alert(1)>"  # XSS escape test!
+            cfg["baggage"] = "CARRY_ON_ONLY"  # Backpacker default: no checked bag required!
+            cfg["legs"][0]["departure_windows"] = [
+                {"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+            ]
+            cfg["legs"][1]["departure_windows"] = [
+                {"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}
+            ]
+            cfg["legs"][1]["arrival_window"] = {"start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+            cfg["schedule"]["anchor_date"] = "2027-02-05"
+            cfg_p = root / "cfg.yaml"
+            cfg_p.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(cli_path), *cli_args],
+                    capture_output=True, text=True, encoding="utf-8", env=env, check=True,
+                )
+
+            _run_cli("init", tk, "--config", str(cfg_p))
+            in_p = root / "in.json"
+            in_p.write_text(json.dumps({
+                "run_utc": "2026-12-21T00:00:00Z",
+                "calendar_points": [{"date": "2027-02-03", "return_date": "2027-02-10", "price": 3700, "currency": "CNY"}],
+                "itineraries": [
+                    {
+                        "itinerary_id": "bp-bare",
+                        "legs": [
+                            {"segments": [{"operating_flight_no": "MU709", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T11:00:00", "arr_local": "2027-02-05T19:00:00"}]},
+                            {"segments": [{"operating_flight_no": "MU710", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}]},
+                        ],
+                        "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "4150", "baggage_summary": "仅随身小包", "booking_url": "https://kiwi.com/1"}],
+                    }
+                ],
+                "coverage": [{"unit_key": "Kiwi|BASE|PVG|MAD|2027-02-05", "source": "Kiwi", "dep_iata": "PVG", "status": "PRICED"}],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            ing = json.loads(_run_cli(
+                "ingest", tk, "--run-id", f"{tk}_20261221T0000Z", "--input", str(in_p),
+                "--export-excel", "--export-html", "--render-brief", "--lang", "en",
+            ).stdout)
+            self.assertTrue(ing["excel"]["verified"], ing["excel"]["verify_errors"])
+            self.assertTrue(Path(ing["html"]["html_path"]).is_file())
+            self.assertIn("Flex-date savings:", ing["brief"])
+            self.assertIn("Interactive HTML", ing["brief"])
+            # Verify Excel cols O & P (Est. With 20kg Bag) exist!
+            wb = load_workbook(ing["excel"]["excel_path"], read_only=True)
+            try:
+                hdrs = [c.value for c in next(wb["Top Picks Overview"].iter_rows(min_row=1, max_row=1))]
+                self.assertIn("Est. With 20kg Bag (CNY)", hdrs)
+                self.assertIn("Checked-Bag Fee Estimate", hdrs)
+            finally:
+                wb.close()
+            # Verify HTML escapes < and > inside inline JSON safely, adapts board label to ITINERARY_TOP5, and has ZERO CJK!
+            ht_en = Path(ing["html"]["html_path"]).read_text(encoding="utf-8")
+            self.assertNotIn("PVG-EU</script>", ht_en)
+            self.assertIn("\\u003c/script\\u003e", ht_en)
+            self.assertIn("Main TOP5", ht_en)
+            self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", ht_en)), "CJK leaked in English HTML dashboard")
+            # MCP stdio non-object JSON array [] returns JSON-RPC -32600 without crashing!
+            p_mcp_arr = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPTS_DIR / "mcp_server.py")],
+                input=b"[]\n", capture_output=True, env=env, check=True,
+            )
+            arr_resp = json.loads(p_mcp_arr.stdout.decode("utf-8").strip())
+            self.assertEqual(arr_resp["error"]["code"], -32600)
+            # Standalone export-html in zh also works
+            ht_zh_res = json.loads(_run_cli("export-html", tk, "--lang", "zh").stdout)
+            self.assertTrue(Path(ht_zh_res["html_path"]).is_file())
+            self.assertIn("机票比价交互看板", Path(ht_zh_res["html_path"]).read_text(encoding="utf-8"))
+
+        # 6. Pure-English README.md separation check (ZERO CJK outside top '简体中文' language switch!) + wheel shim & lazy guard
+        readme_en = (project_root / "README.md").read_text(encoding="utf-8")
+        readme_en_no_switch = readme_en.replace("简体中文", "")
+        self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", readme_en_no_switch)), "Chinese text leaked into pure-English README.md!")
+        self.assertTrue((project_root / "flight_monitor" / "cli.py").is_file())
+        self.assertTrue((project_root / "flight_monitor" / "mcp.py").is_file())
+
+        shim_probe = (
+            f"import json, sys; sys.path.insert(0, {str(project_root)!r})\n"
+            "import flight_monitor.cli as fc\n"
+            "rc = fc.main(['doctor'])\n"
+            "for mod in ('search_engine', 'html_exporter', 'ics_exporter', 'openpyxl', 'excel_exporter', 'yaml'):\n"
+            "    assert mod not in sys.modules, f'{mod} eagerly imported via flight_monitor.cli!'\n"
+            "assert rc == 0\n"
+        )
+        p_shim = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", shim_probe], capture_output=True, text=True, check=True)
+        doc_json = json.loads(p_shim.stdout)
+        self.assertGreaterEqual(doc_json["multi_passport_profiles_loaded"], 11)
+        self.assertGreaterEqual(doc_json["baggage_carriers_loaded"], 50)
+        self.assertEqual(doc_json["status"], "OK")
+
+    def test_v1_rev13_kiwi_schema_rt_diy3_currency_ics_and_upstream_watcher(self) -> None:
+        """Verify Kiwi MCP fixed schema params, CN_HUBS/EUROPE_GATEWAYS, Smart DIY3, --display-currency, .ics export, and read-only upstream drift watcher."""
+        import copy
+        import re
+        from unittest import mock
+        from openpyxl import load_workbook
+
+        import mcp_server
+        import search_engine as se
+        from fx_engine import FxRate, cny_identity_rate
+        from ics_exporter import render_itinerary_ics
+        from ranking_engine import compose_smart_diy3, evaluate_itinerary
+
+        project_root = Path(__file__).resolve().parents[4]
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+
+        # 1. Kiwi MCP fixed native schema params (no legacy drifted keys!) + CN_HUBS / EUROPE_GATEWAYS + bogus price_insights guard
+        captured_kiwi_args: list[dict[str, Any]] = []
+
+        def _fake_kiwi_http(url: str, *, method: str = "GET", headers: dict[str, str] | None = None, data: bytes | None = None, timeout: float = 15.0):
+            body_obj = json.loads((data or b"{}").decode("utf-8"))
+            if body_obj.get("method") == "tools/call":
+                captured_kiwi_args.append(body_obj["params"]["arguments"])
+            resp = {"jsonrpc": "2.0", "id": body_obj.get("id", 2), "result": {"content": [{"type": "text", "text": "[]"}]}}
+            return 200, json.dumps(resp).encode("utf-8"), {}
+
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "sess-1")), \
+             mock.patch.object(se, "_http_request", side_effect=_fake_kiwi_http):
+            se.search_kiwi_direct(
+                "PVG", "MAD", "2027-02-06",
+                return_date="2027-02-12",
+                adults=2,
+                checked_bags=0,
+                currency="CNY",
+                max_stops=1,
+                airlines=["CX", "MU"],
+                departure_flex_days=1,
+                return_flex_days=1,
+            )
+        self.assertEqual(len(captured_kiwi_args), 1)
+        ka = captured_kiwi_args[0]
+        self.assertEqual(ka.get("departureDateFlexDays"), 1)
+        self.assertEqual(ka.get("returnDateFlexDays"), 1)
+        self.assertEqual(ka.get("currency"), "CNY")
+        self.assertEqual(ka.get("adults"), 2)
+        self.assertEqual(ka.get("adults_hold_bags"), [0, 0])
+        self.assertEqual(ka.get("max_sector_stopovers"), 1)
+        self.assertEqual(ka.get("select_airlines"), "CX,MU")
+        for bad_legacy_key in ("departureDateFlexRange", "returnDateFlexRange", "curr", "passengers"):
+            self.assertNotIn(bad_legacy_key, ka, f"Legacy drifted Kiwi param leaked: {bad_legacy_key}")
+
+        # New presets expand cleanly & never shadow 3-letter IATA codes
+        self.assertIn("CN_HUBS", se.REGION_PRESETS)
+        self.assertIn("EUROPE_GATEWAYS", se.REGION_PRESETS)
+        self.assertIn("PVG", se.expand_airport_spec("CN_HUBS"))
+        self.assertIn("MAD", se.expand_airport_spec("EUROPE_GATEWAYS"))
+
+        # Bogus single-digit enum price_insights [5, None, [None, 2705]] must be rejected, valid insight preserved
+        self.assertIsNone(se.extract_google_price_insights([None, None, None, None, None, [5, None, [None, 2705]]], currency="CNY"))
+        valid_pi = se.extract_google_price_insights([None, None, None, None, None, [[None, 3120], 1, [[None, 3800], [None, 5400]]]], currency="CNY")
+        self.assertIsNotNone(valid_pi)
+        self.assertEqual(valid_pi["level"], "low")
+        self.assertEqual(valid_pi["lowest_price"], 3120.0)
+
+        # 1b. Browser-first multi-airport default (providers=None -> fast = kiwi,ryanair,wizzair; zero Google urllib hits!) + browser_verification_plan
+        #     Also verify P1-5 (SE_ASIA -> Asia, NOT Europe!), P1-6 (single-pair MCP fast + browser_verification_plan), P1-8 (smart_diy3 without open_jaw)
+        self.assertEqual(se.normalize_providers("fast"), ["kiwi", "ryanair", "wizzair"])
+        self.assertEqual(se.normalize_providers(None, default_fast=True), ["kiwi", "ryanair", "wizzair"])
+        gf_probe_hits = 0
+
+        def _fake_fast_only_http(url: str, *, method: str = "GET", headers=None, data=None, timeout: float = 15.0, want_response_headers: bool = False, follow_redirects: bool = True):
+            nonlocal gf_probe_hits
+            if "google.com" in url:
+                gf_probe_hits += 1
+                raise AssertionError("Google Flights urllib MUST NOT be called when providers is default/fast!")
+            if "mcp.kiwi.com" in url:
+                body_txt = (data or b"").decode("utf-8", errors="replace")
+                if '"initialize"' in body_txt:
+                    return (200, b'{"jsonrpc":"2.0","id":1,"result":{}}', {"mcp-session-id": "sid-fast"})
+                rpc = {"jsonrpc": "2.0", "id": 2, "result": {"content": [{"type": "text", "text": json.dumps({"currency": "CNY", "itineraries": []})}]}}
+                return (200, json.dumps(rpc).encode("utf-8"), {})
+            return (404, b"", {})
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_fast_only_http):
+            ms_fast = se.search_multi_airport(
+                ["PVG"], ["MAD", "BCN"], "2027-02-06", return_date="2027-02-12", smart_diy3=True, max_concurrency=2,
+            )
+            ms_sea = se.search_multi_airport(
+                ["PVG"], "SE_ASIA", "2027-02-06", return_date="2027-02-12", max_concurrency=2,
+            )
+            sp_mcp = mcp_server.dispatch_tool_call(
+                "search_cheap_flights",
+                {"origin": "PVG", "destination": "MAD", "depart_date": "2027-02-06", "providers": None},
+            )
+        self.assertEqual(gf_probe_hits, 0)
+        self.assertTrue(ms_fast["query"]["open_jaw"], "smart_diy3+return_date MUST auto-enable open_jaw!")
+        self.assertNotIn("google", ms_fast["query"]["providers"])
+        self.assertNotIn("google", sp_mcp["query"]["providers"])
+        self.assertIn("browser_verification_plan", sp_mcp)
+        sea_explore = (ms_sea.get("browser_verification_plan") or {}).get("google_explore_radar") or [{}]
+        self.assertIn("Asia", sea_explore[0].get("url", ""), "SE_ASIA Explore URL must NOT hardcode Europe!")
+        self.assertNotIn("Europe", sea_explore[0].get("url", ""))
+        bplan = ms_fast.get("browser_verification_plan") or {}
+        self.assertIn("Allow", bplan.get("preflight_gate") or "")
+        self.assertEqual((bplan.get("google_explore_radar") or [{}])[0].get("role"), "EXPANSION_RADAR_ONLY_NEVER_NARROW_POOL")
+        self.assertTrue(any("tfs=" in u.get("url", "") for u in (bplan.get("google_flights_browser_urls") or [])))
+        self.assertTrue(any("trip.com" in u.get("url", "") for u in (bplan.get("trip_com_browser_urls") or [])))
+
+        # 1c. Dual-source cross-verification engine: single-source vs 2-ticket non-overlapping vs T-vs-space timestamp vs itinerary-level cross_verified_sources!
+        from ranking_engine import rank_itineraries, localize_structure_text
+        cfg_ds = copy.deepcopy(_sample_config())
+        cfg_ds["legs"][0]["departure_windows"] = [
+            {"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+        ]
+        cfg_ds["legs"][1]["departure_windows"] = [
+            {"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}
+        ]
+        cfg_ds["legs"][1]["arrival_window"] = {"start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+        fx_ds = {"CNY": cny_identity_rate("2026-12-21T00:00:00+00:00")}
+        legs_ab = [
+            {"segments": [{"operating_flight_no": "CX297", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-06T11:00:00", "arr_local": "2027-02-06T19:00:00"}]},
+            {"segments": [{"operating_flight_no": "MU868", "dep_iata": "BUD", "arr_iata": "PVG", "dep_local": "2027-02-12T11:30:00", "arr_local": "2027-02-13T05:25:00"}]},
+        ]
+        legs_ab_space = [
+            {"segments": [{"operating_flight_no": "CX297", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-06 11:00", "arr_local": "2027-02-06 19:00"}]},
+            {"segments": [{"operating_flight_no": "MU868", "dep_iata": "BUD", "arr_iata": "PVG", "dep_local": "2027-02-12 11:30", "arr_local": "2027-02-13 05:25"}]},
+        ]
+        # Case A: 2-ticket open-jaw where Leg 0 is ONLY Kiwi & Leg 1 is ONLY Trip.com -> MUST NOT falsely claim DUAL_VERIFIED!
+        it_oj_unverified = {
+            "itinerary_id": "ds-oj-single",
+            "purchase_structure": "DIY2",
+            "legs": legs_ab,
+            "tickets": [
+                {"seller": "Kiwi.com (CX)", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2465", "segment_indices": [0]},
+                {"seller": "Trip.com (MU)", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2500", "segment_indices": [1]},
+            ],
+        }
+        r_single, _ = rank_itineraries([evaluate_itinerary(it_oj_unverified, cfg_ds, fx_ds, require_booking_evidence=False)], cfg_ds)
+        self.assertEqual(r_single[0]["source_verification_status"], "SINGLE_SOURCE_WARN")
+        self.assertIn("⚠仅单源", r_single[0]["direct_airline_note"])
+        en_single_note = localize_structure_text(r_single[0]["direct_airline_note"], "en")
+        self.assertIn("Single-Source Only", en_single_note)
+        self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", en_single_note)), f"CJK leaked: {en_single_note}")
+
+        # Case B: Cross quote using SPACE timestamps ('2027-02-06 11:00') MUST match 'T' timestamps and yield DUAL_VERIFIED!
+        it_oj_cross = {
+            "itinerary_id": "ds-oj-cross",
+            "purchase_structure": "DIY2",
+            "legs": legs_ab_space,
+            "tickets": [
+                {"seller": "Cathay Pacific Direct", "seller_type": "DIRECT_AIRLINE", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "2280", "segment_indices": [0]},
+                {"seller": "Kiwi.com (MU)", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2876", "segment_indices": [1]},
+            ],
+        }
+        r_dual, _ = rank_itineraries(
+            [
+                evaluate_itinerary(it_oj_unverified, cfg_ds, fx_ds, require_booking_evidence=False),
+                evaluate_itinerary(it_oj_cross, cfg_ds, fx_ds, require_booking_evidence=False),
+            ],
+            cfg_ds,
+        )
+        self.assertEqual(r_dual[0]["source_verification_status"], "DUAL_VERIFIED")
+        self.assertIn("✓双源认证", r_dual[0]["direct_airline_note"])
+        en_dual_note = localize_structure_text(r_dual[0]["direct_airline_note"], "en")
+        self.assertIn("Dual-Source Verified", en_dual_note)
+        self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", en_dual_note)), f"CJK leaked: {en_dual_note}")
+
+        # Case C: Explicit itinerary-level cross_verified_sources MUST be honored!
+        it_expl = copy.deepcopy(it_oj_unverified)
+        it_expl["itinerary_id"] = "ds-expl"
+        it_expl["cross_verified_sources"] = ["Kiwi", "Google Flights"]
+        r_expl, _ = rank_itineraries([evaluate_itinerary(it_expl, cfg_ds, fx_ds, require_booking_evidence=False)], cfg_ds)
+        self.assertEqual(r_expl[0]["source_verification_status"], "DUAL_VERIFIED")
+
+        # 2. Smart DIY3 3-ticket stitcher (Type A cross-airport London LHR->STN & Type B same-airport feeder MAD->BUD->PVG)
+        out_lhr = {
+            "itinerary_id": "ou-pvg-lhr",
+            "legs": [{"segments": [{"operating_flight_no": "MU551", "dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-06T12:00:00", "arr_local": "2027-02-06T17:30:00"}]}],
+            "tickets": [{"seller": "Kiwi (MU)", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2100", "baggage_summary": "仅随身小包"}],
+        }
+        out_mad = {
+            "itinerary_id": "ou-pvg-mad",
+            "legs": [{"segments": [{"operating_flight_no": "CX297", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-06T11:00:00", "arr_local": "2027-02-06T19:00:00"}]}],
+            "tickets": [{"seller": "Kiwi (CX)", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2300", "baggage_summary": "含1件托运"}],
+        }
+        in_bcn = {
+            "itinerary_id": "in-bcn-pvg",
+            "legs": [{"segments": [{"operating_flight_no": "CA840", "dep_iata": "BCN", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"}]}],
+            "tickets": [{"seller": "Kiwi (CA)", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2200", "baggage_summary": "含1件托运"}],
+        }
+        in_bud = {
+            "itinerary_id": "in-bud-pvg",
+            "legs": [{"segments": [{"operating_flight_no": "MU868", "dep_iata": "BUD", "arr_iata": "PVG", "dep_local": "2027-02-12T11:30:00", "arr_local": "2027-02-13T05:25:00"}]}],
+            "tickets": [{"seller": "Kiwi (MU)", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2250", "baggage_summary": "仅随身小包"}],
+        }
+        hop_stn_bcn_ok = {
+            "itinerary_id": "ry-stn-bcn-ok",
+            "legs": [{"segments": [{"operating_flight_no": "FR5995", "dep_iata": "STN", "arr_iata": "BCN", "dep_local": "2027-02-06T22:30:00", "arr_local": "2027-02-07T01:40:00"}]}],
+            "tickets": [{"seller": "Ryanair Direct", "seller_type": "DIRECT_AIRLINE", "verification_tier": "DISCOVERED", "currency": "EUR", "price_orig": "25.00", "baggage_summary": "仅随身小包"}],
+        }
+        hop_stn_bcn_too_tight = {
+            "itinerary_id": "ry-stn-bcn-tight",
+            "legs": [{"segments": [{"operating_flight_no": "FR5991", "dep_iata": "STN", "arr_iata": "BCN", "dep_local": "2027-02-06T19:30:00", "arr_local": "2027-02-06T22:40:00"}]}],
+            "tickets": [{"seller": "Ryanair Direct", "seller_type": "DIRECT_AIRLINE", "verification_tier": "DISCOVERED", "currency": "EUR", "price_orig": "19.99", "baggage_summary": "仅随身小包"}],
+        }
+        hop_bcn_bud_ok = {
+            "itinerary_id": "w6-bcn-bud-ok",
+            "legs": [{"segments": [{"operating_flight_no": "W62376", "dep_iata": "BCN", "arr_iata": "BUD", "dep_local": "2027-02-11T21:00:00", "arr_local": "2027-02-11T23:40:00"}]}],
+            "tickets": [{"seller": "Wizz Air Direct", "seller_type": "DIRECT_AIRLINE", "verification_tier": "DISCOVERED", "currency": "EUR", "price_orig": "29.99", "baggage_summary": "仅随身小包"}],
+        }
+        fx_test = {
+            "CNY": cny_identity_rate("2026-12-21T00:00:00+00:00"),
+            "EUR": FxRate("EUR", "7.80", "TEST", "https://example.test", "1", "DIRECT", "2026-12-21", "2026-12-21", "2026-12-21T00:00:00Z", "DIRECT", "7.80"),
+            "USD": FxRate("USD", "7.20", "TEST", "https://example.test", "1", "DIRECT", "2026-12-21", "2026-12-21", "2026-12-21T00:00:00Z", "DIRECT", "7.20"),
+        }
+        diy3_list = compose_smart_diy3(
+            [out_lhr, out_mad],
+            [in_bcn, in_bud],
+            [hop_stn_bcn_ok, hop_stn_bcn_too_tight, hop_bcn_bud_ok],
+            approx_fx={"CNY": 1.0, "EUR": 7.80},
+            max_total_cny=5000.0,
+        )
+        diy3_ids = [x["itinerary_id"] for x in diy3_list]
+        self.assertTrue(any("ou-pvg-lhr" in i and "ry-stn-bcn-ok" in i for i in diy3_ids), f"Missing Type A DIY3: {diy3_ids}")
+        self.assertFalse(any("ry-stn-bcn-tight" in i for i in diy3_ids), "Cross-airport <240m hop must be rejected!")
+        self.assertTrue(any("w6-bcn-bud-ok" in i and "in-bud-pvg" in i for i in diy3_ids), f"Missing Type B DIY3: {diy3_ids}")
+        first_diy3 = next(x for x in diy3_list if "ry-stn-bcn-ok" in x["itinerary_id"])
+        self.assertEqual(first_diy3["purchase_structure"], "DIY3")
+        self.assertEqual(len(first_diy3["tickets"]), 3)
+        self.assertEqual([t["segment_indices"] for t in first_diy3["tickets"]], [[0], [1], [2]])
+        # Pass 2 regression #1: compose_smart_diy3 MUST preserve VISA_REQUIRED (not downgrade to PENDING!)
+        out_vr = copy.deepcopy(out_lhr)
+        out_vr["visa_status"] = "VISA_REQUIRED"
+        diy3_vr = compose_smart_diy3([out_vr], [in_bcn], [hop_stn_bcn_ok], approx_fx={"CNY": 1.0, "EUR": 7.80}, max_total_cny=5000.0)
+        self.assertEqual(diy3_vr[0]["visa_status"], "VISA_REQUIRED")
+
+        cfg_diy3 = copy.deepcopy(_sample_config())
+        cfg_diy3["legs"][0]["departure_windows"] = [
+            {"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+        ]
+        cfg_diy3["legs"][1]["departure_windows"] = [
+            {"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}
+        ]
+        cfg_diy3["legs"][1]["arrival_window"] = {"start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}
+        ev_diy3 = evaluate_itinerary(first_diy3, cfg_diy3, fx_test, require_booking_evidence=False)
+        self.assertTrue(ev_diy3["eligible"], ev_diy3["elimination_reasons"])
+        self.assertIn("LHR→STN", ev_diy3["visa_note"])
+
+        # 3. Multi-currency (--display-currency USD) across Excel, HTML, Brief + RFC 5545 .ics export + MCP
+        ics_raw = render_itinerary_ics(
+            itinerary_id="test-ics-01",
+            legs=first_diy3["legs"],
+            tickets=[
+                {
+                    "seller": "Airline Direct",
+                    "currency": "CNY",
+                    "price_orig": "4495",
+                    "booking_url": "https://example.test/book\r\nX-INJECTED:evil",
+                    "note": "PNR: ABC123 / 电子客票号 781-1234567890",
+                }
+            ],
+            visa_note="⚠伦敦跨机场需英签(LHR→STN)",
+            lang="en",
+            route_label="Shanghai <-> Europe",
+        )
+        self.assertIn("BEGIN:VCALENDAR\r\n", ics_raw)
+        self.assertIn("BEGIN:VEVENT\r\n", ics_raw)
+        self.assertIn("DTSTART:20270206T040000Z\r\n", ics_raw)  # PVG 12:00 UTC+8 -> 04:00Z!
+        self.assertIn("TRIGGER:-PT24H\r\n", ics_raw)
+        self.assertIn("TRIGGER:-PT3H\r\n", ics_raw)
+        self.assertNotIn("\r\nX-INJECTED:", ics_raw, "ICS CRLF injection MUST be neutralized!")
+        self.assertNotIn("ABC123", ics_raw)
+        self.assertNotIn("781-1234567890", ics_raw)
+        # Pass 2 regression #2: Unlisted airport with explicit dep_tz/arr_tz MUST convert to exact UTC (not fall back to UTC!)
+        ics_custom_tz = render_itinerary_ics(
+            itinerary_id="test-ics-tz",
+            legs=[{"segments": [{"operating_flight_no": "NH1", "dep_iata": "ZZQ", "arr_iata": "ZZR", "dep_tz": "Asia/Tokyo", "arr_tz": "Asia/Tokyo", "dep_local": "2027-02-06T12:00:00", "arr_local": "2027-02-06T14:00:00"}]}],
+            tickets=[{"seller": "ANA Direct", "currency": "CNY", "price_orig": "1500"}],
+            lang="en",
+        )
+        self.assertIn("DTSTART:20270206T030000Z\r\n", ics_custom_tz)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(root / "monitors"))
+            tk = "rev13-usd-ics"
+            cfg_m = copy.deepcopy(cfg_diy3)
+            cfg_m["task_key"] = tk
+            cfg_m["route_label"] = "PVG <-> Europe"
+            cfg_m["schedule"]["anchor_date"] = "2027-02-05"
+            cfg_p = root / "cfg.yaml"
+            cfg_p.write_text(yaml.safe_dump(cfg_m, allow_unicode=True), encoding="utf-8")
+
+            def _run_cli(*cli_args: str) -> subprocess.CompletedProcess:
+                return subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(cli_path), *cli_args],
+                    capture_output=True, text=True, encoding="utf-8", env=env, check=True,
+                )
+
+            _run_cli("init", tk, "--config", str(cfg_p))
+            rid = f"{tk}_20261221T0000Z"
+            fx_p = root / "fx.json"
+            fx_p.write_text(json.dumps({
+                "USD": {"currency": "USD", "rate_to_cny": "7.20", "source_name": "TEST", "source_url": "https://example.test",
+                        "quote_unit": "1", "quote_direction": "DIRECT", "data_date": "2026-12-21", "published_at": "2026-12-21",
+                        "fetched_at_utc": "2026-12-21T00:00:00Z", "conversion_path": "DIRECT", "raw_value": "7.20"},
+                "EUR": {"currency": "EUR", "rate_to_cny": "7.80", "source_name": "TEST", "source_url": "https://example.test",
+                        "quote_unit": "1", "quote_direction": "DIRECT", "data_date": "2026-12-21", "published_at": "2026-12-21",
+                        "fetched_at_utc": "2026-12-21T00:00:00Z", "conversion_path": "DIRECT", "raw_value": "7.80"},
+            }, ensure_ascii=False), encoding="utf-8")
+            _run_cli("fx", tk, "--run-id", rid, "--offline-json", str(fx_p))
+            in_p = root / "in.json"
+            in_p.write_text(json.dumps({
+                "run_utc": "2026-12-21T00:00:00Z",
+                "itineraries": [first_diy3],
+                "coverage": [{"unit_key": "Kiwi|BASE|PVG|LHR|2027-02-06", "source": "Kiwi", "dep_iata": "PVG", "status": "PRICED"}],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            ing = json.loads(_run_cli(
+                "ingest", tk, "--run-id", rid, "--input", str(in_p),
+                "--export-excel", "--export-html", "--export-ics", "--render-brief",
+                "--lang", "en", "--display-currency", "USD",
+            ).stdout)
+            self.assertEqual(ing["display_currency"], "USD")
+            self.assertTrue(ing["excel"]["verified"], ing["excel"]["verify_errors"])
+            self.assertEqual(ing["excel"]["display_currency"], "USD")
+            self.assertEqual(ing["html"]["display_currency"], "USD")
+            self.assertTrue(Path(ing["ics"]["ics_path"]).is_file())
+            self.assertEqual(ing["ics"]["events_count"], 3)
+            self.assertIn("USD", ing["brief"])
+            # 2100 + 25*7.80 (195) + 2200 = 4495 CNY -> 4495 / 7.20 = 624.31 USD
+            wb = load_workbook(ing["excel"]["excel_path"], read_only=True)
+            try:
+                ws_top = wb["Top Picks Overview"]
+                hdr_top = [c.value for c in next(ws_top.iter_rows(min_row=1, max_row=1))]
+                row1_top = [c.value for c in next(ws_top.iter_rows(min_row=2, max_row=2))]
+                self.assertIn("Total Price (USD)", hdr_top)
+                self.assertIn("Est. With 20kg Bag (USD)", hdr_top)
+                self.assertAlmostEqual(float(row1_top[4]), 624.31, places=2)
+                ws_sp = wb["Ticket & Segment Details"]
+                hdr_sp = [c.value for c in next(ws_sp.iter_rows(min_row=1, max_row=1))]
+                self.assertIn("Ticket Price (USD)", hdr_sp)
+            finally:
+                wb.close()
+            html_usd = Path(ing["html"]["html_path"]).read_text(encoding="utf-8")
+            self.assertIn("USD", html_usd)
+            self.assertIn("624.31", html_usd)
+            self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", html_usd)), "CJK leaked in English USD HTML!")
+            # Standalone export-ics & MCP rank_and_export_excel USD + ICS
+            ics_cli = json.loads(_run_cli("export-ics", tk, "--lang", "zh").stdout)
+            self.assertTrue(Path(ics_cli["ics_path"]).is_file())
+            self.assertEqual(ics_cli["events_count"], 3)
+            self.assertEqual(len(mcp_server.TOOLS_SPEC), 4)
+            mcp_res = mcp_server.dispatch_tool_call(
+                "rank_and_export_excel",
+                {
+                    "config": cfg_m,
+                    "itineraries": [first_diy3],
+                    "fx_rates": {"USD": "7.20", "EUR": "7.80"},
+                    "lang": "en",
+                    "display_currency": "USD",
+                    "export_ics_dir": str(root / "mcp_ics"),
+                },
+            )
+            self.assertEqual(mcp_res["display_currency"], "USD")
+            self.assertTrue(Path(mcp_res["ics"]["ics_path"]).is_file())
+            # P1-7: Unknown display_currency missing FX MUST resolve back to CNY in top-level MCP JSON!
+            mcp_fb = mcp_server.dispatch_tool_call(
+                "rank_and_export_excel",
+                {"config": cfg_m, "itineraries": [first_diy3], "fx_rates": {"EUR": "7.80"}, "lang": "en", "display_currency": "ZZZ"},
+            )
+            self.assertEqual(mcp_fb["display_currency"], "CNY")
+
+            # 4. Read-only Upstream Interface Drift Watcher + DISABLED sidecar template
+            base_file = project_root / ".agents" / "skills" / "flight-monitor" / "assets" / "upstream_baseline.json"
+            self.assertTrue(base_file.is_file(), "Missing assets/upstream_baseline.json!")
+            base_obj = json.loads(base_file.read_text(encoding="utf-8"))
+            self.assertTrue(base_obj.get("kiwi", {}).get("schema_sha256"))
+            self.assertIn("fast-flights", base_obj.get("ecosystem", {}))
+
+            def _fake_watch_http(url: str, *, method: str = "GET", headers: dict[str, str] | None = None, data: bytes | None = None, timeout: float = 10.0):
+                if "mcp.kiwi.com" in url:
+                    # Simulate Kiwi dropping adults_hold_bags!
+                    props = {k: {"type": "string"} for k in se.KIWI_EXPECTED_PARAMS if k != "adults_hold_bags"}
+                    body = {"jsonrpc": "2.0", "id": 2, "result": {"tools": [{"name": "search-flight", "inputSchema": {"properties": props}}]}}
+                    return 200, json.dumps(body).encode("utf-8"), {}
+                if "wizzair.com" in url:
+                    return 404, b"{}", {}
+                if "api.github.com/repos/" in url:
+                    return 200, json.dumps([{"sha": "deadbeef12345678", "commit": {"committer": {"date": "2026-12-21T00:00:00Z"}, "message": "feat: update proto"}}]).encode("utf-8"), {}
+                return 200, b"{}", {}
+
+            with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "s1")), \
+                 mock.patch.object(se, "_http_request", side_effect=_fake_watch_http), \
+                 mock.patch.object(se, "_heal_wizz_version", return_value="29.99.0"), \
+                 mock.patch.object(se, "search_ryanair_direct", return_value={"status": "PRICED", "itineraries": [{}]}), \
+                 mock.patch.object(se, "search_google_flights", return_value={"status": "BLOCKED_BY_CAPTCHA", "method": "CIRCUIT_BROKEN", "itineraries": []}):
+                # P0-1 regression: calling watch_upstream_interfaces() with default baseline_path=None MUST NOT raise NameError!
+                w_rep = se.watch_upstream_interfaces(baseline_path=None, check_github=True)
+            self.assertTrue(w_rep["upstream_changed"])
+            self.assertTrue(w_rep["requires_user_confirmation"])
+            comps = {d["component"]: d["severity"] for d in w_rep["drifts"]}
+            self.assertEqual(comps.get("Kiwi MCP"), "HIGH")
+            self.assertEqual(comps.get("Wizz Air"), "MEDIUM")
+            self.assertIn("OSS:fast-flights", comps)
+
+            up_sc = json.loads(_run_cli("upstream-sidecar-template").stdout)
+            self.assertEqual(up_sc["state"], "DISABLED")
+            self.assertIn("watch-upstream", " ".join(up_sc["args"]))
+            # Also test MCP manage_flight_monitor action=export_ics
+            import flight_cli as _fc_mod
+            mcp_ics_out = root / "mcp_mgr.ics"
+            with mock.patch.object(_fc_mod, "MONITORS_DIR", root / "monitors"):
+                mgr_ics = mcp_server.dispatch_tool_call(
+                    "manage_flight_monitor",
+                    {"action": "export_ics", "task_key": tk, "out_path": str(mcp_ics_out), "lang": "en"},
+                )
+            self.assertTrue(mcp_ics_out.is_file())
+            self.assertEqual(mgr_ics["events_count"], 3)
+
+        # 5. GitHub Pages live demo + .gitignore tracking check + PyPI packaging metadata checks
+        pages_html = (project_root / "docs" / "pages" / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("<script src=\"http", pages_html)
+        self.assertNotIn("rel=\"stylesheet\" href=\"http", pages_html)
+        gitignore_txt = (project_root / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("!docs/pages/*.html", gitignore_txt, "docs/pages/index.html MUST be unignored in .gitignore!")
+        self.assertTrue((project_root / ".github" / "workflows" / "pages.yml").is_file())
+        self.assertTrue((project_root / ".github" / "workflows" / "publish-pypi.yml").is_file())
+        pyproj = (project_root / "pyproject.toml").read_text(encoding="utf-8")
+        for req_tok in ("keywords =", "classifiers =", "[project.urls]", "suirinx.github.io/flight-monitor"):
+            self.assertIn(req_tok, pyproj)
+
+        # Pass 3 regression: export_itinerary_ics_from_ledger fallback on candidate_quotes (unranked itinerary_id) MUST NOT crash!
+        from ics_exporter import export_itinerary_ics_from_ledger
+        import sqlite3
+        from ledger_db import SCHEMA_SQL
+        c_mem = sqlite3.connect(":memory:")
+        c_mem.row_factory = sqlite3.Row
+        c_mem.executescript(SCHEMA_SQL)
+        try:
+            c_mem.execute(
+                "INSERT INTO run_summary (run_id, task_key, run_utc, beijing_time, conditions_key, price_basis, rank_mode, exec_status, fare_status) "
+                "VALUES ('r-fb', 'tk-fb', '2026-12-21T00:00:00Z', '2026-12-21 08:00', 'ck1', 'TICKET_TOTAL', 'ITINERARY_TOP5', 'SUCCESS', 'FOUND')"
+            )
+            c_mem.execute(
+                "INSERT INTO candidate_quotes (run_id, quote_key, itinerary_id, flight_set_key, seller_summary, effective_tier, eligible, raw_itinerary_json) "
+                "VALUES (?, ?, ?, 'fsk1', 'Kiwi', 'DISCOVERED', 1, ?)",
+                ("r-fb", "qk-1", "cand-only-6", json.dumps(first_diy3)),
+            )
+            with tempfile.TemporaryDirectory() as td_fb:
+                res_fb = export_itinerary_ics_from_ledger(
+                    c_mem, task_key="tk-fb", route_label="FB", output_path=Path(td_fb) / "fb.ics", itinerary_id="cand-only-6", run_id="r-fb", lang="en"
+                )
+                self.assertEqual(res_fb["events_count"], 3)
+            # Pass 4 regression: NULLIF('', '') sort on candidate_quotes under EXECUTABLE_TOTAL must NOT sort '' as 0.0 ahead of real prices!
+            from excel_exporter import export_and_verify_excel
+            import flight_cli as _fc_mod2
+            c_mem.execute("INSERT INTO overview (task_key, last_run_id, last_exec_status, last_fare_status, updated_at_utc) VALUES ('tk-ex', 'r-ex', 'SUCCESS', 'FOUND', '2026-12-21T00:00:00Z')")
+            c_mem.execute(
+                "INSERT INTO run_summary (run_id, task_key, run_utc, beijing_time, conditions_key, price_basis, rank_mode, exec_status, fare_status) "
+                "VALUES ('r-ex', 'tk-ex', '2026-12-21T00:00:00Z', '2026-12-21 08:00', 'ck2', 'EXECUTABLE_TOTAL', 'ITINERARY_TOP10', 'SUCCESS', 'FOUND')"
+            )
+            c_mem.execute("INSERT INTO candidate_quotes (run_id, quote_key, itinerary_id, flight_set_key, seller_summary, effective_tier, eligible, alt_tag, ticket_total_cny, executable_known_cny) VALUES ('r-ex','q1','expensive-8000','f1','OTA','DISCOVERED',0,'如果有签证可备选','8000.00','')")
+            c_mem.execute("INSERT INTO candidate_quotes (run_id, quote_key, itinerary_id, flight_set_key, seller_summary, effective_tier, eligible, alt_tag, ticket_total_cny, executable_known_cny) VALUES ('r-ex','q2','unpriced-null','f2','OTA','DISCOVERED',0,'如果有签证可备选',NULL,'')")
+            c_mem.execute("INSERT INTO candidate_quotes (run_id, quote_key, itinerary_id, flight_set_key, seller_summary, effective_tier, eligible, alt_tag, ticket_total_cny, executable_known_cny) VALUES ('r-ex','q3','cheap-4500','f3','OTA','DISCOVERED',0,'如果有签证可备选','4200.00','4500.00')")
+            with tempfile.TemporaryDirectory() as td_ex:
+                ex_sort = export_and_verify_excel(c_mem, task_key="tk-ex", route_label="EX", exports_dir=Path(td_ex), run_id="r-ex", lang="en")
+                self.assertTrue(ex_sort["verified"], ex_sort["verify_errors"])
+                wb_ex = load_workbook(ex_sort["excel_path"], read_only=True)
+                try:
+                    ex_rows = list(wb_ex["Top Picks Overview"].iter_rows(min_row=2, values_only=True))
+                finally:
+                    wb_ex.close()
+                self.assertEqual([r[13] for r in ex_rows], ["cheap-4500", "expensive-8000", "unpriced-null"])
+                self.assertEqual([r[4] for r in ex_rows], [4500, 8000, None])
+                br_ex = _fc_mod2._render_brief_from_conn(c_mem, cfg={"task_key": "tk-ex", "route_label": "EX"}, task_key="tk-ex", run_id="r-ex", exports_dir=None, lang="en")
+                self.assertIn("¥4500.00", br_ex)
+        finally:
+            c_mem.close()
+
+    def test_v1_rev14_three_search_modes_phantom_guard_lcc_pruning_and_baggage_recheck(self) -> None:
+        """Verify 3 search modes (hybrid/browser_only/dual_compare), Rule B LCC pruning, codeshare phantom-fare guard, exact-date browser plan, L3 baggage_recheck visa escalation, and opt-in origin gateways."""
+        import re
+        from unittest import mock
+
+        import mcp_server
+        import search_engine as se
+        from excel_exporter import verify_excel_workbook
+        from fx_engine import FxRate, cny_identity_rate
+        from ranking_engine import (
+            evaluate_itinerary,
+            localize_cny_text_to_currency,
+            localize_structure_text,
+            localize_visa_note,
+            rank_itineraries,
+            rank_specialty_lists,
+        )
+        from time_gate import compute_conditions_key, normalize_search_mode
+
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+
+        # 1. search_mode normalization & backward-compatible conditions_key
+        self.assertEqual(normalize_search_mode(None), "hybrid")
+        self.assertEqual(normalize_search_mode("rule_a"), "browser_only")
+        self.assertEqual(normalize_search_mode("A+B"), "dual_compare")
+        base_cfg: dict[str, object] = {
+            "task_key": "rev14-mode-test",
+            "route_label": "Shanghai<->Europe",
+            "trip_type": "OPEN_JAW",
+            "baggage": "NONE",
+            "visa_policy": "ANNOTATE_ONLY",
+            "currency": "CNY",
+            "legs": [
+                {"leg_id": "out", "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}]},
+                {"leg_id": "ret", "departure_windows": [{"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}]},
+            ],
+        }
+        ck_unset = compute_conditions_key(base_cfg)
+        ck_hybrid = compute_conditions_key({**base_cfg, "search_mode": "hybrid"})
+        ck_browser = compute_conditions_key({**base_cfg, "search_mode": "browser_only"})
+        ck_dual = compute_conditions_key({**base_cfg, "search_mode": "dual_compare"})
+        self.assertEqual(ck_unset, ck_hybrid, "hybrid search_mode MUST preserve existing conditions_key!")
+        self.assertNotEqual(ck_hybrid, ck_browser)
+        self.assertNotEqual(ck_hybrid, ck_dual)
+        self.assertNotEqual(ck_browser, ck_dual)
+
+        # 2. Rule A zero-network browser_only plan (Explore RT+OW 15-25 city radar + Top 8-10 hubs) via CLI & MCP
+        with mock.patch.object(se, "_http_request", side_effect=AssertionError("browser_only MUST make 0 HTTP calls!")):
+            plan_a = se.build_browser_only_plan(
+                origins="PVG,SHA", destinations="EUROPE", departure_date="2027-02-06", return_date="2027-02-12", currency="CNY"
+            )
+            self.assertEqual(plan_a["search_mode"], "browser_only")
+            self.assertEqual(plan_a["stage2_deep_dive"]["target_hub_count"], 10)
+            self.assertEqual(len(plan_a["stage2_deep_dive"]["trip_com_focus_hubs"]), 8)
+            exp_kinds = {e["kind"] for e in plan_a["stage1_explore_radar"]["urls"]}
+            self.assertEqual(exp_kinds, {"ROUND_TRIP", "OUTBOUND_ONE_WAY"})
+            self.assertTrue(any("one%20way" in e["url"] for e in plan_a["stage1_explore_radar"]["urls"]))
+            mcp_a = mcp_server.dispatch_tool_call(
+                "search_cheap_flights",
+                {"origin": "PVG,SHA", "destination": "EUROPE", "depart_date": "2027-02-06", "return_date": "2027-02-12", "search_mode": "browser_only"},
+            )
+            self.assertEqual(mcp_a["search_mode"], "browser_only")
+            self.assertEqual(mcp_a["stage2_deep_dive"]["target_hub_count"], 10)
+
+        p_cli_a = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(cli_path), "search", "--from", "PVG,SHA", "--to", "EUROPE", "--depart", "2027-02-06", "--return", "2027-02-12", "--search-mode", "browser_only"],
+            capture_output=True, text=True, check=True,
+        )
+        cli_a_obj = json.loads(p_cli_a.stdout)
+        self.assertEqual(cli_a_obj["search_mode"], "browser_only")
+        self.assertEqual(cli_a_obj["stage2_deep_dive"]["target_hub_count"], 10)
+
+        # 3. Rule B #1: Intercontinental LCC pruning (PVG->MAD skips Ryanair/WizzAir; STN->BCN keeps them!)
+        self.assertFalse(se._is_eu_lcc_reachable("PVG"))
+        self.assertTrue(se._is_eu_lcc_reachable("MAD"))
+        self.assertTrue(se._is_eu_lcc_reachable("STN"))
+        self.assertTrue(se._is_eu_lcc_reachable("DXB"))
+        lcc_calls: list[str] = []
+
+        def _spy_kiwi(orig, dest, dep_d, **kwargs):
+            return {
+                "provider": "Kiwi",
+                "status": "PRICED",
+                "itineraries": [
+                    {
+                        "itinerary_id": f"ki-{orig}-{dest}",
+                        "purchase_structure": "SINGLE",
+                        "legs": [{"segments": [{"operating_flight_no": "CX297", "dep_iata": orig, "arr_iata": dest, "dep_local": "2027-02-07T17:30:00" if orig in ("PVG", "SHA", "HKG") else "2027-02-12T19:05:00", "arr_local": "2027-02-08T20:30:00" if orig in ("PVG", "SHA", "HKG") else "2027-02-14T04:00:00", "airline": "CX"}]}],
+                        "tickets": [{"seller": "Kiwi.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2465"}],
+                    }
+                ],
+            }
+
+        def _spy_lcc(*args, **kwargs):
+            lcc_calls.append(f"{args[0]}->{args[1]}")
+            return {"provider": "Ryanair", "status": "NO_FARE", "itineraries": []}
+
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "sid-test")), \
+             mock.patch.object(se, "search_kiwi_direct", side_effect=_spy_kiwi), \
+             mock.patch.object(se, "search_ryanair_direct", side_effect=_spy_lcc), \
+             mock.patch.object(se, "search_wizzair_direct", side_effect=_spy_lcc):
+            res_prune = se.search_multi_airport(
+                "PVG", "MAD,BCN", "2027-02-06", return_date="2027-02-12", open_jaw=True, include_roundtrip=True,
+                providers="fast", search_mode="dual_compare",
+            )
+            self.assertEqual(lcc_calls, [], "Ryanair/WizzAir MUST NOT be called on PVG<->MAD/BCN!")
+            self.assertGreater(res_prune["concurrency"]["pruned_out_of_network_jobs"], 0)
+            self.assertEqual(res_prune["search_mode"], "dual_compare")
+            self.assertIn("browser_only_plan", res_prune)
+            self.assertFalse(res_prune["query"]["origin_gateways_expanded"])
+            self.assertEqual(res_prune["query"]["origin_gateways_added"], [])
+
+            # Rule B #3: Exact cheapest-date tfs= URLs (2027-02-07 instead of 2027-02-06!) + dual RT/OW Explore radar
+            bvp = res_prune["browser_verification_plan"]
+            self.assertEqual({e["kind"] for e in bvp["google_explore_radar"]}, {"ROUND_TRIP", "OUTBOUND_ONE_WAY"})
+            self.assertTrue(bvp["cross_verify_targets"])
+            exact_urls = bvp["cross_verify_targets"][0]["exact_date_urls"]
+            self.assertEqual(exact_urls[0]["date"], "2027-02-07")
+            self.assertIn("ddate=2027-02-07", exact_urls[0]["trip_com_url"])
+
+            # Rule B #5: Opt-in expand_origin_gateways adds HKG/ICN/XMN/CAN when explicitly enabled
+            res_gw = se.search_multi_airport(
+                "PVG,SHA", "MAD", "2027-02-06", return_date="2027-02-12", open_jaw=True,
+                expand_origin_gateways_opt=True, providers="fast",
+            )
+            self.assertTrue(res_gw["query"]["origin_gateways_expanded"])
+            self.assertEqual(res_gw["query"]["origin_gateways_added"], ["HKG", "ICN", "XMN", "CAN"])
+            self.assertIn("HKG", res_gw["query"]["origins"])
+
+            # Verify intra-Europe pair STILL queries Ryanair/WizzAir!
+            se.search_flights_concurrent("STN", "BCN", "2027-02-06", providers="ryanair,wizzair")
+            self.assertEqual(len(lcc_calls), 2)
+
+        # 4. Rule B #2 (Codeshare physical alignment FM870 == MU8640 + Phantom-Fare Outlier Detector) & #4 (L3 baggage_recheck_required)
+        now_utc_s = "2026-12-21T10:00:00+00:00"
+        fx_snap = {
+            "CNY": cny_identity_rate(now_utc_s),
+            "USD": FxRate("USD", "6.7083", "CFETS_CNY", "https://example.invalid", "1", "USD/CNY", "2026-12-21", now_utc_s, now_utc_s, "6.7083", "6.7083"),
+        }
+        eval_cfg = {
+            "task_key": "rev14-phantom",
+            "route_label": "Shanghai<->Europe",
+            "rank_mode": "ITINERARY_TOP10",
+            "price_basis": "TICKET_TOTAL",
+            "baggage": "NONE",
+            "visa_policy": "ANNOTATE_ONLY",
+            "user_visas": {"passport": "CN", "held": [], "unsupported": ["IN"]},
+            "legs": [
+                {"leg_id": "out", "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}]},
+                {"leg_id": "ret", "departure_windows": [{"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}], "arrival_window": {"start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False}},
+            ],
+        }
+        out_seg = [
+            {"dep_iata": "SHA", "arr_iata": "HKG", "dep_local": "2027-02-07 22:30", "arr_local": "2027-02-08 01:10", "airline": "CX", "operating_flight_no": "CX327"},
+            {"dep_iata": "HKG", "arr_iata": "MAD", "dep_local": "2027-02-08 12:40", "arr_local": "2027-02-08 20:30", "airline": "CX", "operating_flight_no": "CX297"},
+        ]
+        # Candidate A: MU8640 Kiwi ¥2,641 (codeshare of FM870!) vs Candidate B: FM870 Trip.com ¥7,426 -> SAME physical aircraft!
+        cand_phantom = {
+            "itinerary_id": "it-mu8640-kiwi-phantom",
+            "purchase_structure": "DIY2",
+            "legs": [
+                {"segments": out_seg},
+                {"segments": [{"dep_iata": "BUD", "arr_iata": "PVG", "dep_local": "2027-02-13 11:30", "arr_local": "2027-02-14 05:25", "airline": "MU", "operating_flight_no": "MU8640"}]},
+            ],
+            "tickets": [
+                {"seller": "Cathay Pacific", "seller_type": "DIRECT_AIRLINE", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2280", "segment_indices": [0, 1], "checked_bag_included": True, "baggage_summary": "1x23kg"},
+                {"seller": "Kiwi.com (MU)", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2641", "segment_indices": [2], "checked_bag_included": False, "baggage_summary": "Carry-on"},
+            ],
+        }
+        cand_real_fm = {
+            "itinerary_id": "it-fm870-trip-real",
+            "purchase_structure": "DIY2",
+            "legs": [
+                {"segments": out_seg},
+                {"segments": [{"dep_iata": "BUD", "arr_iata": "PVG", "dep_local": "2027-02-13 11:30", "arr_local": "2027-02-14 05:25", "airline": "FM", "operating_flight_no": "FM870"}]},
+            ],
+            "tickets": [
+                {"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2334", "segment_indices": [0, 1], "checked_bag_included": True, "baggage_summary": "1x23kg"},
+                {"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "7426", "segment_indices": [2], "checked_bag_included": False, "baggage_summary": "Carry-on"},
+            ],
+        }
+        # Candidate C: Same-ticket AH2015+AH3082 via ALG with explicit L3 baggage_recheck_required=True!
+        cand_recheck = {
+            "itinerary_id": "it-ah-alg-recheck",
+            "purchase_structure": "DIY2",
+            "legs": [
+                {"segments": out_seg},
+                {
+                    "segments": [
+                        {"dep_iata": "BCN", "arr_iata": "ALG", "dep_local": "2027-02-12 19:05", "arr_local": "2027-02-12 20:25", "airline": "AH", "operating_flight_no": "AH2015", "baggage_recheck_required": True},
+                        {"dep_iata": "ALG", "arr_iata": "PVG", "dep_local": "2027-02-13 08:00", "arr_local": "2027-02-14 04:00", "airline": "AH", "operating_flight_no": "AH3082"},
+                    ]
+                },
+            ],
+            "tickets": [
+                {"seller": "Cathay Pacific", "seller_type": "DIRECT_AIRLINE", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2280", "segment_indices": [0, 1], "checked_bag_included": True},
+                {"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2692", "segment_indices": [2, 3], "checked_bag_included": True},
+            ],
+        }
+        evs = [evaluate_itinerary(c, eval_cfg, fx_snap, require_booking_evidence=False) for c in (cand_phantom, cand_real_fm, cand_recheck)]
+        ranked, evs = rank_itineraries(evs, eval_cfg)
+        specs = rank_specialty_lists(evs, eval_cfg, top_n=5)
+        r_ph = next(x for x in ranked if x["itinerary_id"] == "it-mu8640-kiwi-phantom")
+        self.assertEqual(r_ph["source_verification_status"], "DUAL_VERIFIED", "Codeshare MU8640 & FM870 must physically cross-align!")
+        self.assertTrue(r_ph["phantom_fare_suspected"])
+        self.assertIn("⚠疑似幽灵缓存价", r_ph["direct_airline_note"])
+        en_ph_note = localize_cny_text_to_currency(localize_structure_text(r_ph["direct_airline_note"], "en"), "USD", fx_snap)
+        self.assertIn("Suspected Phantom Cache Fare", en_ph_note)
+        self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", en_ph_note)), f"CJK leaked in EN phantom alert: {en_ph_note}")
+
+        r_rc = next(x for x in ranked if x["itinerary_id"] == "it-ah-alg-recheck")
+        self.assertIn("⚠中转行李非直挂·若托运需核实过境/入境签(ALG)", r_rc["visa_note"])
+        en_rc_visa = localize_visa_note(r_rc["visa_note"], "en")
+        self.assertIn("Transit baggage re-check required (ALG)", en_rc_visa)
+        self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", en_rc_visa)), f"CJK leaked in EN recheck visa: {en_rc_visa}")
+        self.assertNotIn("it-ah-alg-recheck", [x["itinerary_id"] for x in specs["ZERO_TRANSIT_TOP5"]])
+
+        # 5. End-to-end dual_compare CLI query (ZH CNY & EN USD) + mode_comparison across Brief, Excel, and HTML!
+        with tempfile.TemporaryDirectory() as td_mc:
+            tdp = Path(td_mc)
+            cfg_p = tdp / "cfg.yaml"
+            in_p = tdp / "in.json"
+            fx_p = tdp / "fx.json"
+            import dataclasses, yaml
+            cfg_p.write_text(yaml.safe_dump(eval_cfg, allow_unicode=True), encoding="utf-8")
+            fx_p.write_text(json.dumps({k: dataclasses.asdict(v) for k, v in fx_snap.items()}, ensure_ascii=False), encoding="utf-8")
+            in_p.write_text(
+                json.dumps(
+                    {
+                        "run_utc": now_utc_s,
+                        "search_mode": "dual_compare",
+                        "mode_comparison": {
+                            "rule_a_lowest_cny": "4838",
+                            "rule_b_lowest_cny": "4820",
+                            "rule_b_l3_lowest_cny": "4972",
+                            "rule_a_hubs": 8,
+                            "rule_b_hubs": 16,
+                            "phantom_busted_count": 1,
+                            "dual_verified_top5": "5/5",
+                            "verdict_zh": "规则B覆盖2倍枢纽并击穿FM870幽灵价",
+                            "verdict_en": "Rule B covered 2x hubs and busted FM870 phantom cache fare",
+                        },
+                        "itineraries": [cand_phantom, cand_real_fm, cand_recheck],
+                        "coverage": [{"source": "Trip.com", "dep_iata": "SHA", "dest_scope": "EUROPE", "date_cond": "2027-02", "planned": 1, "status": "PRICED"}],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            out_zh = subprocess.check_output(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(cli_path), "query",
+                    "--config", str(cfg_p), "--input", str(in_p), "--offline-fx", str(fx_p),
+                    "--allow-missing-evidence", "--search-mode", "dual_compare",
+                    "--export-excel-dir", str(tdp / "zh"), "--export-html-dir", str(tdp / "zh"), "--lang", "zh",
+                ],
+                text=True, encoding="utf-8",
+            )
+            self.assertIn("双模式对照(规则A+B)", out_zh)
+            self.assertIn("双模式对照(A vs B)", out_zh)
+            self.assertIn("幽灵价预警", out_zh)
+            zh_html = next((tdp / "zh").glob("*.html")).read_text(encoding="utf-8")
+            self.assertIn("规则 A vs 规则 B 双模式交叉验真对照", zh_html)
+
+            out_en = subprocess.check_output(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(cli_path), "query",
+                    "--config", str(cfg_p), "--input", str(in_p), "--offline-fx", str(fx_p),
+                    "--allow-missing-evidence", "--search-mode", "dual_compare",
+                    "--export-excel-dir", str(tdp / "en"), "--export-html-dir", str(tdp / "en"),
+                    "--lang", "en", "--display-currency", "USD",
+                ],
+                text=True, encoding="utf-8",
+            )
+            self.assertIn("Dual-Compare (Rule A + B)", out_en)
+            self.assertIn("Mode A vs B Check", out_en)
+            self.assertIn("Phantom-Fare Alert", out_en)
+            self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", out_en)), f"CJK leaked in EN dual_compare brief: {out_en}")
+            en_html = next((tdp / "en").glob("*.html")).read_text(encoding="utf-8")
+            self.assertIn("Mode A vs Mode B Cross-Check", en_html)
+            self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", en_html)), "CJK leaked in EN dual_compare HTML!")
+            en_xlsx = next((tdp / "en").glob("*.xlsx"))
+            wb_en = load_workbook(en_xlsx, read_only=True)
+            try:
+                counts_en = {sn: max(0, (wb_en[sn].max_row or 1) - 1) for sn in wb_en.sheetnames}
+                rs_notes = [r[20] for r in wb_en["Run Summary"].iter_rows(min_row=2, values_only=True)]
+            finally:
+                wb_en.close()
+            self.assertEqual(verify_excel_workbook(en_xlsx, counts_en, lang="en"), [])
+            self.assertTrue(any("Dual-Compare" in str(n) and "A vs B:" in str(n) for n in rs_notes), rs_notes)
+            self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", str(rs_notes))), f"CJK leaked in EN Excel Run Summary Notes: {rs_notes}")
+
+        # 6. Audit regressions:
+        # 6a. baggage_recheck_required must NEVER suppress unconditional US/double-Schengen/TW transit visas, must be directional on 3-seg legs, and enforce MCT!
+        jfk_cand = {
+            "itinerary_id": "it-jfk-recheck",
+            "purchase_structure": "SINGLE",
+            "legs": [
+                {
+                    "segments": [
+                        {"dep_iata": "PVG", "arr_iata": "JFK", "dep_local": "2027-02-06 12:00", "arr_local": "2027-02-06 14:00", "airline": "MU", "operating_flight_no": "MU587", "baggage_recheck_required": True},
+                        {"dep_iata": "JFK", "arr_iata": "MAD", "dep_local": "2027-02-06 14:55", "arr_local": "2027-02-07 04:00", "airline": "IB", "operating_flight_no": "IB6250"},
+                    ]
+                }
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "4500", "checked_bag_included": True}],
+        }
+        jfk_cfg_none = {**eval_cfg, "baggage": "NONE", "legs": [eval_cfg["legs"][0]]}
+        ev_jfk_none = evaluate_itinerary(jfk_cand, jfk_cfg_none, fx_snap, require_booking_evidence=False)
+        self.assertIn("⚠过境需美国签(JFK)", ev_jfk_none["visa_note"])
+        self.assertIn("⚠中转行李非直挂·若托运需核实过境/入境签(JFK)", ev_jfk_none["visa_note"])
+        self.assertIn("TIGHT_BAGGAGE_RECHECK:JFK:55m", ev_jfk_none["notes"])
+        ev_jfk_bag = evaluate_itinerary(jfk_cand, {**jfk_cfg_none, "baggage": "CHECKED_1PC"}, fx_snap, require_booking_evidence=False)
+        self.assertFalse(ev_jfk_bag["eligible"])
+        self.assertTrue(any("TRANSFER_IMPOSSIBLE_BAG_RECHECK_LEG0:JFK:55m" in r for r in ev_jfk_bag["elimination_reasons"]))
+
+        # Directional check on 3-segment leg (PVG->FRA->MUC->LHR): flagging s1 (MUC) must NOT flag s0 (FRA) AND must preserve double-Schengen!
+        three_seg = {
+            "itinerary_id": "it-3seg-dir",
+            "purchase_structure": "SINGLE",
+            "legs": [
+                {
+                    "segments": [
+                        {"dep_iata": "PVG", "arr_iata": "FRA", "dep_local": "2027-02-06 10:00", "arr_local": "2027-02-06 16:00", "airline": "LH", "operating_flight_no": "LH729"},
+                        {"dep_iata": "FRA", "arr_iata": "MUC", "dep_local": "2027-02-06 19:00", "arr_local": "2027-02-06 20:00", "airline": "LH", "operating_flight_no": "LH116", "baggage_recheck_required": True},
+                        {"dep_iata": "MUC", "arr_iata": "LHR", "dep_local": "2027-02-06 23:00", "arr_local": "2027-02-07 00:05", "airline": "LH", "operating_flight_no": "LH924"},
+                    ]
+                }
+            ],
+            "tickets": [{"seller": "OTA", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "4000"}],
+        }
+        ev_3seg = evaluate_itinerary(three_seg, jfk_cfg_none, fx_snap, require_booking_evidence=False)
+        self.assertIn("⚠双申根中转需申根签(FRA→MUC)", ev_3seg["visa_note"])
+        self.assertIn("⚠中转行李非直挂·若托运需核实过境/入境签(MUC)", ev_3seg["visa_note"])
+        self.assertNotIn("非直挂·若托运需核实过境/入境签(FRA)", ev_3seg["visa_note"])
+
+        # 6b. browser_only respects expand_origin_gateways, open_jaw=False, and explicit >10 named cities; DOH in LCC network; non-inverted RT URLs
+        self.assertTrue(se._is_eu_lcc_reachable("DOH"))
+        plan_a_exp = se.build_browser_only_plan(
+            origins="PVG", destinations="MAD,BCN,LHR,CDG,FRA,AMS,FCO,MXP,PRG,VIE,BUD",
+            departure_date="2027-02-06", return_date="2027-02-12", open_jaw=False, expand_origin_gateways_opt=True,
+        )
+        self.assertTrue(plan_a_exp["query"]["origin_gateways_expanded"])
+        self.assertIn("HKG", plan_a_exp["query"]["origins"])
+        self.assertFalse(plan_a_exp["query"]["open_jaw"])
+        self.assertEqual(plan_a_exp["stage2_deep_dive"]["target_hub_count"], 11, "Explicitly named 11 cities must NOT be truncated!")
+        plan_a_preexp = se.build_browser_only_plan(
+            origins=["PVG", "SHA"], destinations=se.expand_airport_spec("EUROPE"),
+            departure_date="2027-02-06", return_date="2027-02-12", open_jaw=True,
+        )
+        self.assertEqual(plan_a_preexp["stage2_deep_dive"]["target_hub_count"], 10)
+        self.assertEqual(len(plan_a_preexp["stage2_deep_dive"]["trip_com_focus_hubs"]), 8)
+        bvp_inv = se.build_browser_verification_plan(
+            origins=["PVG"], destinations=["MAD"], departure_date="2027-02-06", return_date="2027-02-08",
+            cabin="ECONOMY", adults=1, currency="CNY", top_itineraries=[],
+            outbound_oneways=[{"segments": [{"dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-09T10:00:00"}]}],
+            inbound_oneways=[],
+        )
+        rt_u = next(u for u in bvp_inv["trip_com_browser_urls"] if u["kind"] == "ROUND_TRIP")
+        self.assertIn("ddate=2027-02-06", rt_u["url"])
+        self.assertIn("rdate=2027-02-08", rt_u["url"])
+
+        # 6c. Passive live-search upstream drift detection (zero extra HTTP calls) + proactive brief notice (ZH & zero-CJK EN)
+        def _fake_drift_http(url: str, *, method: str = "GET", headers=None, data=None, timeout: float = 15.0, want_response_headers: bool = False, follow_redirects: bool = True):
+            if "mcp.kiwi.com" in url:
+                body_str = (data or b"").decode("utf-8", errors="ignore")
+                if '"initialize"' in body_str:
+                    return (200, b'{"jsonrpc":"2.0","id":1,"result":{}}', {"mcp-session-id": "sid-d"})
+                return (200, b'{"jsonrpc":"2.0","id":2,"result":{"isError":true,"content":[{"type":"text","text":"Unknown parameter adults_hold_bags"}]}}', {})
+            if "ryanair.com" in url:
+                return (200, b'{"unexpected_v5_items": []}', {})
+            if "wizzair.com" in url:
+                if f"/{se.WIZZAIR_DEFAULT_VERSION}/" in url:
+                    return (404, b"", {})
+                return (200, b'{"outboundFlights": []}', {})
+            return (404, b"", {})
+
+        prev_wizz_v = se._WIZZ_ACTIVE_VERSION
+        try:
+            se._WIZZ_ACTIVE_VERSION = None
+            with mock.patch.object(se, "_http_request", side_effect=_fake_drift_http):
+                conc_d = se.search_flights_concurrent("STN", "BUD", "2027-02-06", providers="kiwi,ryanair,wizzair")
+            drift_provs = {a["provider"]: a["kind"] for a in conc_d.get("upstream_drift_alerts") or []}
+            self.assertEqual(drift_provs.get("Kiwi"), "SCHEMA_OR_PARAM_ERROR")
+            self.assertEqual(drift_provs.get("Ryanair"), "RESPONSE_SCHEMA_CHANGED")
+            self.assertEqual(drift_provs.get("WizzAir"), "API_VERSION_BUMP")
+            self.assertIn("upstream_drift_notice_zh", conc_d)
+            self.assertIn("upstream_drift_notice_en", conc_d)
+            # Verify brief surfaces proactive notice in both ZH and zero-CJK EN
+            with tempfile.TemporaryDirectory() as td_dr:
+                tdrp = Path(td_dr)
+                import dataclasses, yaml
+                (tdrp / "cfg.yaml").write_text(yaml.safe_dump(eval_cfg, allow_unicode=True), encoding="utf-8")
+                (tdrp / "fx.json").write_text(json.dumps({k: dataclasses.asdict(v) for k, v in fx_snap.items()}, ensure_ascii=False), encoding="utf-8")
+                (tdrp / "in.json").write_text(
+                    json.dumps(
+                        {
+                            "run_utc": now_utc_s,
+                            "upstream_drift_alerts": conc_d["upstream_drift_alerts"],
+                            "itineraries": [cand_recheck],
+                            "coverage": [{"source": "Trip.com", "dep_iata": "SHA", "dest_scope": "EUROPE", "date_cond": "2027-02", "planned": 1, "status": "PRICED"}],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                br_dr_zh = subprocess.check_output(
+                    [sys.executable, "-B", "-X", "utf8", str(cli_path), "query", "--config", str(tdrp / "cfg.yaml"), "--input", str(tdrp / "in.json"), "--offline-fx", str(tdrp / "fx.json"), "--allow-missing-evidence", "--lang", "zh"],
+                    text=True, encoding="utf-8",
+                )
+                self.assertIn("上游接口变动提醒", br_dr_zh)
+                self.assertIn("请确认是否需要为您核查并更新适配", br_dr_zh)
+                br_dr_en = subprocess.check_output(
+                    [sys.executable, "-B", "-X", "utf8", str(cli_path), "query", "--config", str(tdrp / "cfg.yaml"), "--input", str(tdrp / "in.json"), "--offline-fx", str(tdrp / "fx.json"), "--allow-missing-evidence", "--lang", "en"],
+                    text=True, encoding="utf-8",
+                )
+                self.assertIn("Upstream API Notice", br_dr_en)
+                self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", br_dr_en)), f"CJK leaked in EN upstream drift brief: {br_dr_en}")
+        finally:
+            se._WIZZ_ACTIVE_VERSION = prev_wizz_v
+
+    def test_v1_rev15_39hub_radar_metro_merge_dynamic_topk_date_window_and_full_archive(self) -> None:
+        """Verify 39-city EUROPE preset, 3-call Region Wide-Radar, outbound-separate/inbound-merged metro handling,
+        dynamic Top-K RT pairing, exact multi-day date windows + --per-day, and Full Search Archive SQLite/Excel (ZH & EN)."""
+        from unittest import mock
+        from openpyxl import load_workbook
+        import copy
+        import dataclasses
+        import re
+        import yaml
+
+        import search_engine as se
+        from excel_exporter import CORE_SHEETS, CORE_SHEETS_EN
+        from fx_engine import FxRate, cny_identity_rate
+        from time_gate import load_airports
+
+        # 1. 39-city EUROPE preset + 16-city EUROPE_CORE alias (all in airports.min.json, zero dupes)
+        ap_db = load_airports()
+        eu39 = se.REGION_PRESETS["EUROPE"]
+        self.assertEqual(len(eu39), 39)
+        self.assertEqual(len(set(eu39)), 39)
+        for req_code in ("MAD", "ORY", "GVA", "LTN", "HEL", "BRU", "BEG", "OTP", "SAW", "STN", "BGY", "EDI"):
+            self.assertIn(req_code, eu39)
+        for c in eu39:
+            self.assertIn(c, ap_db, f"EUROPE airport {c} missing from airports.min.json!")
+        self.assertEqual(len(se.REGION_PRESETS["EUROPE_CORE"]), 16)
+
+        # 2. Exact multi-day date window resolver: per_day=True DEFAULT (every day queried individually with flex=0),
+        #    plus explicit per_day=False opt-out merged mode with strict spillover filtering!
+        w2_default = se._resolve_date_window("2027-02-05", "2027-02-06")
+        self.assertEqual(w2_default["query_slices"], [("2027-02-05", 0), ("2027-02-06", 0)])
+        self.assertEqual(w2_default["allowed_dates"], {"2027-02-05", "2027-02-06"})
+        self.assertTrue(w2_default["strict_filter"])
+        w3_default = se._resolve_date_window("2027-02-05", "2027-02-07")
+        self.assertEqual(w3_default["query_slices"], [("2027-02-05", 0), ("2027-02-06", 0), ("2027-02-07", 0)])
+        self.assertEqual(w3_default["allowed_dates"], {"2027-02-05", "2027-02-06", "2027-02-07"})
+        w2_merged = se._resolve_date_window("2027-02-05", "2027-02-06", per_day=False)
+        self.assertEqual(w2_merged["query_slices"], [("2027-02-05", 1)])
+        self.assertTrue(w2_merged["strict_filter"])
+        w3_merged = se._resolve_date_window("2027-02-05", "2027-02-07", per_day=False)
+        self.assertEqual(w3_merged["query_slices"], [("2027-02-06", 1)])
+
+        # 3. Mocked 39-city sweep: verify unmerged outbound PVG/SHA, smart-merged inbound Shanghai,
+        #    3-call Region Wide-Radar dark-horse discovery (KRK), dynamic Top-K picking ORY (#37) + KRK,
+        #    spillover-date pruning (2027-02-04 dropped) + cutoff-missed return preserved in raw_search_records!
+        kiwi_calls: list[tuple[str, str, str, str | None, int, int]] = []
+
+        def _mk_it(fno: str, d_ap: str, a_ap: str, d_loc: str, a_loc: str, price: str, ret_seg: dict | None = None) -> dict:
+            legs = [{"leg_id": "out", "segments": [{"operating_flight_no": fno, "dep_iata": d_ap, "arr_iata": a_ap, "dep_local": d_loc, "arr_local": a_loc}]}]
+            if ret_seg:
+                legs.append({"leg_id": "ret", "segments": [ret_seg]})
+            return {
+                "itinerary_id": f"mk-{fno.lower()}",
+                "provider": "Kiwi",
+                "purchase_structure": "SINGLE",
+                "legs": legs,
+                "tickets": [{"seller": "Kiwi.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": price, "booking_url": f"https://www.kiwi.com/test/{fno}"}],
+            }
+
+        def _fake_kiwi(origin, destination, departure_date, *, return_date=None, departure_flex_days=0, return_flex_days=0, **kw):
+            kiwi_calls.append((origin, destination, departure_date, return_date, departure_flex_days, return_flex_days))
+            its: list[dict] = []
+            if origin == "Shanghai" and destination == "Europe" and not return_date:
+                # Radar outbound finds dark-horse KRK + one non-Shanghai HGH leak (must be filtered!) + one spillover 02-04 (must be filtered!)
+                its = [
+                    _mk_it("LO901", "PVG", "KRK", "2027-02-05T10:00:00", "2027-02-05T18:00:00", "2100"),
+                    _mk_it("CA999", "HGH", "MAD", "2027-02-05T10:00:00", "2027-02-05T18:00:00", "1500"),
+                    _mk_it("MU404", "PVG", "MAD", "2027-02-04T10:00:00", "2027-02-04T18:00:00", "1200"),
+                ]
+            elif origin == "Europe" and destination == "Shanghai" and not return_date:
+                its = [_mk_it("LO902", "KRK", "PVG", "2027-02-12T10:00:00", "2027-02-13T06:30:00", "2200")]
+            elif origin == "Shanghai" and destination == "Europe" and return_date:
+                its = [
+                    _mk_it(
+                        "AF111", "PVG", "ORY", "2027-02-05T11:00:00", "2027-02-05T18:00:00", "4300",
+                        ret_seg={"operating_flight_no": "AF112", "dep_iata": "ORY", "arr_iata": "PVG", "dep_local": "2027-02-12T12:00:00", "arr_local": "2027-02-13T07:00:00"},
+                    )
+                ]
+            elif origin == "SHA" and destination == "MAD" and not return_date:
+                # Hongqiao-only bargain (must survive because outbound NEVER merges PVG+SHA!)
+                its = [_mk_it("CX327", "SHA", "MAD", "2027-02-06T09:00:00", "2027-02-06T22:00:00", "2472")]
+            elif origin == "PVG" and destination == "ORY" and not return_date:
+                # Position #37 in EUROPE list — super cheap so Dynamic Top-K MUST select ORY!
+                its = [_mk_it("MU553", "PVG", "ORY", "2027-02-05T12:00:00", "2027-02-05T19:00:00", "2050")]
+            elif origin == "ORY" and destination == "Shanghai" and not return_date:
+                its = [
+                    _mk_it("MU554", "ORY", "SHA", "2027-02-12T11:00:00", "2027-02-13T07:00:00", "2150"),
+                    # Late return landing 02-14 11:00 (> 09:00 cutoff): pruned from candidates, KEPT in raw_search_records!
+                    _mk_it("MU556", "ORY", "PVG", "2027-02-12T22:00:00", "2027-02-14T11:00:00", "1900"),
+                ]
+            elif return_date and destination in ("ORY", "KRK"):
+                rt_o = "PVG" if origin == "Shanghai" else origin
+                its = [
+                    _mk_it(
+                        f"RT{destination}", rt_o, destination, "2027-02-05T13:00:00", "2027-02-05T20:00:00", "4250",
+                        ret_seg={"operating_flight_no": f"RB{destination}", "dep_iata": destination, "arr_iata": rt_o, "dep_local": "2027-02-12T10:00:00", "arr_local": "2027-02-13T06:00:00"},
+                    )
+                ]
+            return {"provider": "Kiwi", "status": "PRICED" if its else "NO_FARE", "itineraries": its, "manual_url": "https://www.kiwi.com/test"}
+
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "sid-39")), \
+             mock.patch.object(se, "search_kiwi_direct", side_effect=_fake_kiwi):
+            res39 = se.search_multi_airport(
+                "PVG,SHA", "EUROPE", "2027-02-05",
+                departure_date_end="2027-02-06",
+                return_date="2027-02-11",
+                return_date_end="2027-02-12",
+                open_jaw=True, include_roundtrip=True, max_roundtrip_hubs=2,
+                arrive_before_local="2027-02-14T09:00:00", arrive_before_tz="Asia/Shanghai",
+                providers="kiwi", max_concurrency=4,
+            )
+
+        # Verify per_day=True DEFAULT: every expected date in dep (05,06) & ret (11,12) was queried individually with flex=0!
+        self.assertTrue(res39["query"]["per_day"], "per_day must default to True!")
+        out_dep_dates_queried = {(c[2], c[4]) for c in kiwi_calls if c[3] is None and c[1] in eu39}
+        self.assertEqual(out_dep_dates_queried, {("2027-02-05", 0), ("2027-02-06", 0)})
+        in_ret_dates_queried = {(c[2], c[4]) for c in kiwi_calls if c[3] is None and c[0] in eu39}
+        self.assertEqual(in_ret_dates_queried, {("2027-02-11", 0), ("2027-02-12", 0)})
+        # Verify outbound kept PVG & SHA separate, inbound merged to Shanghai!
+        out_origs = {c[0] for c in kiwi_calls if c[3] is None and c[1] in eu39}
+        self.assertEqual(out_origs, {"PVG", "SHA"}, "Outbound MUST keep PVG and SHA separate!")
+        in_dests = {c[1] for c in kiwi_calls if c[3] is None and c[0] in eu39}
+        self.assertEqual(in_dests, {"Shanghai"}, "Inbound >=15 hubs MUST merge PVG+SHA to Shanghai!")
+        self.assertTrue(res39["query"]["merge_city_inbound_applied"])
+        self.assertTrue(res39["query"]["region_radar_enabled"])
+        # Radar caught dark-horse KRK; Dynamic Top-2 picked ORY (#37) & KRK (NOT static MAD/BCN)!
+        self.assertIn("KRK", res39["query"]["radar_dark_horse_hubs"])
+        self.assertEqual(set(res39["query"]["dynamic_roundtrip_hubs"]), {"ORY", "KRK"})
+        # Hongqiao-only CX327 survived; HGH leak & 2027-02-04 spillover were pruned!
+        arch = res39["raw_search_records"]
+        arch_fnos = {r["flight_nos"] for r in arch}
+        self.assertIn("CX327", arch_fnos)
+        self.assertIn("LO901", arch_fnos)
+        self.assertNotIn("CA999", arch_fnos, "Non-PVG/SHA HGH radar leak must be filtered!")
+        self.assertNotIn("MU404", arch_fnos, "Out-of-window spillover 2027-02-04 must be filtered!")
+        # Cutoff-missed MU556 preserved in raw_search_records with CUTOFF_PRUNED status, excluded from inbound_oneways!
+        mu556 = next((r for r in arch if r["flight_nos"] == "MU556"), None)
+        self.assertIsNotNone(mu556)
+        self.assertIn("CUTOFF_PRUNED", mu556["status_note"])
+        self.assertFalse(any(s.get("operating_flight_no") == "MU556" for iw in res39["inbound_oneways"] for s in iw["segments"]))
+        # Browser plan carries multi-day window, Date Grid & Branch-and-Bound Valid-vs-Valid fallback rule!
+        bvp = res39["browser_verification_plan"]
+        self.assertEqual(bvp["departure_window"], "2027-02-05..2027-02-06")
+        self.assertEqual(bvp["return_window"], "2027-02-11..2027-02-12")
+        self.assertIn("Date Grid", bvp["multi_day_strategy"])
+        self.assertIn("H(other) < V_best", bvp["multi_day_strategy"])
+        fb_b = bvp["multi_day_fallback_rule"]
+        self.assertEqual(fb_b["rule"], "BRANCH_AND_BOUND_VALID_VS_VALID")
+        self.assertTrue(fb_b["per_day_keyless_active"])
+        self.assertEqual(fb_b["departure_dates"], ["2027-02-05", "2027-02-06"])
+        self.assertEqual(fb_b["return_dates"], ["2027-02-11", "2027-02-12"])
+        # Verify zero duplicate coverage unit_keys even when Phase 2 runs winning exact RT + merged RT fallback!
+        cov_keys_39 = [c["unit_key"] for c in res39["coverage"]]
+        self.assertEqual(len(cov_keys_39), len(set(cov_keys_39)), "Duplicate coverage unit_keys in 39-hub multi-day sweep!")
+        plan_a_md = se.build_browser_only_plan(
+            origins="PVG,SHA", destinations="EUROPE",
+            departure_date="2027-02-05", departure_date_end="2027-02-07",
+            return_date="2027-02-11", return_date_end="2027-02-13",
+        )
+        self.assertEqual(plan_a_md["query"]["departure_window"], "2027-02-05..2027-02-07")
+        self.assertIn("Date Grid", plan_a_md["multi_day_strategy"])
+        self.assertEqual(plan_a_md["multi_day_fallback_rule"]["rule"], "BRANCH_AND_BOUND_VALID_VS_VALID")
+        self.assertNotIn("per_day_keyless_default", plan_a_md["multi_day_fallback_rule"])
+        self.assertEqual(plan_a_md["multi_day_fallback_rule"]["departure_dates"], ["2027-02-05", "2027-02-06", "2027-02-07"])
+        self.assertEqual(plan_a_md["multi_day_fallback_rule"]["return_dates"], ["2027-02-11", "2027-02-12", "2027-02-13"])
+        # Verify --flex-days also emits multi_day_fallback_rule on Rule A browser_only plan!
+        plan_a_fl = se.build_browser_only_plan(
+            origins="PVG", destinations="MAD", departure_date="2027-02-06", departure_flex_days=1,
+        )
+        self.assertEqual(plan_a_fl["multi_day_fallback_rule"]["departure_dates"], ["2027-02-05", "2027-02-06", "2027-02-07"])
+
+        # 3b. Kiwi shared 429 circuit-breaker stops hammering immediately after 3 consecutive blocks!
+        cb_calls = {"n": 0}
+        def _fake_kiwi_429(*a, **kw):
+            cb_calls["n"] += 1
+            return {"provider": "Kiwi", "status": "BLOCKED_BY_CAPTCHA", "itineraries": [], "manual_url": "https://www.kiwi.com/test", "error": "Kiwi MCP HTTP 429"}
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(429, "")), \
+             mock.patch.object(se, "search_kiwi_direct", side_effect=_fake_kiwi_429):
+            res_cb = se.search_multi_airport("PVG", "EUROPE", "2027-02-06", providers="kiwi", max_concurrency=2)
+        self.assertTrue(res_cb["concurrency"]["kiwi_circuit_broken"])
+        self.assertLessEqual(cb_calls["n"], 5, f"Kiwi 429 circuit breaker leaked calls: {cb_calls['n']}")
+
+        # 4. End-to-end query -> SQLite search_archive -> bilingual Excel (ZH & EN) Full Search Archive verification!
+        self.assertIn("全量检索底表", CORE_SHEETS)
+        self.assertIn("Full Search Archive", CORE_SHEETS_EN)
+        with tempfile.TemporaryDirectory() as td_arch:
+            root = Path(td_arch)
+            cli_path = SCRIPTS_DIR / "flight_cli.py"
+            cfg_arch = copy.deepcopy(_sample_config())
+            cfg_arch["task_key"] = "rev15-archive-test"
+            cfg_arch["route_label"] = "PVG_Europe"
+            cfg_arch["legs"] = [
+                {
+                    "leg_id": "out", "origin": "PVG/SHA", "destination": "EUROPE",
+                    "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-07T23:59:59", "tz": "Asia/Shanghai", "include_start": True, "include_end": True}],
+                    "arrival_window": None,
+                },
+                {
+                    "leg_id": "ret", "origin": "EUROPE", "destination": "PVG/SHA",
+                    "departure_windows": [{"start": "2027-02-11T00:00:00", "end": "2027-02-13T23:59:59", "tz": "LOCAL", "include_start": True, "include_end": True}],
+                    "arrival_window": {"start": None, "end": "2027-02-14T09:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False},
+                },
+            ]
+            (root / "cfg.yaml").write_text(yaml.safe_dump(cfg_arch, allow_unicode=True), encoding="utf-8")
+            fx_arch = {
+                "EUR": dataclasses.asdict(FxRate("EUR", "7.80", "TEST", "https://example.test", "1", "DIRECT", "2026-12-22", "2026-12-22", "2026-12-22T00:00:00Z", "DIRECT", "7.80")),
+            }
+            (root / "fx.json").write_text(json.dumps(fx_arch, ensure_ascii=False), encoding="utf-8")
+            (root / "in.json").write_text(json.dumps(res39, ensure_ascii=False), encoding="utf-8")
+            ex_zh_dir = root / "ex_zh"
+            ex_en_dir = root / "ex_en"
+            subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "query", "--config", str(root / "cfg.yaml"), "--input", str(root / "in.json"), "--offline-fx", str(root / "fx.json"), "--allow-missing-evidence", "--export-excel-dir", str(ex_zh_dir), "--lang", "zh"],
+                check=True, capture_output=True, text=True, encoding="utf-8",
+            )
+            subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "query", "--config", str(root / "cfg.yaml"), "--input", str(root / "in.json"), "--offline-fx", str(root / "fx.json"), "--allow-missing-evidence", "--export-excel-dir", str(ex_en_dir), "--lang", "en"],
+                check=True, capture_output=True, text=True, encoding="utf-8",
+            )
+            zh_xlsx = next(ex_zh_dir.glob("*.xlsx"))
+            en_xlsx = next(ex_en_dir.glob("*.xlsx"))
+            wb_z = load_workbook(zh_xlsx, read_only=True)
+            try:
+                self.assertEqual(wb_z.sheetnames[0], "精选方案速览")
+                self.assertEqual(wb_z.sheetnames[2], "全量检索底表")
+                ws_z = wb_z["全量检索底表"]
+                z_rows = list(ws_z.iter_rows(values_only=True))
+                self.assertGreaterEqual(len(z_rows), 7, "Full Search Archive must retain all raw one-ways, radar, cutoff-pruned & composed rows!")
+                all_z_text = "\n".join(str(c) for r in z_rows for c in r if c is not None)
+                self.assertIn("CX327", all_z_text)
+                self.assertIn("MU556", all_z_text)
+                self.assertIn("超最晚抵达截止", all_z_text)
+                # Audit regression #1 & #3: 2-leg evaluated rows MUST contain [返程] return leg (ZH) and NEVER leak '终点落地' in layovers (col 13)!
+                eval_z_rows = [r for r in z_rows[1:] if r[21] and str(r[21]).startswith("入榜")]
+                self.assertTrue(eval_z_rows, "Expected ranked evaluated rows in Full Search Archive")
+                self.assertTrue(any("[返程]" in str(r[14] or "") for r in eval_z_rows), f"Missing [返程] return leg in schedule_detail: {[r[14] for r in eval_z_rows[:2]]}")
+                for r in z_rows[1:]:
+                    self.assertNotIn("终点落地", str(r[13] or ""), f"Layover leaked 终点落地: {r[13]}")
+            finally:
+                wb_z.close()
+            wb_e = load_workbook(en_xlsx, read_only=True)
+            try:
+                self.assertEqual(wb_e.sheetnames[2], "Full Search Archive")
+                ws_e = wb_e["Full Search Archive"]
+                e_rows = list(ws_e.iter_rows(values_only=True))
+                self.assertEqual(len(e_rows), len(z_rows))
+                all_e_text = "\n".join(str(c) for r in e_rows for c in r if c is not None)
+                self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", all_e_text)), f"CJK leaked into EN Full Search Archive: {all_e_text[:300]}")
+                eval_e_rows = [r for r in e_rows[1:] if r[21] and str(r[21]).startswith("RANKED_TOP")]
+                self.assertTrue(any("[L2]" in str(r[14] or "") for r in eval_e_rows), f"Missing [L2] return leg in EN schedule_detail: {[r[14] for r in eval_e_rows[:2]]}")
+                for r in e_rows[1:]:
+                    self.assertNotIn("Final arrival", str(r[13] or ""), f"Layover leaked Final arrival: {r[13]}")
+            finally:
+                wb_e.close()
+
+        # 5. Rev15 audit regression guards:
+        # (a) Non-open-jaw RT must NOT enqueue 1-way RADAR_OUTBOUND; (b) SCHENGEN radar filters non-Schengen LHR/IST;
+        # (c) --per-day emits unique coverage unit_keys; (d) Wizz Air multi-day window & Ryanair clamped window;
+        # (e) localize_structure_text leaves zero CJK on baggage strings!
+        from ranking_engine import localize_structure_text
+        for zh_bag in ("不含免费托运(仅手提)", "含1件23kg免费托运", "单独票1/2(去程联程·2段): 含1件23kg免费托运"):
+            en_bag = localize_structure_text(zh_bag, "en")
+            self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", en_bag)), f"CJK leak in localize_structure_text({zh_bag!r}) -> {en_bag!r}")
+
+        rt_calls: list[tuple] = []
+        def _fake_kiwi_rt_scope(origin, destination, departure_date, *, return_date=None, **kw):
+            rt_calls.append((origin, destination, departure_date, return_date))
+            if origin in ("PVG", "Shanghai") and destination == "Europe" and return_date:
+                return {
+                    "provider": "Kiwi", "status": "PRICED", "manual_url": "https://www.kiwi.com/test",
+                    "itineraries": [
+                        _mk_it("BA99", "PVG", "LHR", "2027-02-05T10:00:00", "2027-02-05T16:00:00", "3200",
+                               ret_seg={"operating_flight_no": "BA98", "dep_iata": "LHR", "arr_iata": "PVG", "dep_local": "2027-02-12T10:00:00", "arr_local": "2027-02-13T06:00:00"}),
+                        _mk_it("IB99", "PVG", "MAD", "2027-02-05T10:00:00", "2027-02-05T16:00:00", "4100",
+                               ret_seg={"operating_flight_no": "IB98", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T10:00:00", "arr_local": "2027-02-13T06:00:00"}),
+                    ],
+                }
+            return {"provider": "Kiwi", "status": "NO_FARE", "itineraries": [], "manual_url": "https://www.kiwi.com/test"}
+
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "sid-rt")), \
+             mock.patch.object(se, "search_kiwi_direct", side_effect=_fake_kiwi_rt_scope):
+            res_rt_sch = se.search_multi_airport(
+                "PVG", "MAD,BCN,MXP,FCO,CDG,AMS,FRA,PRG", "2027-02-05",
+                departure_date_end="2027-02-06", return_date="2027-02-12", per_day=True,
+                open_jaw=False, providers="kiwi", max_concurrency=4,
+            )
+        self.assertFalse(any(c[1] == "Europe" and c[3] is None for c in rt_calls), "Non-open-jaw RT must NOT enqueue 1-way RADAR_OUTBOUND!")
+        rt_dests_found = {it["legs"][0]["segments"][-1]["arr_iata"] for it in res_rt_sch["itineraries"]}
+        self.assertNotIn("LHR", rt_dests_found, "Named/Schengen radar must filter out-of-scope LHR!")
+        self.assertIn("MAD", rt_dests_found)
+        cov_keys = [c["unit_key"] for c in res_rt_sch["coverage"]]
+        self.assertEqual(len(cov_keys), len(set(cov_keys)), f"Duplicate coverage unit_keys under --per-day: {cov_keys}")
+
+        wz_its, _ = se.parse_wizzair_timetable(
+            {
+                "outboundFlights": [
+                    {"departureStation": "BUD", "arrivalStation": "LTN", "departureDates": ["2027-02-05T07:00:00"], "price": {"amount": 35, "currencyCode": "EUR"}},
+                    {"departureStation": "BUD", "arrivalStation": "LTN", "departureDates": ["2027-02-06T07:00:00"], "price": {"amount": 29, "currencyCode": "EUR"}},
+                    {"departureStation": "BUD", "arrivalStation": "LTN", "departureDates": ["2027-02-04T07:00:00"], "price": {"amount": 19, "currencyCode": "EUR"}},
+                ],
+                "returnFlights": [],
+            },
+            allowed_dates={"2027-02-05", "2027-02-06"},
+        )
+        self.assertEqual([it["legs"][0]["segments"][0]["dep_local"][:10] for it in wz_its], ["2027-02-06", "2027-02-05"])
+
+
+if __name__ == "__main__":
+    unittest.main()

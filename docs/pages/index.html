@@ -1,0 +1,243 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Flight Monitor — Live Interactive Demo | 极速比价交互看板在线体验</title>
+  <style>
+    :root {
+      --bg: #f6f8fc;
+      --surface: #ffffff;
+      --ink: #0f172a;
+      --muted: #475569;
+      --line: #e2e8f0;
+      --accent: #0f766e;
+      --accent-dark: #115e59;
+      --accent-soft: #ccfbf1;
+      --blue: #1d4ed8;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    header {
+      background: linear-gradient(135deg, #0f172a 0%, #134e4a 100%);
+      color: #f8fafc;
+      padding: 20px 24px;
+      border-bottom: 1px solid rgba(255,255,255,0.12);
+    }
+    .header-inner {
+      max-width: 1360px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand h1 {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .brand p {
+      margin: 4px 0 0;
+      font-size: 13px;
+      color: #cbd5e1;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+    .tab-group {
+      display: inline-flex;
+      background: rgba(255,255,255,0.12);
+      border-radius: 10px;
+      padding: 3px;
+      gap: 4px;
+    }
+    .tab-btn {
+      border: 0;
+      background: transparent;
+      color: #e2e8f0;
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, color 0.15s ease;
+    }
+    .tab-btn.active {
+      background: #ffffff;
+      color: #0f172a;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 8px 13px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 600;
+      text-decoration: none;
+      border: 1px solid rgba(255,255,255,0.22);
+      color: #ffffff;
+      background: rgba(255,255,255,0.08);
+      transition: background 0.15s ease;
+    }
+    .btn:hover { background: rgba(255,255,255,0.18); }
+    .btn.primary {
+      background: #14b8a6;
+      border-color: #14b8a6;
+      color: #042f2e;
+    }
+    .btn.primary:hover { background: #2dd4bf; }
+    .strip {
+      max-width: 1360px;
+      margin: 14px auto 0;
+      padding: 0 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; }
+    .badge {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 999px;
+      padding: 4px 11px;
+      font-size: 12px;
+      font-weight: 600;
+      color: #0f172a;
+    }
+    .quick-cmd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: #0f172a;
+      color: #5eead4;
+      padding: 6px 12px;
+      border-radius: 8px;
+      user-select: all;
+    }
+    main {
+      max-width: 1360px;
+      margin: 12px auto 24px;
+      padding: 0 20px;
+    }
+    .frame-shell {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      overflow: hidden;
+      box-shadow: 0 10px 30px rgba(15, 23, 42, 0.08);
+    }
+    iframe {
+      width: 100%;
+      height: calc(100vh - 190px);
+      min-height: 760px;
+      border: 0;
+      display: block;
+      background: #ffffff;
+    }
+    footer {
+      max-width: 1360px;
+      margin: 0 auto 28px;
+      padding: 0 20px;
+      font-size: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    footer a { color: var(--accent); text-decoration: none; font-weight: 600; }
+    footer a:hover { text-decoration: underline; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <h1>Flight Monitor — Interactive Offline Deal Dashboard Demo</h1>
+        <p>Zero API Keys · Open-Jaw &amp; Smart DIY3 · 199-Country Visa Alerts · 54-Airline Baggage Estimates · Verified Excel + ICS</p>
+      </div>
+      <div class="controls">
+        <div class="tab-group" role="tablist" aria-label="Language switcher">
+          <button id="btn-en" class="tab-btn active" type="button" onclick="switchLang('en')">English Demo</button>
+          <button id="btn-zh" class="tab-btn" type="button" onclick="switchLang('zh')">简体中文演示</button>
+        </div>
+        <a id="open-full" class="btn" href="examples/sample-flight-deals-en.html" target="_blank" rel="noopener">Open Fullscreen ↗</a>
+        <a id="dl-xlsx" class="btn" href="examples/sample-flight-deals-en.xlsx" download>Download Sample .xlsx</a>
+        <a class="btn primary" href="https://github.com/suirinx/flight-monitor" target="_blank" rel="noopener">GitHub Repo ★</a>
+      </div>
+    </div>
+  </header>
+
+  <div class="strip">
+    <div class="badges">
+      <span class="badge">Zero API Keys</span>
+      <span class="badge">Zero CDN / Works 100% Offline</span>
+      <span class="badge">Main TOP10 + Specialty TOP5</span>
+      <span class="badge">Strictly Read-Only · Never Books or Pays</span>
+    </div>
+    <code class="quick-cmd">uvx --from git+https://github.com/suirinx/flight-monitor.git flight-monitor doctor</code>
+  </div>
+
+  <main>
+    <div class="frame-shell">
+      <iframe id="demo-frame" title="Flight Monitor Interactive Dashboard" src="examples/sample-flight-deals-en.html"></iframe>
+    </div>
+  </main>
+
+  <footer>
+    <span>Generated deterministically from SQLite by <strong>Flight Monitor</strong> — no external JS/CSS trackers.</span>
+    <span>
+      <a href="examples/sample-flight-deals-en.html">EN HTML</a> ·
+      <a href="examples/sample-flight-deals-zh.html">中文 HTML</a> ·
+      <a href="examples/sample-flight-deals-en.xlsx">EN Excel</a> ·
+      <a href="examples/sample-flight-deals-zh.xlsx">中文 Excel</a> ·
+      <a href="https://github.com/suirinx/flight-monitor/blob/main/README.md">Docs (EN)</a> ·
+      <a href="https://github.com/suirinx/flight-monitor/blob/main/README.zh-CN.md">中文文档</a>
+    </span>
+  </footer>
+
+  <script>
+    function switchLang(lang) {
+      var isZh = lang === "zh";
+      var htmlUrl = isZh ? "examples/sample-flight-deals-zh.html" : "examples/sample-flight-deals-en.html";
+      var xlsxUrl = isZh ? "examples/sample-flight-deals-zh.xlsx" : "examples/sample-flight-deals-en.xlsx";
+      document.getElementById("demo-frame").src = htmlUrl;
+      document.getElementById("open-full").href = htmlUrl;
+      document.getElementById("open-full").textContent = isZh ? "新窗口全屏打开 ↗" : "Open Fullscreen ↗";
+      document.getElementById("dl-xlsx").href = xlsxUrl;
+      document.getElementById("dl-xlsx").textContent = isZh ? "下载示例 Excel (.xlsx)" : "Download Sample .xlsx";
+      document.getElementById("btn-en").classList.toggle("active", !isZh);
+      document.getElementById("btn-zh").classList.toggle("active", isZh);
+      try {
+        var url = new URL(window.location.href);
+        url.searchParams.set("lang", isZh ? "zh" : "en");
+        window.history.replaceState({}, "", url.toString());
+      } catch (e) {}
+    }
+    (function init() {
+      try {
+        var p = new URLSearchParams(window.location.search).get("lang");
+        if (p && p.toLowerCase().startsWith("zh")) {
+          switchLang("zh");
+        }
+      } catch (e) {}
+    })();
+  </script>
+</body>
+</html>

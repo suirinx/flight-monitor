@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.13"
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Sync dependencies & verify lockfile
+        run: |
+          uv lock --check
+          uv sync --frozen
+
+      - name: Run CLI & packaged console-script doctor self-check
+        run: |
+          uv run python -B -X utf8 .agents/skills/flight-monitor/scripts/flight_cli.py doctor
+          uv run flight-monitor doctor
+
+      - name: Verify sdist & wheel build (uvx-ready packaging)
+        run: uv build --out-dir "${{ runner.temp }}/dist"
+
+      - name: Smoke-test POSIX launcher (Ubuntu)
+        if: runner.os == 'Linux'
+        run: ./fcli.sh doctor
+
+      - name: Smoke-test PowerShell launcher (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\fcli.ps1 doctor
+
+      - name: Run unit & end-to-end test suite
+        run: uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/tests -p "test_*.py" -v

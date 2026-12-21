@@ -1,0 +1,148 @@
+name: Live Provider Canary
+
+on:
+  schedule:
+    # Weekly Monday 06:00 UTC lightweight read-only health smoke probe (does NOT run upstream drift checks automatically)
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      check_upstream_drift:
+        description: "Opt-in: also check Kiwi MCP schema, Wizz Air version & OSS reference repos for drift (read-only notification only)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.13"
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      - name: Read-only live probe (Kiwi / Ryanair / Wizz Air)
+        run: |
+          uv run python -B -X utf8 -c "
+          from datetime import date, timedelta
+          import json, subprocess, sys
+
+          depart = (date.today() + timedelta(days=45)).isoformat()
+          end = (date.today() + timedelta(days=52)).isoformat()
+
+          # 1. Ryanair + Kiwi fast search smoke test (strictly read-only, zero bypass)
+          p1 = subprocess.run(
+              [sys.executable, '-B', '-X', 'utf8', '.agents/skills/flight-monitor/scripts/flight_cli.py',
+               'search', '--from', 'STN', '--to', 'BCN', '--depart', depart, '--providers', 'ryanair,kiwi'],
+              capture_output=True, text=True, check=True,
+          )
+          d1 = json.loads(p1.stdout)
+          st1 = {s['provider']: s['status'] for s in d1.get('provider_statuses', [])}
+          print('Search canary statuses:', st1, 'itineraries:', d1.get('itineraries_count'))
+          assert any(v in ('PRICED', 'NO_FARE') for v in st1.values()), f'All search providers failed: {st1}'
+
+          # 2. Wizz Air timetable calendar smoke test
+          p2 = subprocess.run(
+              [sys.executable, '-B', '-X', 'utf8', '.agents/skills/flight-monitor/scripts/flight_cli.py',
+               'calendar', '--from', 'BUD', '--to', 'LTN', '--start', depart, '--end', end, '--providers', 'wizzair'],
+              capture_output=True, text=True, check=True,
+          )
+          d2 = json.loads(p2.stdout)
+          st2 = {s['provider']: s['status'] for s in d2.get('provider_statuses', [])}
+          print('Calendar canary statuses:', st2, 'days:', d2.get('calendar_days_count'))
+          assert st2.get('WizzAir') in ('PRICED', 'NO_FARE', 'BLOCKED_BY_CAPTCHA'), f'Unexpected WizzAir status: {st2}'
+          "
+
+      - name: Opt-in upstream API & OSS drift check (manual trigger only)
+        if: github.event_name == 'workflow_dispatch' && inputs.check_upstream_drift == true
+        id: watch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          uv run python -B -X utf8 -c "
+          import json, os, pathlib, subprocess, sys
+          p3 = subprocess.run(
+              [sys.executable, '-B', '-X', 'utf8', '.agents/skills/flight-monitor/scripts/flight_cli.py',
+               'watch-upstream', '--check-github'],
+              capture_output=True, text=True, check=True,
+          )
+          report = json.loads(p3.stdout)
+          out_report = pathlib.Path(os.environ.get('RUNNER_TEMP', '/tmp')) / 'upstream_watch.json'
+          out_report.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding='utf-8')
+          print('Upstream drift changed:', report.get('upstream_changed'), 'drifts:', len(report.get('drifts') or []))
+          gh_out = os.environ.get('GITHUB_OUTPUT')
+          if gh_out:
+              with open(gh_out, 'a', encoding='utf-8') as fh:
+                  fh.write(f'changed={str(bool(report.get(\"upstream_changed\"))).lower()}\n')
+                  fh.write(f'report_path={out_report}\n')
+          "
+
+      - name: Notify maintainer via GitHub Issue when opt-in drift check finds changes
+        if: steps.watch.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPORT_PATH: ${{ steps.watch.outputs.report_path }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib, subprocess
+
+          report = json.loads(pathlib.Path(os.environ["REPORT_PATH"]).read_text(encoding="utf-8"))
+          drifts = report.get("drifts") or []
+          if not drifts:
+              raise SystemExit(0)
+
+          subprocess.run(
+              ["gh", "label", "create", "upstream-drift", "--color", "D97706",
+               "--description", "Read-only upstream flight API / OSS reference drift alert (awaits human confirmation)"],
+              check=False,
+          )
+
+          lines = [
+              "## 🔔 Upstream Flight Provider / Reference Project Drift Detected",
+              "",
+              f"- **Checked at (UTC)**: `{report.get('checked_at_utc')}`",
+              f"- **Action policy**: **Read-only notification only** — no code or baseline has been modified. Please review and confirm before updating `search_engine.py` / `assets/upstream_baseline.json`.",
+              "",
+              "### Detected Drifts",
+          ]
+          for ch in drifts:
+              lines.append(f"- **[{ch.get('severity')}] `{ch.get('component')}`**: {ch.get('summary_en')} / {ch.get('summary_zh')}")
+          lines += [
+              "",
+              "### Summary (ZH / EN)",
+              f"- **ZH**: {report.get('notification_zh')}",
+              f"- **EN**: {report.get('notification_en')}",
+              "",
+              "Reply to confirm if you want to pull and adapt these upstream updates, or close this issue if no action is needed.",
+          ]
+          body = "\n".join(lines)
+
+          existing = subprocess.run(
+              ["gh", "issue", "list", "--state", "open", "--label", "upstream-drift", "--json", "number"],
+              capture_output=True, text=True, check=True,
+          )
+          nums = json.loads(existing.stdout or "[]")
+          if nums:
+              num = str(nums[0]["number"])
+              subprocess.run(["gh", "issue", "comment", num, "--body", body], check=True)
+          else:
+              subprocess.run(
+                  ["gh", "issue", "create",
+                   "--title", "[Upstream Drift] Flight provider schema or OSS reference update detected",
+                   "--label", "upstream-drift",
+                   "--body", body],
+                  check=True,
+              )
+          PY
