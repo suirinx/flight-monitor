@@ -39,12 +39,14 @@ GROUP_FILLS = {
     "机场TOP10": PatternFill(start_color="F0F6FC", end_color="F0F6FC", fill_type="solid"),
     "零待核过境签最优TOP5": PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid"),
     "含托运行李最优TOP5": PatternFill(start_color="FFFBEB", end_color="FFFBEB", fill_type="solid"),
+    "分机场最优速览TOP10": PatternFill(start_color="EEF2FF", end_color="EEF2FF", fill_type="solid"),
     "签证剔除备选(有签可备选)": PatternFill(start_color="FDF2F8", end_color="FDF2F8", fill_type="solid"),
     "Main TOP10": PatternFill(start_color="F0F6FC", end_color="F0F6FC", fill_type="solid"),
     "Main TOP5": PatternFill(start_color="F0F6FC", end_color="F0F6FC", fill_type="solid"),
     "Airport TOP10": PatternFill(start_color="F0F6FC", end_color="F0F6FC", fill_type="solid"),
     "Zero Transit-Visa TOP5": PatternFill(start_color="ECFDF5", end_color="ECFDF5", fill_type="solid"),
     "Checked-Baggage TOP5": PatternFill(start_color="FFFBEB", end_color="FFFBEB", fill_type="solid"),
+    "Best by Airport TOP10": PatternFill(start_color="EEF2FF", end_color="EEF2FF", fill_type="solid"),
     "Visa-Excluded Alternative": PatternFill(start_color="FDF2F8", end_color="FDF2F8", fill_type="solid"),
 }
 ZEBRA_ALT_FILL = PatternFill(start_color="F9FAFB", end_color="F9FAFB", fill_type="solid")
@@ -617,6 +619,7 @@ def export_and_verify_excel(
             (cur_main_mode, main_group_label),
             ("ZERO_TRANSIT_TOP5", "Zero Transit-Visa TOP5" if is_en else "零待核过境签最优TOP5"),
             ("CHECKED_BAG_TOP5", "Checked-Baggage TOP5" if is_en else "含托运行李最优TOP5"),
+            ("CITY_BEST_TOP10", "Best by Airport TOP10" if is_en else "分机场最优速览TOP10"),
         ]
         from ranking_engine import estimate_checked_bag_addon, has_checked_baggage_included
 
@@ -779,10 +782,11 @@ def export_and_verify_excel(
         LEFT JOIN (
             SELECT run_id, itinerary_id,
                    MIN(CASE
-                       WHEN rank_mode NOT IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5') THEN rank_num
+                       WHEN rank_mode NOT IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5', 'CITY_BEST_TOP10') THEN rank_num
                        WHEN rank_mode = 'ZERO_TRANSIT_TOP5' THEN 100 + rank_num
                        WHEN rank_mode = 'CHECKED_BAG_TOP5' THEN 200 + rank_num
-                       ELSE 300 + rank_num
+                       WHEN rank_mode = 'CITY_BEST_TOP10' THEN 300 + rank_num
+                       ELSE 400 + rank_num
                    END) AS sort_rank
             FROM top_history
             GROUP BY run_id, itinerary_id
@@ -1043,13 +1047,32 @@ def export_and_verify_excel(
             lh = g.get("long_haul_best") if isinstance(g.get("long_haul_best"), dict) else None
             fd = g.get("feeder_best") if isinstance(g.get("feeder_best"), dict) else None
             if comb is not None:
-                db: list[str] = []
+                arr_s = "->" if is_en else "→"
+                g_dir = str(g.get("direction") or "").strip().upper()
+                is_origin_gw = (g_dir == "ORIGIN") or (
+                    not g_dir
+                    and bool(lh and str(lh.get("origin") or "").strip().upper() == gc and str(lh.get("dest") or "").strip().upper() not in ("", gc))
+                )
+                lh_b = ""
                 if lh and _to_disp_num(lh.get("approx_cny")) is not None:
-                    db.append(f"{lh.get('origin','')}{'->' if is_en else '→'}{gc} {eff_ccy} {_to_disp_num(lh.get('approx_cny')):,.0f}")
+                    lh_o = str(lh.get("origin") or (gc if is_origin_gw else "")).strip().upper()
+                    lh_d = str(lh.get("dest") or ("" if is_origin_gw else gc)).strip().upper()
+                    lh_rt = f"{lh_o}{arr_s}{lh_d}" if (lh_o and lh_d) else gc
+                    lh_b = f"{lh_rt} {eff_ccy} {_to_disp_num(lh.get('approx_cny')):,.0f}"
+                fd_b = ""
                 if fd and _to_disp_num(fd.get("approx_cny")) is not None:
-                    db.append(f"{gc}{'->' if is_en else '→'}{fd.get('dest','')} {eff_ccy} {_to_disp_num(fd.get('approx_cny')):,.0f}")
+                    fd_o = str(fd.get("origin") or ("" if is_origin_gw else gc)).strip().upper()
+                    fd_d = str(fd.get("dest") or (gc if is_origin_gw else "")).strip().upper()
+                    fd_rt = f"{fd_o}{arr_s}{fd_d}" if (fd_o and fd_d) else gc
+                    fd_b = f"{fd_rt} {eff_ccy} {_to_disp_num(fd.get('approx_cny')):,.0f}"
+                db = [b for b in ((fd_b, lh_b) if is_origin_gw else (lh_b, fd_b)) if b]
                 det = f" ({' + '.join(db)})" if db else ""
-                parts_g.append(f"{gc} {eff_ccy} {comb:,.0f}{det}")
+                unver = (
+                    (" [unverified connection timing]" if is_en else " [⚠独立最低·需核对衔接时间]")
+                    if g.get("connection_feasible") is False
+                    else ""
+                )
+                parts_g.append(f"{gc} {eff_ccy} {comb:,.0f}{det}{unver}")
             elif lh and _to_disp_num(lh.get("approx_cny")) is not None:
                 parts_g.append(f"{gc} {eff_ccy} {_to_disp_num(lh.get('approx_cny')):,.0f}")
         return (" | " if is_en else "｜").join(parts_g)
@@ -1263,17 +1286,25 @@ def export_and_verify_excel(
         """
         SELECT t.* FROM top_history t
         LEFT JOIN run_summary rs ON rs.run_id = t.run_id
-        WHERE t.rank_mode IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5')
+        WHERE t.rank_mode IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5', 'CITY_BEST_TOP10')
         ORDER BY COALESCE(rs.run_utc, t.run_id) ASC,
-                 CASE t.rank_mode WHEN 'ZERO_TRANSIT_TOP5' THEN 1 ELSE 2 END ASC,
+                 CASE t.rank_mode WHEN 'ZERO_TRANSIT_TOP5' THEN 1 WHEN 'CHECKED_BAG_TOP5' THEN 2 ELSE 3 END ASC,
                  t.rank_num ASC
         """
     ).fetchall()
     if spec_rows:
         spec_labels = (
-            {"ZERO_TRANSIT_TOP5": "Zero Transit-Visa TOP5", "CHECKED_BAG_TOP5": "Checked-Baggage TOP5"}
+            {
+                "ZERO_TRANSIT_TOP5": "Zero Transit-Visa TOP5",
+                "CHECKED_BAG_TOP5": "Checked-Baggage TOP5",
+                "CITY_BEST_TOP10": "Best by Airport TOP10",
+            }
             if is_en
-            else {"ZERO_TRANSIT_TOP5": "零待核过境签最优TOP5", "CHECKED_BAG_TOP5": "含托运行李最优TOP5"}
+            else {
+                "ZERO_TRANSIT_TOP5": "零待核过境签最优TOP5",
+                "CHECKED_BAG_TOP5": "含托运行李最优TOP5",
+                "CITY_BEST_TOP10": "分机场最优速览TOP10",
+            }
         )
         _write_table_sheet(
             wb,

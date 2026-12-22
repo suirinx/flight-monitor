@@ -13,7 +13,7 @@
   <a href="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml"><img alt="Live Canary" src="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml/badge.svg" /></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square" /></a>
-  <img alt="Release" src="https://img.shields.io/badge/release-v1.1.0-2563eb?style=flat-square" />
+  <img alt="Release" src="https://img.shields.io/badge/release-v1.2.0-2563eb?style=flat-square" />
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
   <img alt="uvx Ready" src="https://img.shields.io/badge/install-uvx%20ready-0284c7?style=flat-square" />
   <img alt="MCP Ready" src="https://img.shields.io/badge/MCP-zero--dep%20stdio-7c3aed?style=flat-square" />

@@ -132,6 +132,7 @@ def export_interactive_html(
         ("main", main_mode, main_board_lbl),
         ("zero_transit", "ZERO_TRANSIT_TOP5", "Zero Transit-Visa TOP5" if is_en else "零待核过境签最优 TOP5"),
         ("checked_bag", "CHECKED_BAG_TOP5", "Checked-Baggage TOP5" if is_en else "含托运行李最优 TOP5"),
+        ("city_best", "CITY_BEST_TOP10", "Best by Airport TOP10" if is_en else "分机场最优速览 TOP10"),
     ]
     items_data: list[dict[str, Any]] = []
     kpi_zero_low: float | None = None
@@ -273,6 +274,7 @@ def export_interactive_html(
             "tab_main": main_board_lbl,
             "tab_zero": "Zero Transit-Visa TOP5",
             "tab_bag": "Checked-Bag TOP5",
+            "tab_city": "Best by Airport TOP10",
             "tog_l3": "L3 Verified Only",
             "tog_dir": "Direct Airline Only",
             "tog_est": "Sort by Est. +20kg Bag",
@@ -311,6 +313,7 @@ def export_interactive_html(
             "tab_main": main_board_lbl,
             "tab_zero": "零待核过境签 TOP5",
             "tab_bag": "含托运行李 TOP5",
+            "tab_city": "分机场最优 TOP10",
             "tog_l3": "仅看 L3 实核",
             "tog_dir": "仅看航司直出",
             "tog_est": "按预估含托运总价排序",
@@ -402,6 +405,57 @@ def export_interactive_html(
                 f"</div>"
             )
 
+    gateway_banner = ""
+    gw_sum_h = analytics.get("nearby_gateway_summary") if isinstance(analytics.get("nearby_gateway_summary"), list) else []
+    if gw_sum_h:
+        gw_items_h: list[str] = []
+        arr_h = "->" if is_en else "→"
+        for g in gw_sum_h[:6]:
+            if not isinstance(g, dict):
+                continue
+            gc = str(g.get("gateway") or "").strip().upper()
+            if not gc:
+                continue
+            comb_h = _to_disp(g.get("combined_flight_est_cny"))
+            lh = g.get("long_haul_best") if isinstance(g.get("long_haul_best"), dict) else None
+            fd = g.get("feeder_best") if isinstance(g.get("feeder_best"), dict) else None
+            if comb_h is not None:
+                g_dir = str(g.get("direction") or "").strip().upper()
+                is_origin_gw = (g_dir == "ORIGIN") or (
+                    not g_dir
+                    and bool(lh and str(lh.get("origin") or "").strip().upper() == gc and str(lh.get("dest") or "").strip().upper() not in ("", gc))
+                )
+                lh_b = ""
+                if lh and _to_disp(lh.get("approx_cny")) is not None:
+                    lh_o = str(lh.get("origin") or (gc if is_origin_gw else "")).strip().upper()
+                    lh_d = str(lh.get("dest") or ("" if is_origin_gw else gc)).strip().upper()
+                    lh_rt = f"{lh_o}{arr_h}{lh_d}" if (lh_o and lh_d) else gc
+                    lh_b = f"{lh_rt} {_fmt_cny(_to_disp(lh.get('approx_cny')))}"
+                fd_b = ""
+                if fd and _to_disp(fd.get("approx_cny")) is not None:
+                    fd_o = str(fd.get("origin") or ("" if is_origin_gw else gc)).strip().upper()
+                    fd_d = str(fd.get("dest") or (gc if is_origin_gw else "")).strip().upper()
+                    fd_rt = f"{fd_o}{arr_h}{fd_d}" if (fd_o and fd_d) else gc
+                    fd_b = f"{fd_rt} {_fmt_cny(_to_disp(fd.get('approx_cny')))}"
+                db = [b for b in ((fd_b, lh_b) if is_origin_gw else (lh_b, fd_b)) if b]
+                det = f" ({' + '.join(db)})" if db else ""
+                unver = (
+                    (" [unverified connection timing]" if is_en else " [⚠独立最低·需核对衔接时间]")
+                    if g.get("connection_feasible") is False
+                    else ""
+                )
+                gw_items_h.append(f"{gc} {_fmt_cny(comb_h)}{det}{unver}")
+            elif lh and _to_disp(lh.get("approx_cny")) is not None:
+                gw_items_h.append(f"{gc} {_fmt_cny(_to_disp(lh.get('approx_cny')))}")
+        if gw_items_h:
+            gw_badge = "Nearby Gateways Ref" if is_en else "周边洲际门户参考"
+            gateway_banner = (
+                f'<div class="banner adv-wait">'
+                f'<span class="badge-act">{_esc(gw_badge)}</span>'
+                f'<span>{_esc((" | " if is_en else "｜").join(gw_items_h))}</span>'
+                f"</div>"
+            )
+
     # Embed JSON safely for inline JS (escape <, >, U+2028, U+2029 against any HTML5 script-data breakout)
     def _safe_js_json(obj: Any) -> str:
         return (
@@ -415,6 +469,11 @@ def export_interactive_html(
     safe_items_json = _safe_js_json(items_data)
     safe_hist_json = _safe_js_json(hist_pts)
     safe_i18n_json = _safe_js_json(t)
+    city_tab_btn = (
+        f'<button class="btn" data-board="city_best">{_esc(t["tab_city"])}</button>'
+        if any(it.get("board") == "city_best" for it in items_data)
+        else ""
+    )
 
     html_doc = f"""<!doctype html>
 <html lang="{'en' if is_en else 'zh-CN'}">
@@ -468,6 +527,7 @@ def export_interactive_html(
   .p-main {{ background: #dbeafe; color: #1d4ed8; }}
   .p-zero {{ background: #d1fae5; color: #047857; }}
   .p-bag {{ background: #fef3c7; color: #b45309; }}
+  .p-city {{ background: #e0e7ff; color: #3730a3; }}
   .p-l3 {{ background: #dcfce7; color: #15803d; }}
   .p-disc {{ background: #f1f5f9; color: #475569; }}
   .route-title {{ font-size: 16.5px; font-weight: 800; color: var(--ink); }}
@@ -511,6 +571,7 @@ def export_interactive_html(
     <div class="wrap">
       {advice_banner}
       {mode_compare_banner}
+      {gateway_banner}
       {flex_banner}
       <section id="chartWrap" class="chart-card" style="display:none">
         <h2>📈 {_esc(t['chart_title'])}</h2>
@@ -521,6 +582,7 @@ def export_interactive_html(
           <button class="btn active" data-board="main">{_esc(t['tab_main'])}</button>
           <button class="btn" data-board="zero_transit">{_esc(t['tab_zero'])}</button>
           <button class="btn" data-board="checked_bag">{_esc(t['tab_bag'])}</button>
+          {city_tab_btn}
           <button class="btn" data-board="all">{_esc(t['tab_all'])}</button>
         </div>
         <div class="toggles">
@@ -599,7 +661,7 @@ function renderCards() {{
     return;
   }}
   root.innerHTML = list.map((it, idx) => {{
-    const pCls = it.board === 'main' ? 'p-main' : (it.board === 'zero_transit' ? 'p-zero' : 'p-bag');
+    const pCls = it.board === 'main' ? 'p-main' : (it.board === 'zero_transit' ? 'p-zero' : (it.board === 'city_best' ? 'p-city' : 'p-bag'));
     const tCls = it.is_l3 ? 'p-l3' : 'p-disc';
     const shownPrice = state.estBag ? it.est_with_bag_cny : it.price_cny;
     const altPriceLine = state.estBag

@@ -1811,6 +1811,10 @@ def _render_brief_from_conn(
         "SELECT * FROM top_history WHERE run_id = ? AND rank_mode = 'CHECKED_BAG_TOP5' ORDER BY rank_num ASC",
         (rid,),
     ).fetchall()
+    city_best_tops = conn.execute(
+        "SELECT * FROM top_history WHERE run_id = ? AND rank_mode = 'CITY_BEST_TOP10' ORDER BY rank_num ASC",
+        (rid,),
+    ).fetchall()
     ov = conn.execute("SELECT * FROM overview WHERE task_key = ?", (task_key,)).fetchone()
     covs = conn.execute("SELECT * FROM coverage_anomalies WHERE run_id = ? ORDER BY source, unit_key", (rid,)).fetchall()
     fxs = conn.execute("SELECT * FROM fx_snapshots WHERE run_id = ? AND currency != 'CNY' ORDER BY currency", (rid,)).fetchall()
@@ -2269,6 +2273,7 @@ def _render_brief_from_conn(
 
     _append_specialty_block("Specialty · Zero Transit-Visa TOP5" if is_en else "专题 · 零待核过境签最优 TOP5", zero_transit_tops)
     _append_specialty_block("Specialty · Checked-Baggage-Included TOP5" if is_en else "专题 · 含托运行李最优 TOP5", checked_bag_tops)
+    _append_specialty_block("Specialty · Best by Airport TOP10 (Zero-Omission Diversity)" if is_en else "专题 · 分机场最优速览 TOP10（各枢纽最低价）", city_best_tops)
 
     if visa_alts:
         def _v_eff(v: Any) -> Any:
@@ -2299,18 +2304,35 @@ def _render_brief_from_conn(
                 continue
             if comb is not None:
                 c_disp = _fmt_m(comb)
-                detail_bits: list[str] = []
+                arr_s = "->" if is_en else "→"
+                g_dir = str(g.get("direction") or "").strip().upper()
+                is_origin_gw = (g_dir == "ORIGIN") or (
+                    not g_dir
+                    and bool(lh and str(lh.get("origin") or "").strip().upper() == gw_code and str(lh.get("dest") or "").strip().upper() not in ("", gw_code))
+                )
+                lh_bit = ""
                 if lh and lh.get("approx_cny") is not None:
-                    lh_o = str(lh.get("origin") or "")
-                    detail_bits.append(f"{lh_o}{'->' if is_en else '→'}{gw_code} {_fmt_m(lh['approx_cny'])}")
+                    lh_o = str(lh.get("origin") or (gw_code if is_origin_gw else "")).strip().upper()
+                    lh_d = str(lh.get("dest") or ("" if is_origin_gw else gw_code)).strip().upper()
+                    lh_rt = f"{lh_o}{arr_s}{lh_d}" if (lh_o and lh_d) else gw_code
+                    lh_bit = f"{lh_rt} {_fmt_m(lh['approx_cny'])}"
+                fd_bit = ""
                 if fd and fd.get("approx_cny") is not None:
-                    fd_d = str(fd.get("dest") or "")
-                    detail_bits.append(f"{gw_code}{'->' if is_en else '→'}{fd_d} {_fmt_m(fd['approx_cny'])}")
+                    fd_o = str(fd.get("origin") or ("" if is_origin_gw else gw_code)).strip().upper()
+                    fd_d = str(fd.get("dest") or (gw_code if is_origin_gw else "")).strip().upper()
+                    fd_rt = f"{fd_o}{arr_s}{fd_d}" if (fd_o and fd_d) else gw_code
+                    fd_bit = f"{fd_rt} {_fmt_m(fd['approx_cny'])}"
+                detail_bits = [b for b in ((fd_bit, lh_bit) if is_origin_gw else (lh_bit, fd_bit)) if b]
                 det_s = f" ({' + '.join(detail_bits)})" if detail_bits else ""
+                unver_s = (
+                    (" [unverified connection timing]" if is_en else " [⚠独立最低·需核对衔接时间]")
+                    if g.get("connection_feasible") is False
+                    else ""
+                )
                 gw_parts.append(
-                    f"{gw_code} combined est {c_disp}{det_s}"
+                    f"{gw_code} combined est {c_disp}{det_s}{unver_s}"
                     if is_en
-                    else f"{gw_code} 联程+短驳估约 {c_disp}{det_s}"
+                    else f"{gw_code} 联程+短驳估约 {c_disp}{det_s}{unver_s}"
                 )
             elif lh and lh.get("approx_cny") is not None:
                 gw_parts.append(f"{gw_code} {_fmt_m(lh['approx_cny'])}")
@@ -3262,6 +3284,7 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
     baggage_aliases_backfilled = 0
     flat_legs_normalized = 0
     tier_aliases_normalized = 0
+    evidence_aliases_normalized = 0
     aligned_count = 0
     missing_evidence: list[str] = []
     alignment_warnings: list[str] = []
@@ -3456,11 +3479,33 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             for ck in car_keys:
                 base_by_route_date_car.setdefault((dep_i, arr_i, dep_d, ck), {})[sig] = tmpl
 
+    def _item_diag_label(item: dict[str, Any]) -> str:
+        raw_iid = str(item.get("itinerary_id") or "").strip()
+        if raw_iid:
+            return raw_iid
+        segs_d = [s for lg in (item.get("legs") or []) for s in (lg.get("segments") or [])]
+        dep_d = str(item.get("dep_iata") or (segs_d[0].get("dep_iata") if segs_d else "") or "").strip().upper()
+        arr_d = str(item.get("arr_iata") or (segs_d[-1].get("arr_iata") if segs_d else "") or "").strip().upper()
+        fnos_d = [str(s.get("operating_flight_no") or s.get("flight_no") or "").strip().upper() for s in segs_d]
+        fnos_d = [f for f in fnos_d if f]
+        if not fnos_d and item.get("flights"):
+            rf = item.get("flights")
+            fnos_d = [str(x).strip().upper() for x in (rf if isinstance(rf, list) else re.split(r"[+,/\s]+", str(rf))) if str(x).strip()]
+        rt_lbl = f"{dep_d}->{arr_d}" if (dep_d and arr_d) else (dep_d or arr_d)
+        fn_lbl = "+".join(fnos_d[:4])
+        if rt_lbl and fn_lbl:
+            return f"{rt_lbl}({fn_lbl})"
+        if rt_lbl or fn_lbl:
+            return rt_lbl or fn_lbl
+        tk0 = (item.get("tickets") or [{}])[0] if isinstance(item.get("tickets"), list) and item.get("tickets") else {}
+        slr = str(tk0.get("seller") or "").strip()
+        return slr or "?"
+
     def _try_align_extra(item: dict[str, Any]) -> None:
         nonlocal aligned_count
         if not align_from_base:
             return
-        iid = str(item.get("itinerary_id") or "?")
+        iid = _item_diag_label(item)
         lgs = item.get("legs") or []
         has_full_segs = bool(lgs) and all(
             bool(lg.get("segments")) and all(s.get("dep_local") and s.get("arr_local") for s in (lg.get("segments") or []))
@@ -3505,12 +3550,12 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             alignment_warnings.append(f"{iid}:NO_BASE_MATCH")
 
     def _norm_it(it: dict[str, Any], *, is_extra: bool) -> dict[str, Any]:
-        nonlocal aliases_normalized, baggage_aliases_backfilled, tier_aliases_normalized
+        nonlocal aliases_normalized, baggage_aliases_backfilled, tier_aliases_normalized, evidence_aliases_normalized
         item = json.loads(json.dumps(it, ensure_ascii=False))
         _normalize_flat_legs(item)
         if is_extra:
             _try_align_extra(item)
-        iid = str(item.get("itinerary_id") or "?")
+        iid = _item_diag_label(item)
         for lg in item.get("legs") or []:
             for seg in lg.get("segments") or []:
                 for fld in ("dep_iata", "arr_iata"):
@@ -3534,6 +3579,14 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             if not str(tk.get("baggage_summary") or "").strip() and str(tk.get("baggage_note") or "").strip():
                 tk["baggage_summary"] = str(tk["baggage_note"]).strip()
                 baggage_aliases_backfilled += 1
+            # Backfill read-only evidence/screenshot_path aliases into evidence_path (strict physical file check still enforced!)
+            if not str(tk.get("evidence_path") or "").strip():
+                for _ev_alias in ("evidence", "screenshot_path"):
+                    _ev_val = str(tk.get(_ev_alias) or "").strip()
+                    if _ev_val:
+                        tk["evidence_path"] = _ev_val
+                        evidence_aliases_normalized += 1
+                        break
             ev_p_raw = str(tk.get("evidence_path") or "").strip()
             if ev_p_raw:
                 ev_p = Path(ev_p_raw)
@@ -3650,6 +3703,7 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         "baggage_aliases_backfilled": baggage_aliases_backfilled,
         "flat_legs_normalized": flat_legs_normalized,
         "tier_aliases_normalized": tier_aliases_normalized,
+        "evidence_aliases_normalized": evidence_aliases_normalized,
         "aligned_count": aligned_count,
         "alignment_warnings": alignment_warnings,
         "schema_warnings": schema_warnings,

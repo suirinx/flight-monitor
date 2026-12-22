@@ -2415,10 +2415,13 @@ def rank_specialty_lists(
     config: dict[str, Any],
     *,
     top_n: int = 5,
+    city_top_n: int = 10,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Compute deterministic TOP5 specialty rankings:
+    """Compute deterministic specialty rankings (zero-omission additive views):
     1. ZERO_TRANSIT_TOP5: Zero pending transit/entry/self-transfer visa warnings ('⚠').
     2. CHECKED_BAG_TOP5: Free checked baggage included across ALL tickets in the itinerary.
+    3. CITY_BEST_TOP10: Best itinerary per distinct hub airport (auto-symmetric: destination airport on
+       forward/RT regional sweeps, origin airport on reverse regional sweeps; omitted on single-pair routes).
 
     Filters eligible candidates BEFORE flight_set_key dedup so checked-bag / L3 variants on the same
     flight set are never shadowed by bare-fare OTA winners from the main board.
@@ -2431,26 +2434,81 @@ def rank_specialty_lists(
     eligible = [e for e in evaluated if e["eligible"]]
     fset_sources, leg_sources, leg_phys_sources, leg_phys_prices, it_phys_prices = _build_cross_source_index(eligible)
 
-    def _build_top(subset: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _dedup_ranked(subset: list[dict[str, Any]]) -> list[dict[str, Any]]:
         winners: list[dict[str, Any]] = []
         for g in _group_dedup_buckets(subset):
             w = _dedup_and_annotate_group(g, price_basis, max_diff_cny, max_diff_pct, mark_losers=False)
             _apply_dual_source_badge(w, fset_sources, leg_sources, leg_phys_sources, leg_phys_prices, it_phys_prices)
             winners.append(w)
         winners.sort(key=lambda x: _rank_sort_key(x, price_basis))
+        return winners
+
+    def _build_top(subset: list[dict[str, Any]], cap: int = top_n) -> list[dict[str, Any]]:
+        winners = _dedup_ranked(subset)
         out: list[dict[str, Any]] = []
-        for idx, item in enumerate(winners[: int(top_n)], start=1):
+        for idx, item in enumerate(winners[: int(cap)], start=1):
             rec = dict(item)
             rec["rank"] = idx
             out.append(rec)
         return out
 
+    def _build_city_best(subset: list[dict[str, Any]], cap: int = city_top_n) -> list[dict[str, Any]]:
+        winners = _dedup_ranked(subset)
+        if not winners:
+            return []
+
+        def _leg0_ends(it: dict[str, Any]) -> tuple[str, str]:
+            lgs = it.get("legs") or []
+            if not lgs:
+                return "", ""
+            segs = lgs[0].get("segments") or []
+            if not segs:
+                return "", ""
+            return (
+                str(segs[0].get("dep_iata") or "").strip().upper(),
+                str(segs[-1].get("arr_iata") or "").strip().upper(),
+            )
+
+        dep_airports: set[str] = set()
+        arr_airports: set[str] = set()
+        ends_cache: list[tuple[str, str]] = []
+        for w in winners:
+            dep_a, arr_a = _leg0_ends(w)
+            ends_cache.append((dep_a, arr_a))
+            if dep_a:
+                dep_airports.add(dep_a)
+            if arr_a:
+                arr_airports.add(arr_a)
+        # Auto-symmetric hub axis: reverse regional sweeps diversify by origin airport; forward/RT diversify by dest airport.
+        # Keep every distinct airport separate (never merge co-city airports like LHR/LGW or MXP/BGY!).
+        use_origin_axis = len(dep_airports) > len(arr_airports)
+        diverse_pool = dep_airports if use_origin_axis else arr_airports
+        if len(diverse_pool) < 2:
+            return []
+        seen_hubs: set[str] = set()
+        out: list[dict[str, Any]] = []
+        for w, (dep_a, arr_a) in zip(winners, ends_cache):
+            hub = dep_a if use_origin_axis else arr_a
+            if not hub or hub in seen_hubs:
+                continue
+            seen_hubs.add(hub)
+            rec = dict(w)
+            rec["rank"] = len(out) + 1
+            out.append(rec)
+            if len(out) >= int(cap):
+                break
+        return out
+
     zero_transit = _build_top([e for e in eligible if not has_pending_transit_visa(e)])
     checked_bag = _build_top([e for e in eligible if has_checked_baggage_included(e)])
-    return {
+    city_best = _build_city_best(eligible, cap=city_top_n)
+    out_specs: dict[str, list[dict[str, Any]]] = {
         "ZERO_TRANSIT_TOP5": zero_transit,
         "CHECKED_BAG_TOP5": checked_bag,
     }
+    if city_best:
+        out_specs["CITY_BEST_TOP10"] = city_best
+    return out_specs
 
 
 CURRENCY_SYMBOLS: dict[str, str] = {
@@ -3194,6 +3252,7 @@ def localize_structure_text(text: str, lang: str = "zh") -> str:
         ("含手提", "carry-on incl."),
         ("托运另购", "checked bag extra"),
         ("免费托运", " free checked bag"),
+        ("托运", " checked bag"),
         ("全程含", "Includes "),
         ("含联程", " incl. through-ticket"),
         ("含自转", " incl. self-transfer"),

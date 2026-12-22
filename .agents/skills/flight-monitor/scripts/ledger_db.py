@@ -903,7 +903,7 @@ def compute_history_analytics(
                 """
                 SELECT flight_set_key, seller_summary, tickets_json FROM top_history
                 WHERE run_id = ?
-                ORDER BY CASE WHEN rank_mode NOT IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5') THEN 0 ELSE 1 END ASC, rank_num ASC
+                ORDER BY CASE WHEN rank_mode NOT IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5', 'CITY_BEST_TOP10') THEN 0 ELSE 1 END ASC, rank_num ASC
                 """,
                 (prev_cid,),
             ).fetchall()

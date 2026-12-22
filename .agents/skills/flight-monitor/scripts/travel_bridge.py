@@ -69,7 +69,7 @@ def export_itinerary_for_travel(
             """
             SELECT * FROM top_history
             WHERE run_id = ? AND itinerary_id = ?
-            ORDER BY CASE WHEN rank_mode NOT IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5') THEN 0 ELSE 1 END ASC,
+            ORDER BY CASE WHEN rank_mode NOT IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5', 'CITY_BEST_TOP10') THEN 0 ELSE 1 END ASC,
                      rank_num ASC
             LIMIT 1
             """,
@@ -82,7 +82,7 @@ def export_itinerary_for_travel(
             LEFT JOIN run_summary rs ON rs.run_id = th.run_id
             WHERE th.itinerary_id = ?
             ORDER BY COALESCE(rs.run_utc, th.run_id) DESC,
-                     CASE WHEN th.rank_mode NOT IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5') THEN 0 ELSE 1 END ASC,
+                     CASE WHEN th.rank_mode NOT IN ('ZERO_TRANSIT_TOP5', 'CHECKED_BAG_TOP5', 'CITY_BEST_TOP10') THEN 0 ELSE 1 END ASC,
                      th.rank_num ASC
             LIMIT 1
             """,
