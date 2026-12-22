@@ -13,7 +13,7 @@
   <a href="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml"><img alt="Live Canary" src="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml/badge.svg" /></a>
   <a href="LICENSE"><img alt="MIT 开源协议" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square" /></a>
-  <img alt="版本" src="https://img.shields.io/badge/release-v1.0.0-2563eb?style=flat-square" />
+  <img alt="版本" src="https://img.shields.io/badge/release-v1.1.0-2563eb?style=flat-square" />
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
   <img alt="支持 uvx 免克隆" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-uvx%20%E5%85%8D%E5%85%8B%E9%9A%86-0284c7?style=flat-square" />
   <img alt="本地 MCP 服务" src="https://img.shields.io/badge/MCP-%E9%9B%B6%E4%BE%9D%E8%B5%96%E6%9C%AC%E5%9C%B0%E6%9C%8D%E5%8A%A1-7c3aed?style=flat-square" />
@@ -195,7 +195,7 @@ flight-monitor/
     ├── SKILL.md                              # 5 阶段 Agent 执行流程
     ├── assets/                               # 405 机场库、54 航司托运库、全球 40+ 多护照与 199 国签证库、上游接口基线
     ├── scripts/                              # CLI、多机场与 Smart DIY3 引擎、HTML/Excel/ICS 导出器与 MCP Server
-    └── tests/                                # 全面 27 组单元与端到端测试套件
+    └── tests/                                # 全面 31 组单元与端到端测试套件
 ```
 
 *（运行时生成的 `monitors/` 与 `exports/` 目录已加入 `.gitignore`，个人查票记录、SQLite 账本、HTML 看板、Excel 和 L3 核价截图永远留在你本机。）*
