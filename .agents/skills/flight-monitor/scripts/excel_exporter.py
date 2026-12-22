@@ -1028,36 +1028,80 @@ def export_and_verify_excel(
     expected_counts[_sn("全量检索底表")] = len(arch_data_rows)
 
     # 3. 总览 / Overview (Preserves col A..N exact positions including K2 = exports/...)
+    def _fmt_gw_summary(an_dict: dict[str, Any]) -> str:
+        gws = an_dict.get("nearby_gateway_summary") if isinstance(an_dict.get("nearby_gateway_summary"), list) else []
+        if not gws:
+            return ""
+        parts_g: list[str] = []
+        for g in gws[:6]:
+            if not isinstance(g, dict):
+                continue
+            gc = str(g.get("gateway") or "").strip().upper()
+            if not gc:
+                continue
+            comb = _to_disp_num(g.get("combined_flight_est_cny"))
+            lh = g.get("long_haul_best") if isinstance(g.get("long_haul_best"), dict) else None
+            fd = g.get("feeder_best") if isinstance(g.get("feeder_best"), dict) else None
+            if comb is not None:
+                db: list[str] = []
+                if lh and _to_disp_num(lh.get("approx_cny")) is not None:
+                    db.append(f"{lh.get('origin','')}{'->' if is_en else '→'}{gc} {eff_ccy} {_to_disp_num(lh.get('approx_cny')):,.0f}")
+                if fd and _to_disp_num(fd.get("approx_cny")) is not None:
+                    db.append(f"{gc}{'->' if is_en else '→'}{fd.get('dest','')} {eff_ccy} {_to_disp_num(fd.get('approx_cny')):,.0f}")
+                det = f" ({' + '.join(db)})" if db else ""
+                parts_g.append(f"{gc} {eff_ccy} {comb:,.0f}{det}")
+            elif lh and _to_disp_num(lh.get("approx_cny")) is not None:
+                parts_g.append(f"{gc} {eff_ccy} {_to_disp_num(lh.get('approx_cny')):,.0f}")
+        return (" | " if is_en else "｜").join(parts_g)
+
+    latest_an_for_ov: dict[str, Any] = {}
+    if effective_target_rid:
+        r_ov_an = conn.execute("SELECT analytics_json FROM run_summary WHERE run_id = ?", (effective_target_rid,)).fetchone()
+        if r_ov_an and r_ov_an["analytics_json"]:
+            try:
+                latest_an_for_ov = json.loads(r_ov_an["analytics_json"] or "{}")
+            except Exception:
+                latest_an_for_ov = {}
+    ov_gw_text = _fmt_gw_summary(latest_an_for_ov)
+
+    ov_headers = (
+        [
+            "Task Key", "Last Run ID", "Last Run UTC", "Last Success UTC", "Exec Status", "Fare Status",
+            f"Latest Lowest ({eff_ccy})", f"Checkout-Verified Lowest ({eff_ccy})", "Coverage Summary", "Reminders Summary",
+            "Latest Excel Path", "Excel Exported UTC", "Cloud Sync Status", "Updated UTC",
+            f"Zero Transit-Visa Lowest ({eff_ccy})", f"Checked-Baggage Lowest ({eff_ccy})",
+        ]
+        if is_en
+        else [
+            "任务标识", "最近轮次", "最近执行UTC", "最近成功UTC", "执行状态", "票价状态",
+            f"最新最低价({eff_ccy})", f"预订页已核最低({eff_ccy})", "覆盖摘要", "提醒摘要",
+            "最新Excel路径", "Excel导出UTC", "云端同步状态", "更新时间UTC",
+            f"零待核过境签最低({eff_ccy})", f"含托运行李最低({eff_ccy})",
+        ]
+    )
+    if ov_gw_text:
+        ov_headers.append("Nearby Gateways Summary" if is_en else "周边门户组合参考")
+    ov_data_rows = []
+    for r in ov_rows:
+        row_ov = [
+            r["task_key"], r["last_run_id"], r["last_run_utc"], r["last_success_utc"],
+            r["last_exec_status"], r["last_fare_status"], _to_disp_num(r["latest_lowest_cny"]),
+            _to_disp_num(r["latest_booking_checked_cny"]), _st(r["latest_coverage_summary"] or ""), _st(r["reminders_summary"] or ""),
+            f"exports/{filename}", ts_bj.astimezone(timezone.utc).isoformat(timespec="seconds"),
+            r["latest_cloud_sync_status"], r["updated_at_utc"],
+            _to_disp_num(zero_low_cny), _to_disp_num(bag_low_cny),
+        ]
+        if ov_gw_text:
+            row_ov.append(ov_gw_text)
+        ov_data_rows.append(row_ov)
     _write_table_sheet(
         wb,
         _sn("总览"),
-        (
-            [
-                "Task Key", "Last Run ID", "Last Run UTC", "Last Success UTC", "Exec Status", "Fare Status",
-                f"Latest Lowest ({eff_ccy})", f"Checkout-Verified Lowest ({eff_ccy})", "Coverage Summary", "Reminders Summary",
-                "Latest Excel Path", "Excel Exported UTC", "Cloud Sync Status", "Updated UTC",
-                f"Zero Transit-Visa Lowest ({eff_ccy})", f"Checked-Baggage Lowest ({eff_ccy})",
-            ]
-            if is_en
-            else [
-                "任务标识", "最近轮次", "最近执行UTC", "最近成功UTC", "执行状态", "票价状态",
-                f"最新最低价({eff_ccy})", f"预订页已核最低({eff_ccy})", "覆盖摘要", "提醒摘要",
-                "最新Excel路径", "Excel导出UTC", "云端同步状态", "更新时间UTC",
-                f"零待核过境签最低({eff_ccy})", f"含托运行李最低({eff_ccy})",
-            ]
-        ),
-        [
-            [
-                r["task_key"], r["last_run_id"], r["last_run_utc"], r["last_success_utc"],
-                r["last_exec_status"], r["last_fare_status"], _to_disp_num(r["latest_lowest_cny"]),
-                _to_disp_num(r["latest_booking_checked_cny"]), _st(r["latest_coverage_summary"] or ""), _st(r["reminders_summary"] or ""),
-                f"exports/{filename}", ts_bj.astimezone(timezone.utc).isoformat(timespec="seconds"),
-                r["latest_cloud_sync_status"], r["updated_at_utc"],
-                _to_disp_num(zero_low_cny), _to_disp_num(bag_low_cny),
-            ]
-            for r in ov_rows
-        ],
+        ov_headers,
+        ov_data_rows,
         num_formats={7: disp_num_fmt, 8: disp_num_fmt, 15: disp_num_fmt, 16: disp_num_fmt},
+        wrap_cols={17} if ov_gw_text else set(),
+        col_width_overrides={17: 56} if ov_gw_text else None,
         lang=norm_lang,
     )
     expected_counts[_sn("总览")] = len(ov_rows)
@@ -1102,6 +1146,9 @@ def export_and_verify_excel(
                 mc_bits.append(_cny_txt(verd))
             if mc_bits:
                 parts_r.append(("A vs B: " if is_en else "A/B对照: ") + " | ".join(mc_bits))
+        gw_r = _fmt_gw_summary(an)
+        if gw_r:
+            parts_r.append(("Nearby Gateways: " if is_en else "周边门户参考: ") + gw_r)
         if base_n:
             parts_r.append(_cny_txt(base_n) if is_en else base_n)
         return " ; ".join(parts_r)

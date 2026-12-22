@@ -16,6 +16,7 @@ from time_gate import (
     airport_tz,
     coerce_code_list,
     load_airports,
+    normalize_airport_alias,
     normalize_country_code,
     parse_dt_to_utc,
     validate_itinerary_windows,
@@ -450,7 +451,8 @@ def _append_unique(items: list[str], val: str) -> None:
 
 def _norm_flight_no(seg: dict[str, Any]) -> str:
     raw = str(seg.get("operating_flight_no") or seg.get("flight_no") or "")
-    return _FLIGHT_NO_CLEAN_RE.sub("", raw).upper()
+    cleaned = _FLIGHT_NO_CLEAN_RE.sub("", raw).upper()
+    return re.sub(r"^([A-Z0-9]{2}?)0+(\d+)$", r"\1\2", cleaned)
 
 
 def _natural_ticket_chunks(legs: list[dict[str, Any]]) -> list[list[int]]:
@@ -710,8 +712,27 @@ def evaluate_itinerary(
     for cc, iatas in hit_by_cc.items():
         _append_unique(visa_warnings, f"⚠需{_cc_label(cc)}签({'/'.join(iatas)})")
 
-    if hit_transits and visa_policy == "HARD_FILTER":
-        reasons.append(f"EXCLUDED_TRANSIT_COUNTRY:{','.join(hit_transits)}")
+    excluded_airports = {
+        normalize_airport_alias(a)
+        for a in (config.get("excluded_transit_airports") or [])
+        if str(a).strip()
+    }
+    hit_airports: list[str] = []
+    if excluded_airports:
+        for leg in legs:
+            for seg in leg.get("segments") or []:
+                for field_name in ("dep_iata", "arr_iata"):
+                    iata = normalize_airport_alias(seg.get(field_name))
+                    if iata and iata in excluded_airports:
+                        _append_unique(hit_airports, iata)
+    if hit_airports:
+        _append_unique(visa_warnings, f"⚠排除机场({'/'.join(hit_airports)})")
+
+    if visa_policy in ("HARD_FILTER", "EXCLUDE_ONLY"):
+        if hit_transits:
+            reasons.append(f"EXCLUDED_TRANSIT_COUNTRY:{','.join(hit_transits)}")
+        if hit_airports:
+            reasons.append(f"EXCLUDED_TRANSIT_AIRPORT:{','.join(hit_airports)}")
 
     # Build segment -> ticket owner map only when mapping is authoritative (never falsely split through-tickets!)
     ticket_seg_map, seg_map_authoritative = assign_segments_to_tickets(legs, tickets, return_authoritative=True)
@@ -1375,12 +1396,12 @@ def evaluate_itinerary(
     executable_complete = (len(reasons) == 0) and (len(unknown_extras) == 0)
     executable_total_cny = ticket_total_cny + extra_known_cny if price_and_fx_complete else None
 
-    # Only classify as HARD_FILTER visa-excluded alternative if ALL elimination reasons are visa reasons
+    # Classify as visa/exclusion alternative if ALL elimination reasons are visa/excluded-airport reasons
     is_visa_only_exclusion = (
-        visa_policy == "HARD_FILTER"
+        visa_policy in ("HARD_FILTER", "EXCLUDE_ONLY")
         and bool(reasons)
         and all(
-            r.startswith(("EXCLUDED_TRANSIT_COUNTRY:", "VISA_HARD_FILTER_EXCLUDED"))
+            r.startswith(("EXCLUDED_TRANSIT_COUNTRY:", "EXCLUDED_TRANSIT_AIRPORT:", "VISA_HARD_FILTER_EXCLUDED"))
             for r in reasons
         )
     )
@@ -1474,7 +1495,15 @@ def effective_basis_cny_display(item: dict[str, Any], price_basis: str) -> str |
     return item.get("ticket_total_cny")
 
 
+_TIER_TIEBREAK_RANK = {
+    "BOOKING_CHECKED": 0,
+    "REFRESHED": 1,
+    "DISCOVERED": 2,
+}
+
+
 def _rank_sort_key(item: dict[str, Any], price_basis: str) -> tuple[Any, ...]:
+    tier_ord = _TIER_TIEBREAK_RANK.get(str(item.get("effective_tier") or "").strip().upper(), 3)
     if price_basis == "EXECUTABLE_TOTAL":
         eff_price = Decimal(effective_basis_cny_exact(item, price_basis) or item["ticket_total_cny_exact"])
         return (
@@ -1483,12 +1512,14 @@ def _rank_sort_key(item: dict[str, Any], price_basis: str) -> tuple[Any, ...]:
             item["transit_minutes"],
             item["risk_score"],
             0 if item["seller_type_summary"] == "DIRECT_AIRLINE" else 1,
+            tier_ord,
         )
     return (
         Decimal(item["ticket_total_cny_exact"]),
         item["transit_minutes"],
         item["risk_score"],
         0 if item["seller_type_summary"] == "DIRECT_AIRLINE" else 1,
+        tier_ord,
     )
 
 
@@ -1524,13 +1555,13 @@ _CHECKED_BAG_NEGATIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _CHECKED_BAG_POSITIVE_RE = re.compile(
-    r"(免费托运|托运行李全含|托运全含|"
+    r"(免费托运|托运行李全含|托运全含|含(?:免费)?托运(?:行李)?|托运行李(?:已)?含|"
     r"托运(?:行李)?\s*[:：]?\s*(?:[1-9]\d*\s*(?:件|pc|pcs)?\s*[×x*]?\s*)?[1-9]\d*\s*kg|"
     r"含\s*(?:[1-9]\d*\s*[×x*]\s*)?[1-9]\d*\s*kg\s*(?:免费)?托运|"
     r"含\s*[1-9]\d*\s*件\s*(?:[1-9]\d*\s*kg\s*)?(?:免费)?托运|"
     r"(?:[1-9]\d*\s*[×x*]\s*)?[1-9]\d*\s*kg\s*(?:免费)?托运|"
     r"[1-9]\d*\s*(?:件|pc|pcs)\s*(?:[×x*]?\s*[1-9]\d*\s*kg\s*)?(?:免费)?托运|"
-    r"(?:checked|hold)\s*(?:bag(?:gage)?|luggage)\s*[:：]?\s*(?:(?:[1-9]\d*\s*(?:pc|pcs|pieces?)?\s*[×x*]?\s*)?[1-9]\d*\s*kg|[1-9]\d*\s*(?:pc|pcs|pieces?)|included|free)|"
+    r"(?:checked|hold)\s*(?:bag(?:gage)?|luggage)\s*[:：]?\s*(?:(?:[1-9]\d*\s*(?:pc|pcs|pieces?)?\s*[×x*]?\s*)?[1-9]\d*\s*kg|[1-9]\d*\s*(?:pc|pcs|pieces?)|(?:is\s+)?included|free)|"
     r"free\s+(?:checked|hold)|"
     r"[1-9]\d*\s*(?:(?:pc|pcs|pieces?)\s*)?(?:free\s+)?(?:checked|hold)\s*(?:bags?|baggage|luggage)|"
     r"[1-9]\d*\s*(?:pc|pcs|pieces?)\s*(?:free\s+)?(?:checked|hold)|"
@@ -1905,6 +1936,102 @@ def _dedup_and_annotate_group(
             if not any(f"¥{l3_disp}" in p for p in note_parts):
                 note_parts.append(l3_txt)
 
+    # 2b. Propagate L3-verified transit baggage re-check / extra check-in alerts (even on visa-free hubs like CIT!)
+    #     Aligns strictly with evaluate_itinerary semantics: explicit segment/ticket baggage_recheck_airports ->
+    #     else self_transfer junctions -> else ticket transit hubs.
+    recheck_aps_all: list[str] = []
+    for g_l3 in group:
+        if g_l3.get("effective_tier") != "BOOKING_CHECKED":
+            continue
+        l3_legs = g_l3.get("legs") or []
+        l3_tks = g_l3.get("tickets") or []
+        seg_level_aps: list[str] = []
+        tk_explicit_ap_hits: list[str] = []
+        self_xfer_aps: list[str] = []
+        all_transit_aps: list[str] = []
+
+        tk_unscoped_recheck = False
+        tk_recheck_seg_idxs: set[int] = set()
+        tk_explicit_airports: set[str] = set()
+        for tk in l3_tks:
+            raw_rc = tk.get("baggage_recheck_airports")
+            rc_list = [raw_rc] if isinstance(raw_rc, str) else list(raw_rc or [])
+            rc_aps = {str(x).strip().upper() for x in rc_list if str(x).strip()}
+            if rc_aps:
+                tk_explicit_airports.update(rc_aps)
+            elif tk.get("baggage_recheck_required") is True:
+                s_idxs = tk.get("segment_indices")
+                if isinstance(s_idxs, list) and s_idxs:
+                    tk_recheck_seg_idxs.update(int(x) for x in s_idxs if isinstance(x, int) or str(x).isdigit())
+                else:
+                    tk_unscoped_recheck = True
+
+        flat_idx = 0
+        for lg in l3_legs:
+            segs_l = lg.get("segments") or []
+            for s_i in range(len(segs_l) - 1):
+                s1 = segs_l[s_i]
+                s2 = segs_l[s_i + 1]
+                a1 = str(s1.get("arr_iata") or "").strip().upper()
+                d2 = str(s2.get("dep_iata") or "").strip().upper()
+                ap_lbl = a1 if (not d2 or a1 == d2) else f"{a1}→{d2}"
+                if not ap_lbl:
+                    flat_idx += 1
+                    continue
+                if (
+                    s1.get("baggage_recheck_required") is True
+                    or s1.get("baggage_recheck_after") is True
+                    or s1.get("collect_and_recheck_baggage") is True
+                    or s2.get("baggage_recheck_before") is True
+                ):
+                    if ap_lbl not in seg_level_aps:
+                        seg_level_aps.append(ap_lbl)
+                if tk_explicit_airports and (a1 in tk_explicit_airports or d2 in tk_explicit_airports):
+                    if ap_lbl not in tk_explicit_ap_hits:
+                        tk_explicit_ap_hits.append(ap_lbl)
+                in_tk_scope = tk_unscoped_recheck or (flat_idx in tk_recheck_seg_idxs) or ((flat_idx + 1) in tk_recheck_seg_idxs)
+                if in_tk_scope:
+                    if s2.get("self_transfer") or (a1 and d2 and a1 != d2):
+                        if ap_lbl not in self_xfer_aps:
+                            self_xfer_aps.append(ap_lbl)
+                    if ap_lbl not in all_transit_aps:
+                        all_transit_aps.append(ap_lbl)
+                flat_idx += 1
+            if segs_l:
+                flat_idx += 1
+
+        chosen_aps = seg_level_aps or tk_explicit_ap_hits or self_xfer_aps or all_transit_aps
+        for ap in chosen_aps:
+            if ap not in recheck_aps_all:
+                recheck_aps_all.append(ap)
+
+    win_visa_str = str(winner.get("visa_note") or "")
+    recheck_aps_new = [
+        ap for ap in recheck_aps_all
+        if not (ap in win_visa_str and ("行李非直挂" in win_visa_str or "自转入境" in win_visa_str))
+    ]
+    winner["l3_baggage_recheck_airports"] = recheck_aps_new
+    if recheck_aps_new:
+        note_parts.append(f"⚠L3实核中转需重托/二次值机({', '.join(recheck_aps_new)})")
+
+    # 3. Record merged cross-carrier codeshare aliases (e.g. FM870 <-> MU8640)
+    win_fnos = {
+        _norm_flight_no(s)
+        for lg in (winner.get("legs") or [])
+        for s in (lg.get("segments") or [])
+        if _norm_flight_no(s)
+    }
+    aliases: list[str] = []
+    for g in group[1:]:
+        for lg in (g.get("legs") or []):
+            for s in (lg.get("segments") or []):
+                fn = _norm_flight_no(s)
+                if fn and fn not in win_fnos and fn not in aliases:
+                    aliases.append(fn)
+    winner["codeshare_aliases"] = aliases
+    if aliases:
+        note_parts.append(f"同机代码共享: {'/'.join(aliases[:3])}")
+
     winner["direct_airline_note"] = "；".join(note_parts)
 
     if mark_losers:
@@ -2110,57 +2237,65 @@ def _apply_dual_source_badge(
         only_src = "+".join(ordered_fams[:2]) if ordered_fams else "OTA"
         badge = f"⚠仅单源({only_src}·未交叉核价)"
 
-    # Automatic Phantom-Fare Outlier Detection (skip if already L3 BOOKING_CHECKED)
+    # Two-Tier Cross-Source Outlier / Phantom-Fare Detection:
+    # - Before L3 verification: warn as Suspected Phantom Cache Fare (verify L3 first)
+    # - After L3 verification (self BOOKING_CHECKED or same-aircraft l3_checked_note) yet still >=35% & >=CNY 1500 below peers:
+    #   upgrade to Extreme Cross-Source Low Fare (L3 held, still monitor airline live ticketing!)
     phantom_warn = ""
-    if str(item.get("effective_tier") or "").upper() != "BOOKING_CHECKED":
-        worst_drop_pct = Decimal("0")
-        worst_diff_cny = Decimal("0")
-        if leg_phys_prices:
-            seg_map = assign_segments_to_tickets(legs, tickets)
-            flat_i = 0
-            for lg in legs:
-                pk = _leg_physical_key(lg)
-                n_s = len(lg.get("segments") or [])
-                if pk and n_s > 0 and pk in leg_phys_prices:
-                    fam_map = leg_phys_prices[pk]
-                    if len(fam_map) >= 2:
-                        for ti, tk in enumerate(tickets):
-                            if ti < len(seg_map) and sorted(seg_map[ti]) == list(range(flat_i, flat_i + n_s)):
-                                if str(tk.get("effective_tier") or tk.get("verification_tier") or "").upper() == "BOOKING_CHECKED":
-                                    continue
-                                fam_t = canonical_source_family(str(tk.get("seller") or ""), str(tk.get("seller_type") or ""))
-                                p_self = _safe_decimal(tk.get("total_cny"))
-                                peer_vals = [v for f, v in fam_map.items() if f != fam_t]
-                                if p_self is not None and p_self > 0 and peer_vals:
-                                    peer_ref = min(peer_vals)
-                                    diff = peer_ref - p_self
-                                    if peer_ref > 0 and diff >= Decimal("1500") and (diff / peer_ref) >= Decimal("0.35"):
-                                        pct = (diff / peer_ref) * Decimal("100")
-                                        if diff > worst_diff_cny:
-                                            worst_diff_cny = diff
-                                            worst_drop_pct = pct
-                flat_i += n_s
-        if worst_diff_cny == 0 and it_phys_prices and phys_legs and len(tickets) == 1:
-            ipk = tuple(phys_legs)
-            imap = it_phys_prices.get(ipk) or {}
-            if len(imap) >= 2:
-                fam0 = canonical_source_family(str(tickets[0].get("seller") or ""), str(tickets[0].get("seller_type") or ""))
-                p_self = _safe_decimal(item.get("ticket_total_cny_exact") or item.get("ticket_total_cny"))
-                peer_vals = [v for f, v in imap.items() if f != fam0]
-                if p_self is not None and p_self > 0 and peer_vals:
-                    peer_ref = min(peer_vals)
-                    diff = peer_ref - p_self
-                    if peer_ref > 0 and diff >= Decimal("1500") and (diff / peer_ref) >= Decimal("0.35"):
-                        worst_diff_cny = diff
-                        worst_drop_pct = (diff / peer_ref) * Decimal("100")
-        if worst_diff_cny > 0:
-            pct_i = int(worst_drop_pct.quantize(Decimal("1")))
-            diff_i = int(worst_diff_cny.quantize(Decimal("1")))
+    l3_already_held = (
+        str(item.get("effective_tier") or "").upper() == "BOOKING_CHECKED"
+        or bool(item.get("l3_checked_note"))
+    )
+    worst_drop_pct = Decimal("0")
+    worst_diff_cny = Decimal("0")
+    if leg_phys_prices:
+        seg_map = assign_segments_to_tickets(legs, tickets)
+        flat_i = 0
+        for lg in legs:
+            pk = _leg_physical_key(lg)
+            n_s = len(lg.get("segments") or [])
+            if pk and n_s > 0 and pk in leg_phys_prices:
+                fam_map = leg_phys_prices[pk]
+                if len(fam_map) >= 2:
+                    for ti, tk in enumerate(tickets):
+                        if ti < len(seg_map) and sorted(seg_map[ti]) == list(range(flat_i, flat_i + n_s)):
+                            fam_t = canonical_source_family(str(tk.get("seller") or ""), str(tk.get("seller_type") or ""))
+                            p_self = _safe_decimal(tk.get("total_cny"))
+                            peer_vals = [v for f, v in fam_map.items() if f != fam_t]
+                            if p_self is not None and p_self > 0 and peer_vals:
+                                peer_ref = min(peer_vals)
+                                diff = peer_ref - p_self
+                                if peer_ref > 0 and diff >= Decimal("1500") and (diff / peer_ref) >= Decimal("0.35"):
+                                    pct = (diff / peer_ref) * Decimal("100")
+                                    if diff > worst_diff_cny:
+                                        worst_diff_cny = diff
+                                        worst_drop_pct = pct
+            flat_i += n_s
+    if worst_diff_cny == 0 and it_phys_prices and phys_legs and len(tickets) == 1:
+        ipk = tuple(phys_legs)
+        imap = it_phys_prices.get(ipk) or {}
+        if len(imap) >= 2:
+            fam0 = canonical_source_family(str(tickets[0].get("seller") or ""), str(tickets[0].get("seller_type") or ""))
+            p_self = _safe_decimal(item.get("ticket_total_cny_exact") or item.get("ticket_total_cny"))
+            peer_vals = [v for f, v in imap.items() if f != fam0]
+            if p_self is not None and p_self > 0 and peer_vals:
+                peer_ref = min(peer_vals)
+                diff = peer_ref - p_self
+                if peer_ref > 0 and diff >= Decimal("1500") and (diff / peer_ref) >= Decimal("0.35"):
+                    worst_diff_cny = diff
+                    worst_drop_pct = (diff / peer_ref) * Decimal("100")
+    if worst_diff_cny > 0:
+        pct_i = int(worst_drop_pct.quantize(Decimal("1")))
+        diff_i = int(worst_diff_cny.quantize(Decimal("1")))
+        if l3_already_held:
+            phantom_warn = f"⚠极端跨源低价(L3未跳价·仍较他源低{pct_i}%/差¥{diff_i}·请留意航司实时验舱风险)"
+        else:
             phantom_warn = f"⚠疑似幽灵缓存价(较他源低{pct_i}%/差¥{diff_i}·禁直接采信·优先L3验真)"
 
     item["source_verification_status"] = status
     item["verified_source_families"] = ordered_fams
-    item["phantom_fare_suspected"] = bool(phantom_warn)
+    item["phantom_fare_suspected"] = bool(phantom_warn) and (not l3_already_held)
+    item["extreme_cross_source_low"] = bool(phantom_warn) and l3_already_held
     item["phantom_fare_warning"] = phantom_warn
     existing = str(item.get("direct_airline_note") or "").strip()
     existing_parts = [p.strip() for p in existing.split("；") if p.strip()]
@@ -2172,11 +2307,70 @@ def _apply_dual_source_badge(
         item["direct_airline_note"] = "；".join(dedup_parts)
 
 
+def _carrier_prefix(fno: str) -> str:
+    """Extract 2-char IATA carrier prefix from a normalized flight number (e.g. 'FM870' -> 'FM', '6E1902' -> '6E')."""
+    s = re.sub(r"\s+", "", str(fno or "").upper())
+    m = re.match(r"^([A-Z0-9]{2}?)(?=\d)", s)
+    return m.group(1) if m else s[:2]
+
+
+def _seg_fno_list(item: dict[str, Any]) -> list[str]:
+    return [
+        _norm_flight_no(s)
+        for lg in (item.get("legs") or [])
+        for s in (lg.get("segments") or [])
+    ]
+
+
+def _are_codeshare_siblings(item_a: dict[str, Any], item_b: dict[str, Any]) -> bool:
+    """Return True if two items in the same physical-aircraft bucket are identical OR cross-carrier codeshares (FM870 == MU8640),
+    while keeping distinct flight numbers of the SAME carrier (e.g. MU501 vs MU502) strictly separate."""
+    if item_a.get("flight_set_key") == item_b.get("flight_set_key"):
+        return True
+    fnos_a = _seg_fno_list(item_a)
+    fnos_b = _seg_fno_list(item_b)
+    if not fnos_a or len(fnos_a) != len(fnos_b):
+        return False
+    for fa, fb in zip(fnos_a, fnos_b):
+        if fa == fb:
+            continue
+        ca, cb = _carrier_prefix(fa), _carrier_prefix(fb)
+        if not ca or not cb or ca == cb:
+            return False
+    return True
+
+
+def _group_dedup_buckets(items: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group itineraries by physical aircraft (merging cross-carrier codeshares like FM870/MU8640),
+    without ever colliding distinct flight numbers of the same carrier."""
+    phys_buckets: dict[Any, list[dict[str, Any]]] = {}
+    for item in items:
+        legs = item.get("legs") or []
+        p_key = tuple(_leg_physical_key(lg) for lg in legs) if legs else ()
+        bucket_key: Any = p_key if (p_key and all(p_key)) else ("FSET", item["flight_set_key"])
+        phys_buckets.setdefault(bucket_key, []).append(item)
+
+    groups: list[list[dict[str, Any]]] = []
+    for bucket in phys_buckets.values():
+        subgroups: list[list[dict[str, Any]]] = []
+        for it in bucket:
+            placed = False
+            for sg in subgroups:
+                if all(_are_codeshare_siblings(it, existing) for existing in sg):
+                    sg.append(it)
+                    placed = True
+                    break
+            if not placed:
+                subgroups.append([it])
+        groups.extend(subgroups)
+    return groups
+
+
 def rank_itineraries(
     evaluated: list[dict[str, Any]],
     config: dict[str, Any],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Deduplicate by flight_set_key, apply direct-airline/L3/dual-source highlights, and rank TOP10 (default), TOP5, or AIRPORT_TOP10."""
+    """Deduplicate by physical aircraft (merging cross-carrier codeshares), apply direct-airline/L3/dual-source highlights, and rank TOP10 (default), TOP5, or AIRPORT_TOP10."""
     rank_mode = str(config.get("rank_mode") or "ITINERARY_TOP10").upper()
     price_basis = str(config.get("price_basis") or "TICKET_TOTAL").upper()
     direct_cfg = config.get("direct_airline_preference") or {}
@@ -2185,12 +2379,9 @@ def rank_itineraries(
 
     eligible = [e for e in evaluated if e["eligible"]]
     fset_sources, leg_sources, leg_phys_sources, leg_phys_prices, it_phys_prices = _build_cross_source_index(eligible)
-    by_flight_set: dict[str, list[dict[str, Any]]] = {}
-    for item in eligible:
-        by_flight_set.setdefault(item["flight_set_key"], []).append(item)
 
     deduped: list[dict[str, Any]] = []
-    for _fkey, group in by_flight_set.items():
+    for group in _group_dedup_buckets(eligible):
         win = _dedup_and_annotate_group(group, price_basis, max_diff_cny, max_diff_pct, mark_losers=True)
         _apply_dual_source_badge(win, fset_sources, leg_sources, leg_phys_sources, leg_phys_prices, it_phys_prices)
         deduped.append(win)
@@ -2241,11 +2432,8 @@ def rank_specialty_lists(
     fset_sources, leg_sources, leg_phys_sources, leg_phys_prices, it_phys_prices = _build_cross_source_index(eligible)
 
     def _build_top(subset: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for item in subset:
-            grouped.setdefault(item["flight_set_key"], []).append(item)
         winners: list[dict[str, Any]] = []
-        for g in grouped.values():
+        for g in _group_dedup_buckets(subset):
             w = _dedup_and_annotate_group(g, price_basis, max_diff_cny, max_diff_pct, mark_losers=False)
             _apply_dual_source_badge(w, fset_sources, leg_sources, leg_phys_sources, leg_phys_prices, it_phys_prices)
             winners.append(w)
@@ -2830,6 +3018,7 @@ def localize_visa_note(note: str, lang: str = "zh") -> str:
         if not part:
             continue
         p = part
+        p = re.sub(r"⚠排除机场\(([^)]+)\)", r"⚠ Excluded airport (\1)", p)
         p = re.sub(r"⚠跨机场换场需电子授权\(([^·]+)·([^)]+)\)", r"⚠ \1 required for airport swap (\2)", p)
         p = re.sub(r"⚠自转入境需电子授权\(([^·]+)·([^)]+)\)", r"⚠ \1 required for self-transfer (\2)", p)
         p = re.sub(r"⚠双申根中转需电子授权\(([^·]+)·([^)]+)\)", r"⚠ \1 required for double-Schengen transit (\2)", p)
@@ -2913,8 +3102,11 @@ def localize_structure_text(text: str, lang: str = "zh") -> str:
     s = str(text)
     # 1. Exact long phrases FIRST (before any shorter substrings or punctuation replacements!)
     replacements = [
+        ("⚠极端跨源低价(L3未跳价·仍较他源低", "⚠ Extreme Cross-Source Low Fare (L3 held, -"),
+        ("·请留意航司实时验舱风险)", " below peers — monitor airline live ticketing)"),
         ("⚠疑似幽灵缓存价(较他源低", "⚠ Suspected Phantom Cache Fare (-"),
         ("·禁直接采信·优先L3验真)", " below peers — verify L3 before trusting)"),
+        ("同机代码共享: ", "Codeshare same aircraft: "),
         ("%/差", "% / "),
         ("✓双源认证", "✓ Dual-Source Verified"),
         ("⚠部分单源", "⚠ Partial Single-Source"),
@@ -2976,6 +3168,7 @@ def localize_structure_text(text: str, lang: str = "zh") -> str:
         ("同程官网直出", "Airline-direct"),
         ("官网直出", "Airline-direct"),
         ("同程L3已核", "L3 checkout-verified"),
+        ("⚠L3实核中转需重托/二次值机", "⚠ L3-verified transit bag re-check/extra check-in required"),
         ("优先推荐直出", "direct recommended"),
         ("仅贵", "only +"),
         ("（价差", " (diff "),
@@ -2984,10 +3177,21 @@ def localize_structure_text(text: str, lang: str = "zh") -> str:
         ("（仅手提）", " (Carry-on only)"),
         ("(仅手提)", " (Carry-on only)"),
         ("仅手提", "Carry-on only"),
+        ("不含免费托运(含手提)", "No free checked bag (carry-on incl.)"),
         ("不含免费托运", "No free checked bag"),
         ("无免费托运", "No free checked bag"),
         ("不含托运", "No checked bag"),
         ("仅随身小包", "Personal item only"),
+        ("含免费托运行李+手提行李", "Free checked bag + carry-on incl."),
+        ("含免费托运+手提", "Free checked bag + carry-on incl."),
+        ("含托运行李+手提行李", "Checked bag + carry-on incl."),
+        ("含托运行李", "Checked bag incl."),
+        ("托运行李已含", "Checked bag incl."),
+        ("免费托运行李", "free checked bag"),
+        ("托运行李", "checked bag"),
+        ("手提行李", "carry-on"),
+        ("(含手提)", " (carry-on incl.)"),
+        ("含手提", "carry-on incl."),
         ("托运另购", "checked bag extra"),
         ("免费托运", " free checked bag"),
         ("全程含", "Includes "),

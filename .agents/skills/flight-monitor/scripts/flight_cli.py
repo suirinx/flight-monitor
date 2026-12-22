@@ -944,6 +944,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             analytics["mode_comparison"] = payload["mode_comparison"]
         if isinstance(payload.get("upstream_drift_alerts"), list) and payload["upstream_drift_alerts"]:
             analytics["upstream_drift_alerts"] = payload["upstream_drift_alerts"]
+        if isinstance(payload.get("nearby_gateway_summary"), list) and payload["nearby_gateway_summary"]:
+            analytics["nearby_gateway_summary"] = payload["nearby_gateway_summary"]
         if isinstance(payload.get("price_insights"), dict):
             analytics["price_insights"] = payload["price_insights"]
         cal_pts_in = payload.get("calendar_points")
@@ -1411,6 +1413,18 @@ def cmd_query(args: argparse.Namespace) -> int:
 
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8")) or {}
     cfg["mode"] = "QUERY"
+    # Optional CLI exclusion overrides (auto-activates EXCLUDE_ONLY so non-excluded flights stay eligible with full annotations!)
+    cli_excl_cc = [c.strip().upper() for c in str(getattr(args, "exclude_countries", "") or "").split(",") if c.strip()]
+    cli_excl_ap = [a.strip().upper() for a in str(getattr(args, "exclude_airports", "") or "").split(",") if a.strip()]
+    cli_vpol = getattr(args, "visa_policy", None)
+    if cli_excl_cc:
+        cfg["excluded_transit_countries"] = list(dict.fromkeys(list(cfg.get("excluded_transit_countries") or []) + cli_excl_cc))
+    if cli_excl_ap:
+        cfg["excluded_transit_airports"] = list(dict.fromkeys(list(cfg.get("excluded_transit_airports") or []) + cli_excl_ap))
+    if cli_vpol:
+        cfg["visa_policy"] = str(cli_vpol).strip().upper()
+    elif (cli_excl_cc or cli_excl_ap) and str(cfg.get("visa_policy") or "ANNOTATE_ONLY").upper() == "ANNOTATE_ONLY":
+        cfg["visa_policy"] = "EXCLUDE_ONLY"
     task_key = str(cfg.get("task_key") or "ephemeral-query")
     payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
     eff_search_mode_q = _resolve_search_mode(args, cfg, payload)
@@ -1528,6 +1542,8 @@ def cmd_query(args: argparse.Namespace) -> int:
             analytics["mode_comparison"] = payload["mode_comparison"]
         if isinstance(payload.get("upstream_drift_alerts"), list) and payload["upstream_drift_alerts"]:
             analytics["upstream_drift_alerts"] = payload["upstream_drift_alerts"]
+        if isinstance(payload.get("nearby_gateway_summary"), list) and payload["nearby_gateway_summary"]:
+            analytics["nearby_gateway_summary"] = payload["nearby_gateway_summary"]
         cal_pts_q = payload.get("calendar_points")
         if isinstance(cal_pts_q, list) and cal_pts_q and cur_low is not None:
             from search_engine import compute_flex_date_savings
@@ -1974,18 +1990,23 @@ def _render_brief_from_conn(
         dual_cnt = sum(1 for r in top5_slice if "双源认证" in str(r["direct_airline_note"] or ""))
         single_cnt = len(top5_slice) - dual_cnt
         phantom_cnt = sum(1 for r in top5_slice if "疑似幽灵缓存价" in str(r["direct_airline_note"] or ""))
+        extreme_l3_cnt = sum(1 for r in top5_slice if "极端跨源低价" in str(r["direct_airline_note"] or ""))
         if is_en:
             warn_s = " — cross-check single-source fares on Trip.com / Google Flights (browser)" if single_cnt > 0 else f" — all TOP{len(top5_slice)} cross-verified"
             lines.append(f"Dual-Source Check  {dual_cnt}/{len(top5_slice)} of TOP{len(top5_slice)} verified across >=2 sources{warn_s}")
             if phantom_cnt > 0:
                 thr_disp = _fmt_m("1500")
                 lines.append(f"Phantom-Fare Alert  ⚠ {phantom_cnt} TOP{len(top5_slice)} fare(s) show extreme outlier spread (>=35% & >={thr_disp} below peers) — prioritize L3 checkout verification before trusting!")
+            if extreme_l3_cnt > 0:
+                lines.append(f"Cross-Source Spread  ⚠ {extreme_l3_cnt} TOP{len(top5_slice)} fare(s) held steady at L3 checkout yet remain >=35% below peer OTAs — monitor airline live ticketing!")
         else:
             warn_s = "（存在单源报价，建议由浏览器补查 Trip.com / Google Flights 交叉核价压低溢价）" if single_cnt > 0 else "（TOP 方案均已双源交叉核价）"
             lines.append(f"双源交叉认证  TOP{len(top5_slice)} 中 {dual_cnt}/{len(top5_slice)} 条已通过 ≥2 源交叉认证{warn_s}")
             if phantom_cnt > 0:
                 thr_disp = _fmt_m("1500")
                 lines.append(f"幽灵价预警  ⚠ TOP{len(top5_slice)} 中有 {phantom_cnt} 条报价较他源异常偏低（≥35% 且差价 ≥{thr_disp}），禁直接采信，请优先由浏览器 L3 结账页验真！")
+            if extreme_l3_cnt > 0:
+                lines.append(f"跨源极端低价提示  ⚠ TOP{len(top5_slice)} 中有 {extreme_l3_cnt} 条方案 L3 结账前实核未跳价但仍较他源低 ≥35%，请留意航司实时验舱出票风险！")
 
     mc_b = analytics.get("mode_comparison") if isinstance(analytics.get("mode_comparison"), dict) else None
     if mc_b:
@@ -2053,7 +2074,14 @@ def _render_brief_from_conn(
             + coerce_code_list(cfg.get("excluded_transit_countries"))
         )
     )
-    if pp_list or held_list or raw_unsup_list:
+    excl_ap_list = list(
+        dict.fromkeys(
+            str(a).strip().upper()
+            for a in (cfg.get("excluded_transit_airports") or [])
+            if str(a).strip()
+        )
+    )
+    if pp_list or held_list or raw_unsup_list or excl_ap_list:
         pp_eff = pp_list or ["CN"]
         sch_set = _schengen_countries()
         eff_held = set(held_list)
@@ -2072,16 +2100,18 @@ def _render_brief_from_conn(
             pp_disp = "/".join(pp_eff)
             held_disp = ", ".join(held_list) if held_list else "None"
             parts_doc = [f"Traveler Docs: Passport {pp_disp}", f"Held Visas: {held_disp}"]
-            if unsup_list:
-                parts_doc.append("Avoid/Unheld: " + ", ".join(unsup_list))
+            avoid_en = list(unsup_list) + [f"Airport:{a}" for a in excl_ap_list]
+            if avoid_en:
+                parts_doc.append("Avoid/Unheld: " + ", ".join(avoid_en))
             parts_doc.append(f"Policy: {v_pol}")
             lines.append(" | ".join(parts_doc))
         else:
             pp_disp = "/".join(_cc_label(p) or p for p in pp_eff) + "护照"
             held_disp = "、".join(_cc_label(v) or v for v in held_list) if held_list else "无/未填"
             parts_doc = [f"证件口径：{pp_disp}", f"已有签证：{held_disp}"]
-            if unsup_list:
-                parts_doc.append("未持/避开：" + "、".join(_cc_label(u) or u for u in unsup_list))
+            avoid_zh = [_cc_label(u) or u for u in unsup_list] + [f"机场:{a}" for a in excl_ap_list]
+            if avoid_zh:
+                parts_doc.append("未持/避开：" + "、".join(avoid_zh))
             parts_doc.append(f"策略：{v_pol}")
             lines.append("｜".join(parts_doc))
 
@@ -2255,6 +2285,41 @@ def _render_brief_from_conn(
         else:
             lines.append(f"签证剔除备选（不计入榜/数量，共 {len(visa_alts)} 条）  {alt_preview}")
 
+    gw_sum = analytics.get("nearby_gateway_summary") if isinstance(analytics.get("nearby_gateway_summary"), list) else []
+    if gw_sum:
+        gw_parts: list[str] = []
+        for g in gw_sum[:6]:
+            if not isinstance(g, dict):
+                continue
+            gw_code = str(g.get("gateway") or "").strip().upper()
+            lh = g.get("long_haul_best") if isinstance(g.get("long_haul_best"), dict) else None
+            fd = g.get("feeder_best") if isinstance(g.get("feeder_best"), dict) else None
+            comb = g.get("combined_flight_est_cny")
+            if not gw_code:
+                continue
+            if comb is not None:
+                c_disp = _fmt_m(comb)
+                detail_bits: list[str] = []
+                if lh and lh.get("approx_cny") is not None:
+                    lh_o = str(lh.get("origin") or "")
+                    detail_bits.append(f"{lh_o}{'->' if is_en else '→'}{gw_code} {_fmt_m(lh['approx_cny'])}")
+                if fd and fd.get("approx_cny") is not None:
+                    fd_d = str(fd.get("dest") or "")
+                    detail_bits.append(f"{gw_code}{'->' if is_en else '→'}{fd_d} {_fmt_m(fd['approx_cny'])}")
+                det_s = f" ({' + '.join(detail_bits)})" if detail_bits else ""
+                gw_parts.append(
+                    f"{gw_code} combined est {c_disp}{det_s}"
+                    if is_en
+                    else f"{gw_code} 联程+短驳估约 {c_disp}{det_s}"
+                )
+            elif lh and lh.get("approx_cny") is not None:
+                gw_parts.append(f"{gw_code} {_fmt_m(lh['approx_cny'])}")
+        if gw_parts:
+            if is_en:
+                lines.append("Nearby Gateways Ref  " + " | ".join(gw_parts))
+            else:
+                lines.append("周边门户参考  " + "｜".join(gw_parts))
+
     l7 = (analytics.get("low_7d") or {}).get("low_cny")
     l30 = (analytics.get("low_30d") or {}).get("low_cny")
     lall = (analytics.get("low_all") or {}).get("low_cny")
@@ -2416,7 +2481,11 @@ def cmd_search(args: argparse.Namespace) -> int:
     norm_mode = normalize_search_mode(getattr(args, "search_mode", None))
     is_oj = bool(getattr(args, "open_jaw", False))
     use_diy3 = bool(getattr(args, "smart_diy3", False))
-    exp_gw = bool(getattr(args, "expand_origin_gateways", False))
+    exp_gw_both = bool(getattr(args, "expand_gateways", False))
+    orig_expanded = expand_airport_spec(args.origin)
+    dest_expanded = expand_airport_spec(args.destination)
+    exp_gw = bool(getattr(args, "expand_origin_gateways", False)) or (exp_gw_both and len(orig_expanded) <= len(dest_expanded))
+    exp_dest_gw = bool(getattr(args, "expand_dest_gateways", False)) or (exp_gw_both and len(dest_expanded) < len(orig_expanded))
     dep_end = getattr(args, "depart_end", None)
     ret_end = getattr(args, "return_end", None)
     per_day_opt = bool(getattr(args, "per_day", True))
@@ -2435,6 +2504,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             currency=args.currency,
             open_jaw=bool(is_oj or use_diy3),
             expand_origin_gateways_opt=exp_gw,
+            expand_dest_gateways_opt=exp_dest_gw,
         )
         if args.output:
             out_p = Path(args.output)
@@ -2444,8 +2514,6 @@ def cmd_search(args: argparse.Namespace) -> int:
         return 0
 
     airlines = [a.strip().upper() for a in str(args.airlines or "").split(",") if a.strip()] or None
-    orig_expanded = expand_airport_spec(args.origin)
-    dest_expanded = expand_airport_spec(args.destination)
     inc_rt = bool(getattr(args, "include_roundtrip", False)) or (
         is_oj and bool(args.return_date) and not bool(getattr(args, "no_include_roundtrip", False))
     )
@@ -2456,6 +2524,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         or is_oj
         or use_diy3
         or exp_gw
+        or exp_dest_gw
         or norm_mode == "dual_compare"
         or bool(dep_end)
         or bool(ret_end)
@@ -2479,6 +2548,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             region_radar=not bool(getattr(args, "no_region_radar", False)),
             smart_diy3=use_diy3,
             expand_origin_gateways_opt=exp_gw,
+            expand_dest_gateways_opt=exp_dest_gw,
             search_mode=norm_mode,
             checked_bags=checked_bags,
             arrive_before_local=getattr(args, "arrive_before", None),
@@ -3164,6 +3234,437 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_merge_quotes(args: argparse.Namespace) -> int:
+    """Deterministically merge base keyless search JSON + browser/L3 supplemental JSON(s) with alias normalization & evidence validation."""
+    from datetime import datetime, timezone
+
+    from search_engine import _build_raw_search_record
+    from time_gate import LEGACY_AIRPORT_ALIASES, normalize_airport_alias
+
+    base_path = Path(args.base).resolve()
+    base_data = json.loads(base_path.read_text(encoding="utf-8"))
+    ev_dir = Path(args.evidence_dir).resolve() if getattr(args, "evidence_dir", None) else None
+
+    itineraries: list[dict[str, Any]] = []
+    coverage: list[dict[str, Any]] = []
+    raw_records: list[dict[str, Any]] = []
+    seen_raw_keys: set[str] = set()
+    notes_parts: list[str] = [str(base_data.get("notes") or "").strip()]
+    price_insights = base_data.get("price_insights")
+    mode_comparison = base_data.get("mode_comparison")
+    nearby_gateway_summary = list(base_data.get("nearby_gateway_summary") or [])
+    upstream_drift_alerts = list(base_data.get("upstream_drift_alerts") or [])
+    calendar_points = list(base_data.get("calendar_points") or [])
+    search_mode = base_data.get("search_mode") or "hybrid"
+    run_utc = str(base_data.get("run_utc") or datetime.now(timezone.utc).isoformat(timespec="seconds"))
+
+    aliases_normalized = 0
+    baggage_aliases_backfilled = 0
+    flat_legs_normalized = 0
+    tier_aliases_normalized = 0
+    aligned_count = 0
+    missing_evidence: list[str] = []
+    alignment_warnings: list[str] = []
+    schema_warnings: list[str] = []
+    align_from_base = bool(getattr(args, "align_schedule_from_base", False))
+
+    _FLAT_SEG_KEYS = {
+        "origin", "from", "dep_iata", "dep_airport", "departure_airport",
+        "dest", "destination", "to", "arr_iata", "arr_airport", "arrival_airport",
+        "flight", "flight_no", "flight_number", "operating_flight_no",
+        "dep", "dep_local", "departure", "dep_time", "departure_time",
+        "arr", "arr_local", "arrival", "arr_time", "arrival_time",
+    }
+    _FLAT_ALIAS_KEYS_TO_DROP = {
+        "origin", "from", "dep_airport", "departure_airport",
+        "dest", "destination", "to", "arr_airport", "arrival_airport",
+        "flight", "flight_no", "flight_number",
+        "dep", "departure", "dep_time", "departure_time",
+        "arr", "arrival", "arr_time", "arrival_time",
+        "carrier", "direction", "leg_id",
+    }
+    _RET_DIR_MARKERS = {"in", "inbound", "ret", "return", "back"}
+
+    def _norm_local_ts(val: Any) -> str:
+        s = str(val or "").strip()
+        if not s:
+            return ""
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?$", s)
+        if m:
+            hh = int(m.group(2))
+            if 0 <= hh <= 23:
+                return f"{m.group(1)}T{hh:02d}:{m.group(3)}:{m.group(4) or '00'}"
+        return s
+
+    def _norm_fno_m(raw_f: Any) -> str:
+        cleaned = re.sub(r"[^A-Z0-9]", "", str(raw_f or "").upper())
+        return re.sub(r"^([A-Z0-9]{2}?)0+(\d+)$", r"\1\2", cleaned)
+
+    def _carrier_pref_m(raw_f: Any) -> str:
+        s = _norm_fno_m(raw_f)
+        m = re.match(r"^([A-Z0-9]{2}?)(?=\d)", s)
+        return m.group(1) if m else s[:2]
+
+    def _normalize_flat_legs(item: dict[str, Any]) -> None:
+        nonlocal flat_legs_normalized
+        lgs = item.get("legs")
+        if not isinstance(lgs, list) or not lgs:
+            return
+        if not all(isinstance(x, dict) and "segments" not in x for x in lgs):
+            return
+        if not any(any(k in x for k in _FLAT_SEG_KEYS) for x in lgs):
+            return
+        out_segs: list[dict[str, Any]] = []
+        in_segs: list[dict[str, Any]] = []
+        for raw_seg in lgs:
+            seg: dict[str, Any] = {k: v for k, v in raw_seg.items() if k not in _FLAT_ALIAS_KEYS_TO_DROP}
+            fno = str(
+                raw_seg.get("operating_flight_no")
+                or raw_seg.get("flight_no")
+                or raw_seg.get("flight")
+                or raw_seg.get("flight_number")
+                or ""
+            ).strip()
+            if fno:
+                seg["operating_flight_no"] = fno
+            dep_c = str(
+                raw_seg.get("dep_iata")
+                or raw_seg.get("origin")
+                or raw_seg.get("from")
+                or raw_seg.get("dep_airport")
+                or raw_seg.get("departure_airport")
+                or ""
+            ).strip().upper()
+            if dep_c:
+                seg["dep_iata"] = dep_c
+            arr_c = str(
+                raw_seg.get("arr_iata")
+                or raw_seg.get("dest")
+                or raw_seg.get("destination")
+                or raw_seg.get("to")
+                or raw_seg.get("arr_airport")
+                or raw_seg.get("arrival_airport")
+                or ""
+            ).strip().upper()
+            if arr_c:
+                seg["arr_iata"] = arr_c
+            dep_ts = _norm_local_ts(
+                raw_seg.get("dep_local")
+                or raw_seg.get("dep")
+                or raw_seg.get("departure")
+                or raw_seg.get("dep_time")
+                or raw_seg.get("departure_time")
+            )
+            if dep_ts:
+                seg["dep_local"] = dep_ts
+            arr_ts = _norm_local_ts(
+                raw_seg.get("arr_local")
+                or raw_seg.get("arr")
+                or raw_seg.get("arrival")
+                or raw_seg.get("arr_time")
+                or raw_seg.get("arrival_time")
+            )
+            if arr_ts:
+                seg["arr_local"] = arr_ts
+            raw_car = str(raw_seg.get("airline") or raw_seg.get("carrier") or "").strip()
+            car_v = raw_car.upper() if (raw_car and len(raw_car) <= 3) else raw_car
+            if not car_v and fno:
+                car_v = _carrier_pref_m(fno)
+            if car_v:
+                seg["airline"] = car_v
+            dir_tok = str(raw_seg.get("direction") or raw_seg.get("leg_id") or "").strip().lower()
+            if dir_tok in _RET_DIR_MARKERS:
+                in_segs.append(seg)
+            else:
+                out_segs.append(seg)
+        new_legs: list[dict[str, Any]] = []
+        if out_segs:
+            new_legs.append({"leg_id": "out", "segments": out_segs})
+        if in_segs:
+            new_legs.append({"leg_id": "in", "segments": in_segs})
+        if new_legs:
+            item["legs"] = new_legs
+            flat_legs_normalized += 1
+
+    def _norm_raw_rec(rec_in: dict[str, Any]) -> dict[str, Any]:
+        nonlocal aliases_normalized
+        rec = dict(rec_in)
+        for fld in ("origin", "destination", "origin_iata", "dest_iata"):
+            v = str(rec.get(fld) or "").strip().upper()
+            nv = normalize_airport_alias(v)
+            if nv and nv != v:
+                rec[fld] = nv
+                aliases_normalized += 1
+        for tfld in ("route", "route_overview", "schedule_detail"):
+            rt = str(rec.get(tfld) or "")
+            if rt:
+                new_rt = rt
+                for old_c, new_c in LEGACY_AIRPORT_ALIASES.items():
+                    replaced = re.sub(rf"(?<![A-Za-z]){re.escape(old_c)}(?![A-Za-z])", new_c, new_rt)
+                    if replaced != new_rt:
+                        aliases_normalized += 1
+                        new_rt = replaced
+                rec[tfld] = new_rt
+        return rec
+
+    for r0 in base_data.get("raw_search_records") or []:
+        if isinstance(r0, dict):
+            rk0 = str(r0.get("record_key") or "")
+            if rk0 and rk0 not in seen_raw_keys:
+                seen_raw_keys.add(rk0)
+                raw_records.append(_norm_raw_rec(r0))
+    base_had_raw = bool(seen_raw_keys)
+
+    def _resolve_evidence_file(ev_p: Path) -> Path | None:
+        if ev_p.is_file() and ev_p.stat().st_size > 0:
+            return ev_p
+        for ext in (".webp", ".jpg", ".jpeg", ".png"):
+            cand = ev_p.with_suffix(ext)
+            if cand != ev_p and cand.is_file() and cand.stat().st_size > 0:
+                return cand
+        return None
+
+    # Build strict alignment indices from base itineraries (only populated when --align-schedule-from-base is set)
+    base_by_fnos_date: dict[tuple[tuple[str, ...], str], dict[str, list[dict[str, Any]]]] = {}
+    base_by_route_date_car: dict[tuple[str, str, str, str], dict[str, list[dict[str, Any]]]] = {}
+
+    def _index_base_item(item: dict[str, Any]) -> None:
+        if not align_from_base:
+            return
+        lgs = item.get("legs") or []
+        if len(lgs) != 1:
+            return
+        segs = lgs[0].get("segments") or []
+        if not segs or not all(s.get("dep_local") and s.get("arr_local") for s in segs):
+            return
+        fnos = tuple(_norm_fno_m(s.get("operating_flight_no") or s.get("flight_no")) for s in segs)
+        dep_d = str(segs[0].get("dep_local") or "")[:10]
+        dep_i = normalize_airport_alias(segs[0].get("dep_iata"))
+        arr_i = normalize_airport_alias(segs[-1].get("arr_iata"))
+        sig = "|".join(
+            f"{_norm_fno_m(s.get('operating_flight_no') or s.get('flight_no'))}:{normalize_airport_alias(s.get('dep_iata'))}->{normalize_airport_alias(s.get('arr_iata'))}:{str(s.get('dep_local') or '')[:16]}:{str(s.get('arr_local') or '')[:16]}"
+            for s in segs
+        )
+        tmpl = json.loads(json.dumps(segs, ensure_ascii=False))
+        if all(fnos) and len(dep_d) == 10:
+            base_by_fnos_date.setdefault((fnos, dep_d), {})[sig] = tmpl
+            base_by_fnos_date.setdefault((fnos, ""), {})[sig] = tmpl
+        raw_al0 = str(segs[0].get("airline") or "").strip().upper()
+        pref0 = _carrier_pref_m(fnos[0] if fnos else "")
+        car_keys = {ck for ck in (raw_al0, pref0) if ck}
+        if dep_i and arr_i and len(dep_d) == 10 and car_keys and len(segs) == 1:
+            for ck in car_keys:
+                base_by_route_date_car.setdefault((dep_i, arr_i, dep_d, ck), {})[sig] = tmpl
+
+    def _try_align_extra(item: dict[str, Any]) -> None:
+        nonlocal aligned_count
+        if not align_from_base:
+            return
+        iid = str(item.get("itinerary_id") or "?")
+        lgs = item.get("legs") or []
+        has_full_segs = bool(lgs) and all(
+            bool(lg.get("segments")) and all(s.get("dep_local") and s.get("arr_local") for s in (lg.get("segments") or []))
+            for lg in lgs
+        )
+        if has_full_segs:
+            return
+        # Extract hints from either shorthand top-level fields or partial legs[0].segments
+        part_segs = (lgs[0].get("segments") or []) if lgs else []
+        raw_flts = item.get("flights") or [s.get("operating_flight_no") or s.get("flight_no") for s in part_segs if (s.get("operating_flight_no") or s.get("flight_no"))]
+        if isinstance(raw_flts, str):
+            raw_flts = [x.strip() for x in re.split(r"[+,/\s]+", raw_flts) if x.strip()]
+        fnos = tuple(_norm_fno_m(f) for f in (raw_flts or []) if _norm_fno_m(f))
+        dep_d = str(item.get("dep_date") or (part_segs[0].get("dep_local") if part_segs else "") or "")[:10]
+        dep_i = normalize_airport_alias(item.get("dep_iata") or (part_segs[0].get("dep_iata") if part_segs else ""))
+        arr_i = normalize_airport_alias(item.get("arr_iata") or (part_segs[-1].get("arr_iata") if part_segs else ""))
+        car = str(item.get("airline") or item.get("carrier") or (part_segs[0].get("airline") if part_segs else "") or "").strip().upper()
+
+        cands: dict[str, list[dict[str, Any]]] = {}
+        raw_stops = item.get("stops")
+        is_nonstop_hint = (raw_stops in (None, "", 0, "0"))
+        if fnos:
+            cands = base_by_fnos_date.get((fnos, dep_d)) or (base_by_fnos_date.get((fnos, "")) if not dep_d else {})
+        elif dep_i and arr_i and len(dep_d) == 10 and car and is_nonstop_hint:
+            cands = base_by_route_date_car.get((dep_i, arr_i, dep_d, car)) or {}
+
+        if len(cands) == 1:
+            matched_segs = json.loads(json.dumps(next(iter(cands.values())), ensure_ascii=False))
+            # If the extra quote explicitly declares SINGLE through-ticket (and no baggage_recheck_required=True),
+            # clear base DIY self_transfer markers so interline tickets aren't falsely treated as self-transfer!
+            ps_u = str(item.get("purchase_structure") or "").strip().upper()
+            has_recheck_true = any(t.get("baggage_recheck_required") is True for t in (item.get("tickets") or []))
+            if ps_u == "SINGLE" and not has_recheck_true:
+                for ms in matched_segs:
+                    if ms.get("self_transfer"):
+                        ms["self_transfer"] = False
+            item["legs"] = [{"leg_id": "out", "segments": matched_segs}]
+            aligned_count += 1
+        elif len(cands) > 1:
+            alignment_warnings.append(f"{iid}:AMBIGUOUS_BASE_CANDIDATES({len(cands)})")
+        else:
+            alignment_warnings.append(f"{iid}:NO_BASE_MATCH")
+
+    def _norm_it(it: dict[str, Any], *, is_extra: bool) -> dict[str, Any]:
+        nonlocal aliases_normalized, baggage_aliases_backfilled, tier_aliases_normalized
+        item = json.loads(json.dumps(it, ensure_ascii=False))
+        _normalize_flat_legs(item)
+        if is_extra:
+            _try_align_extra(item)
+        iid = str(item.get("itinerary_id") or "?")
+        for lg in item.get("legs") or []:
+            for seg in lg.get("segments") or []:
+                for fld in ("dep_iata", "arr_iata"):
+                    raw_c = str(seg.get(fld) or "").strip().upper()
+                    norm_c = normalize_airport_alias(raw_c)
+                    if norm_c and norm_c != raw_c:
+                        seg[fld] = norm_c
+                        aliases_normalized += 1
+                for tfld in ("dep_local", "arr_local"):
+                    raw_ts = seg.get(tfld)
+                    if raw_ts:
+                        norm_ts = _norm_local_ts(raw_ts)
+                        if norm_ts and norm_ts != raw_ts:
+                            seg[tfld] = norm_ts
+        for tk in item.get("tickets") or []:
+            # Rev 18 compatibility layer: normalize CHECKOUT_SCREENSHOT -> BOOKING_CHECKED (evidence check still enforced below)
+            if str(tk.get("verification_tier") or "").strip().upper() == "CHECKOUT_SCREENSHOT":
+                tk["verification_tier"] = "BOOKING_CHECKED"
+                tier_aliases_normalized += 1
+            # #2 Schema tolerance: backfill baggage_summary from baggage_note when missing (never overwrite explicit field!)
+            if not str(tk.get("baggage_summary") or "").strip() and str(tk.get("baggage_note") or "").strip():
+                tk["baggage_summary"] = str(tk["baggage_note"]).strip()
+                baggage_aliases_backfilled += 1
+            ev_p_raw = str(tk.get("evidence_path") or "").strip()
+            if ev_p_raw:
+                ev_p = Path(ev_p_raw)
+                if not ev_p.is_absolute() and ev_dir is not None:
+                    ev_p = (ev_dir / ev_p).resolve()
+                resolved_ev = _resolve_evidence_file(ev_p)
+                if resolved_ev is not None:
+                    tk["evidence_path"] = str(resolved_ev)
+                else:
+                    if not ev_p.is_absolute() and ev_dir is not None:
+                        tk["evidence_path"] = str(ev_p)
+                    missing_evidence.append(f"{iid}:{ev_p}")
+            elif is_extra and str(tk.get("verification_tier") or "").strip().upper() == "BOOKING_CHECKED":
+                schema_warnings.append(f"{iid}:BOOKING_CHECKED_MISSING_EVIDENCE_PATH")
+        ps_chk = str(item.get("purchase_structure") or "").strip().upper()
+        tks_chk_all = item.get("tickets") or []
+        if ps_chk == "SINGLE" and len(tks_chk_all) >= 2:
+            schema_warnings.append(f"{iid}:SINGLE_STRUCTURE_MULTIPLE_TICKETS({len(tks_chk_all)})")
+        if is_extra:
+            lgs_chk = item.get("legs") or []
+            segs_chk = [s for lg in lgs_chk for s in (lg.get("segments") or [])]
+            if not segs_chk or any((not s.get("dep_local")) or (not s.get("arr_local")) for s in segs_chk):
+                schema_warnings.append(f"{iid}:MISSING_SEGMENT_TIMESTAMPS")
+            tks_chk = tks_chk_all
+            if not tks_chk or any(t.get("price_orig") in (None, "") or not str(t.get("currency") or "").strip() for t in tks_chk):
+                schema_warnings.append(f"{iid}:MISSING_TICKET_PRICE_OR_CURRENCY")
+        else:
+            _index_base_item(item)
+        if is_extra or not base_had_raw:
+            rec = _build_raw_search_record(
+                legs=item.get("legs") or [],
+                tickets=item.get("tickets") or [],
+                record_type=f"MERGED_{str((item.get('tickets') or [{}])[0].get('verification_tier') or 'DISCOVERED').upper()}",
+                direction="ROUND_TRIP" if len(item.get("legs") or []) >= 2 else "OUTBOUND",
+                search_mode=str(search_mode or "hybrid"),
+                source=str(item.get("provider") or ((item.get("tickets") or [{}])[0].get("seller") or "Merged")),
+                status_note="INCLUDED",
+                coverage_unit=str(item.get("coverage_unit") or ""),
+            )
+            if rec and rec["record_key"] not in seen_raw_keys:
+                seen_raw_keys.add(rec["record_key"])
+                raw_records.append(rec)
+        return item
+
+    for it in base_data.get("itineraries") or []:
+        itineraries.append(_norm_it(it, is_extra=False))
+    coverage.extend(base_data.get("coverage") or [])
+
+    for extra_raw in (getattr(args, "extra", None) or []):
+        ex_data = json.loads(Path(extra_raw).resolve().read_text(encoding="utf-8"))
+        for it in ex_data.get("itineraries") or []:
+            itineraries.append(_norm_it(it, is_extra=True))
+        coverage.extend(ex_data.get("coverage") or [])
+        for r in ex_data.get("raw_search_records") or []:
+            if isinstance(r, dict):
+                rk = str(r.get("record_key") or "")
+                if rk and rk not in seen_raw_keys:
+                    seen_raw_keys.add(rk)
+                    raw_records.append(_norm_raw_rec(r))
+        if ex_data.get("price_insights") and price_insights is None:
+            price_insights = ex_data["price_insights"]
+        if ex_data.get("mode_comparison") and mode_comparison is None:
+            mode_comparison = ex_data["mode_comparison"]
+        if ex_data.get("nearby_gateway_summary") and not nearby_gateway_summary:
+            nearby_gateway_summary = list(ex_data["nearby_gateway_summary"])
+        if ex_data.get("upstream_drift_alerts"):
+            upstream_drift_alerts.extend(ex_data["upstream_drift_alerts"])
+        if ex_data.get("calendar_points"):
+            calendar_points.extend(ex_data["calendar_points"])
+        if str(ex_data.get("notes") or "").strip():
+            notes_parts.append(str(ex_data["notes"]).strip())
+
+    # Deduplicate coverage units preserving latest entry per unit_key
+    dedup_cov: list[dict[str, Any]] = []
+    seen_cov: dict[str, int] = {}
+    for c in coverage:
+        uk = str(c.get("unit_key") or "")
+        if uk:
+            if uk in seen_cov:
+                dedup_cov[seen_cov[uk]] = c
+            else:
+                seen_cov[uk] = len(dedup_cov)
+                dedup_cov.append(c)
+        else:
+            dedup_cov.append(c)
+
+    merged_payload: dict[str, Any] = {
+        "run_utc": run_utc,
+        "search_mode": search_mode,
+        "upstream_drift_alerts": upstream_drift_alerts,
+        "price_insights": price_insights,
+        "notes": " ".join(p for p in notes_parts if p),
+        "itineraries": itineraries,
+        "coverage": dedup_cov,
+        "raw_search_records": raw_records,
+    }
+    if nearby_gateway_summary:
+        merged_payload["nearby_gateway_summary"] = nearby_gateway_summary
+    if mode_comparison:
+        merged_payload["mode_comparison"] = mode_comparison
+    if calendar_points:
+        merged_payload["calendar_points"] = calendar_points
+
+    out_path = Path(args.output).resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(merged_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    summary = {
+        "status": "OK" if not missing_evidence else "WARN_MISSING_EVIDENCE",
+        "output": str(out_path),
+        "itineraries_count": len(itineraries),
+        "coverage_count": len(dedup_cov),
+        "raw_search_records_count": len(raw_records),
+        "aliases_normalized": aliases_normalized,
+        "baggage_aliases_backfilled": baggage_aliases_backfilled,
+        "flat_legs_normalized": flat_legs_normalized,
+        "tier_aliases_normalized": tier_aliases_normalized,
+        "aligned_count": aligned_count,
+        "alignment_warnings": alignment_warnings,
+        "schema_warnings": schema_warnings,
+        "missing_evidence_count": len(missing_evidence),
+        "missing_evidence": missing_evidence,
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_rerank(args: argparse.Namespace) -> int:
+    """Fast local re-ranking & export from an existing captured payload JSON without re-fetching flights."""
+    return cmd_query(args)
+
+
 def cmd_sidecar_template(args: argparse.Namespace) -> int:
     cfg = _load_config(args.task_key)
     tdir = _task_dir(args.task_key)
@@ -3242,6 +3743,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--no-region-radar", action="store_true", help="Disable 3-call Kiwi Region Wide-Radar Seed on regional sweeps")
     p_s.add_argument("--smart-diy3", action="store_true", help="Stitch 3-ticket Smart DIY3 (intercontinental gateway + Ryanair/Wizz Air LCC hop) deals")
     p_s.add_argument("--expand-origin-gateways", action="store_true", help="Opt-in (default OFF): also search nearby intercontinental origin hubs (e.g. HKG/ICN/XMN/CAN for PVG/SHA)")
+    p_s.add_argument("--expand-dest-gateways", action="store_true", help="Opt-in (default OFF): also search nearby intercontinental destination hubs + feeders (symmetric for reverse regional sweeps like EUROPE->SHANGHAI)")
+    p_s.add_argument("--expand-gateways", action="store_true", help="Opt-in bidirectional alias: automatically expands nearby intercontinental hubs on whichever side is the single-city metro end")
     p_s.add_argument("--search-mode", choices=["hybrid", "browser_only", "dual_compare"], default="hybrid", help="hybrid (Rule B default), browser_only (Rule A zero-API Explore+8-10 hub plan), or dual_compare (Rule A+B)")
     p_s.add_argument("--checked-bags", type=int, default=0, choices=[0, 1, 2], help="Checked hold bags per adult for Kiwi native filter (default: 0 for backpacker bare fares)")
     p_s.add_argument("--arrive-before", default=None, help="Optional hard return arrival cutoff YYYY-MM-DDTHH:MM:SS (prunes late return legs)")
@@ -3305,7 +3808,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_q.add_argument("--lang", choices=["zh", "en"], default=None, help="Output language for brief, Excel & HTML (zh or en)")
     p_q.add_argument("--display-currency", default=None, help="Display currency for brief, Excel & HTML (CNY/USD/EUR/GBP/JPY/HKD/SGD/AUD/CAD)")
     p_q.add_argument("--search-mode", choices=["hybrid", "browser_only", "dual_compare"], default=None, help="Override search mode label/hash (hybrid, browser_only, dual_compare)")
+    p_q.add_argument("--exclude-countries", default="", help="Comma-separated ISO country codes to exclude (auto-enables EXCLUDE_ONLY policy unless --visa-policy is set)")
+    p_q.add_argument("--exclude-airports", default="", help="Comma-separated IATA airport codes to exclude (e.g. ALG; auto-enables EXCLUDE_ONLY policy)")
+    p_q.add_argument("--visa-policy", choices=["ANNOTATE_ONLY", "EXCLUDE_ONLY", "HARD_FILTER"], default=None, help="Override visa filtering policy")
     p_q.set_defaults(func=cmd_query)
+
+    p_rr = sub.add_parser("rerank", help="Fast local re-ranking & export from a captured payload JSON (supports --exclude-countries / --exclude-airports)")
+    p_rr.add_argument("--config", required=True)
+    p_rr.add_argument("--input", required=True)
+    p_rr.add_argument("--offline-fx", default=None)
+    p_rr.add_argument("--currencies", default="")
+    p_rr.add_argument("--now", default=None)
+    p_rr.add_argument("--allow-missing-evidence", action="store_true")
+    p_rr.add_argument("--export-excel-dir", default=None)
+    p_rr.add_argument("--export-html-dir", default=None)
+    p_rr.add_argument("--export-ics-dir", default=None)
+    p_rr.add_argument("--lang", choices=["zh", "en"], default=None)
+    p_rr.add_argument("--display-currency", default=None)
+    p_rr.add_argument("--search-mode", choices=["hybrid", "browser_only", "dual_compare"], default=None)
+    p_rr.add_argument("--exclude-countries", default="", help="Comma-separated country codes to exclude (e.g. DZ)")
+    p_rr.add_argument("--exclude-airports", default="", help="Comma-separated airport IATA codes to exclude (e.g. ALG)")
+    p_rr.add_argument("--visa-policy", choices=["ANNOTATE_ONLY", "EXCLUDE_ONLY", "HARD_FILTER"], default=None)
+    p_rr.set_defaults(func=cmd_rerank)
+
+    p_mq = sub.add_parser("merge-quotes", help="Deterministically merge base keyless search JSON + browser/L3 quote JSONs with alias normalization & evidence validation")
+    p_mq.add_argument("--base", required=True, help="Base search JSON path")
+    p_mq.add_argument("--extra", action="append", default=[], help="Additional browser/L3 quote JSON path (repeatable)")
+    p_mq.add_argument("--evidence-dir", default=None, help="Optional evidence directory for resolving relative evidence_path filenames")
+    p_mq.add_argument("--align-schedule-from-base", action="store_true", help="Align shorthand extra browser quotes (missing timestamps) to exact unique flight templates in --base (never guesses on ambiguity)")
+    p_mq.add_argument("--output", required=True, help="Merged payload JSON output path")
+    p_mq.set_defaults(func=cmd_merge_quotes)
 
     p_oj = sub.add_parser("compose-openjaw", help="Compose open-jaw DIY2/DIY3 itineraries from outbound & inbound one-ways")
     p_oj.add_argument("--input", required=True)

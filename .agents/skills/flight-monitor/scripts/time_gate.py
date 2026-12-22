@@ -567,6 +567,18 @@ def evaluate_schedule_gate(
 
 VALID_SEARCH_MODES = ("hybrid", "browser_only", "dual_compare")
 
+# Legacy IATA airport codes renamed in official schedules (e.g., Trip.com FRU vs Kiwi/Google BSZ for Bishkek Manas)
+LEGACY_AIRPORT_ALIASES: dict[str, str] = {
+    "FRU": "BSZ",
+    "TSE": "NQZ",
+}
+
+
+def normalize_airport_alias(iata: str | None) -> str:
+    """Normalize legacy/deprecated IATA airport codes to their current canonical IATA code."""
+    code = str(iata or "").strip().upper()
+    return LEGACY_AIRPORT_ALIASES.get(code, code)
+
 
 def normalize_search_mode(raw: Any) -> str:
     """Normalize search_mode aliases into canonical 'hybrid' | 'browser_only' | 'dual_compare'."""
@@ -605,7 +617,7 @@ def compute_conditions_key(config: dict[str, Any]) -> str:
     passports = sorted(set(coerce_code_list(raw_passport)))
     if passports and passports != ["CN"]:
         canonical_payload["passports"] = passports
-    if visa_policy == "HARD_FILTER":
+    if visa_policy in ("HARD_FILTER", "EXCLUDE_ONLY"):
         held = set(coerce_code_list(uv.get("held")))
         for p_cc in passports or ["CN"]:
             held.add(p_cc)
@@ -626,6 +638,15 @@ def compute_conditions_key(config: dict[str, Any]) -> str:
         excl_cc = sorted(excl_set)
         if excl_cc:
             canonical_payload["excluded_transit_countries"] = excl_cc
+        excl_ap = sorted(
+            {
+                normalize_airport_alias(a)
+                for a in (config.get("excluded_transit_airports") or [])
+                if str(a).strip()
+            }
+        )
+        if excl_ap:
+            canonical_payload["excluded_transit_airports"] = excl_ap
     transfer_rules = config.get("transfer_rules")
     if isinstance(transfer_rules, dict) and transfer_rules:
         canonical_payload["transfer_rules"] = transfer_rules

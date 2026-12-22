@@ -44,6 +44,8 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "region_radar": {"type": "boolean", "default": True, "description": "Enable 3-call Kiwi Region Wide-Radar Seed on regional sweeps"},
                 "smart_diy3": {"type": "boolean", "default": False, "description": "Also sweep European regional LCCs (Ryanair/Wizz Air) and auto-stitch 3-ticket gateway+hop DIY itineraries"},
                 "expand_origin_gateways": {"type": "boolean", "default": False, "description": "Opt-in (default false): also expand origin pool with nearby intercontinental hubs (e.g. HKG/ICN/XMN/CAN for PVG/SHA)"},
+                "expand_dest_gateways": {"type": "boolean", "default": False, "description": "Opt-in (default false): also expand destination nearby intercontinental hubs + feeders (symmetric for reverse regional sweeps like EUROPE->SHANGHAI)"},
+                "expand_gateways": {"type": "boolean", "default": False, "description": "Opt-in bidirectional alias: automatically expands nearby intercontinental hubs on whichever side is the single-city metro end"},
                 "search_mode": {"type": "string", "enum": ["hybrid", "browser_only", "dual_compare"], "default": "hybrid", "description": "hybrid (Rule B default), browser_only (Rule A zero-API Explore+8-10 hub plan), or dual_compare (Rule A+B cross-check)"},
                 "checked_bags": {"type": "integer", "default": 0, "minimum": 0, "maximum": 2, "description": "Checked hold bags per adult (0 = extreme backpacker bare fare; 0-2)"},
                 "arrive_before_local": {"type": "string", "description": "Optional return arrival deadline YYYY-MM-DDTHH:MM:SS"},
@@ -143,7 +145,11 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         from time_gate import normalize_search_mode
 
         s_mode = normalize_search_mode(args.get("search_mode"))
-        exp_gw = bool(args.get("expand_origin_gateways", False))
+        origs = expand_airport_spec(str(args["origin"]))
+        dests = expand_airport_spec(str(args["destination"]))
+        exp_both = bool(args.get("expand_gateways", False))
+        exp_gw = bool(args.get("expand_origin_gateways", False)) or (exp_both and len(origs) <= len(dests))
+        exp_dest_gw = bool(args.get("expand_dest_gateways", False)) or (exp_both and len(dests) < len(origs))
         if s_mode == "browser_only":
             return build_browser_only_plan(
                 origins=str(args["origin"]),
@@ -159,10 +165,9 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 currency=str(args.get("currency") or "CNY"),
                 open_jaw=bool(args.get("open_jaw") or args.get("smart_diy3")),
                 expand_origin_gateways_opt=exp_gw,
+                expand_dest_gateways_opt=exp_dest_gw,
             )
 
-        origs = expand_airport_spec(str(args["origin"]))
-        dests = expand_airport_spec(str(args["destination"]))
         per_day_opt = bool(args.get("per_day", True))
         use_multi = (
             len(origs) > 1
@@ -170,6 +175,7 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             or bool(args.get("open_jaw"))
             or bool(args.get("smart_diy3"))
             or exp_gw
+            or exp_dest_gw
             or s_mode == "dual_compare"
             or bool(args.get("depart_date_end"))
             or bool(args.get("return_date_end"))
@@ -193,6 +199,7 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 region_radar=bool(args.get("region_radar", True)),
                 smart_diy3=bool(args.get("smart_diy3")),
                 expand_origin_gateways_opt=exp_gw,
+                expand_dest_gateways_opt=exp_dest_gw,
                 search_mode=s_mode,
                 arrive_before_local=args.get("arrive_before_local"),
                 arrive_before_tz=args.get("arrive_before_tz") or "Asia/Shanghai",
