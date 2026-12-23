@@ -410,7 +410,7 @@ def export_interactive_html(
     if gw_sum_h:
         gw_items_h: list[str] = []
         arr_h = "->" if is_en else "→"
-        for g in gw_sum_h[:6]:
+        for g in gw_sum_h[:8]:
             if not isinstance(g, dict):
                 continue
             gc = str(g.get("gateway") or "").strip().upper()
@@ -436,7 +436,8 @@ def export_interactive_html(
                     fd_o = str(fd.get("origin") or ("" if is_origin_gw else gc)).strip().upper()
                     fd_d = str(fd.get("dest") or (gc if is_origin_gw else "")).strip().upper()
                     fd_rt = f"{fd_o}{arr_h}{fd_d}" if (fd_o and fd_d) else gc
-                    fd_b = f"{fd_rt} {_fmt_cny(_to_disp(fd.get('approx_cny')))}"
+                    fd_m = (" [HSR]" if is_en else " [高铁]") if str(fd.get("mode") or "").strip().upper() == "HSR" else ""
+                    fd_b = f"{fd_rt}{fd_m} {_fmt_cny(_to_disp(fd.get('approx_cny')))}"
                 db = [b for b in ((fd_b, lh_b) if is_origin_gw else (lh_b, fd_b)) if b]
                 det = f" ({' + '.join(db)})" if db else ""
                 unver = (

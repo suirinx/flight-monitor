@@ -1037,7 +1037,7 @@ def export_and_verify_excel(
         if not gws:
             return ""
         parts_g: list[str] = []
-        for g in gws[:6]:
+        for g in gws[:8]:
             if not isinstance(g, dict):
                 continue
             gc = str(g.get("gateway") or "").strip().upper()
@@ -1064,7 +1064,8 @@ def export_and_verify_excel(
                     fd_o = str(fd.get("origin") or ("" if is_origin_gw else gc)).strip().upper()
                     fd_d = str(fd.get("dest") or (gc if is_origin_gw else "")).strip().upper()
                     fd_rt = f"{fd_o}{arr_s}{fd_d}" if (fd_o and fd_d) else gc
-                    fd_b = f"{fd_rt} {eff_ccy} {_to_disp_num(fd.get('approx_cny')):,.0f}"
+                    fd_m = (" [HSR]" if is_en else " [高铁]") if str(fd.get("mode") or "").strip().upper() == "HSR" else ""
+                    fd_b = f"{fd_rt}{fd_m} {eff_ccy} {_to_disp_num(fd.get('approx_cny')):,.0f}"
                 db = [b for b in ((fd_b, lh_b) if is_origin_gw else (lh_b, fd_b)) if b]
                 det = f" ({' + '.join(db)})" if db else ""
                 unver = (

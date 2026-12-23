@@ -43,7 +43,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "merge_city_inbound": {"type": "boolean", "default": True, "description": "Merge same-city metro targets on inbound wide sweeps (>=15 hubs); outbound ALWAYS stays unmerged"},
                 "region_radar": {"type": "boolean", "default": True, "description": "Enable 3-call Kiwi Region Wide-Radar Seed on regional sweeps"},
                 "smart_diy3": {"type": "boolean", "default": False, "description": "Also sweep European regional LCCs (Ryanair/Wizz Air) and auto-stitch 3-ticket gateway+hop DIY itineraries"},
-                "expand_origin_gateways": {"type": "boolean", "default": False, "description": "Opt-in (default false): also expand origin pool with nearby intercontinental hubs (e.g. HKG/ICN/XMN/CAN for PVG/SHA)"},
+                "expand_origin_gateways": {"type": "boolean", "default": False, "description": "Opt-in (default false): also expand origin pool with nearby intercontinental/1h-HSR hubs (e.g. HKG/ICN/XMN/CAN/PEK/PKX/HGH/NKG for PVG/SHA)"},
                 "expand_dest_gateways": {"type": "boolean", "default": False, "description": "Opt-in (default false): also expand destination nearby intercontinental hubs + feeders (symmetric for reverse regional sweeps like EUROPE->SHANGHAI)"},
                 "expand_gateways": {"type": "boolean", "default": False, "description": "Opt-in bidirectional alias: automatically expands nearby intercontinental hubs on whichever side is the single-city metro end"},
                 "search_mode": {"type": "string", "enum": ["hybrid", "browser_only", "dual_compare"], "default": "hybrid", "description": "hybrid (Rule B default), browser_only (Rule A zero-API Explore+8-10 hub plan), or dual_compare (Rule A+B cross-check)"},

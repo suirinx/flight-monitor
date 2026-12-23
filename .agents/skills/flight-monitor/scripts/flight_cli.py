@@ -2293,7 +2293,7 @@ def _render_brief_from_conn(
     gw_sum = analytics.get("nearby_gateway_summary") if isinstance(analytics.get("nearby_gateway_summary"), list) else []
     if gw_sum:
         gw_parts: list[str] = []
-        for g in gw_sum[:6]:
+        for g in gw_sum[:8]:
             if not isinstance(g, dict):
                 continue
             gw_code = str(g.get("gateway") or "").strip().upper()
@@ -2321,7 +2321,12 @@ def _render_brief_from_conn(
                     fd_o = str(fd.get("origin") or ("" if is_origin_gw else gw_code)).strip().upper()
                     fd_d = str(fd.get("dest") or (gw_code if is_origin_gw else "")).strip().upper()
                     fd_rt = f"{fd_o}{arr_s}{fd_d}" if (fd_o and fd_d) else gw_code
-                    fd_bit = f"{fd_rt} {_fmt_m(fd['approx_cny'])}"
+                    fd_mode_tag = (
+                        (" [HSR]" if is_en else " [高铁]")
+                        if str(fd.get("mode") or "").strip().upper() == "HSR"
+                        else ""
+                    )
+                    fd_bit = f"{fd_rt}{fd_mode_tag} {_fmt_m(fd['approx_cny'])}"
                 detail_bits = [b for b in ((fd_bit, lh_bit) if is_origin_gw else (lh_bit, fd_bit)) if b]
                 det_s = f" ({' + '.join(detail_bits)})" if detail_bits else ""
                 unver_s = (
@@ -3278,7 +3283,23 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
     upstream_drift_alerts = list(base_data.get("upstream_drift_alerts") or [])
     calendar_points = list(base_data.get("calendar_points") or [])
     search_mode = base_data.get("search_mode") or "hybrid"
-    run_utc = str(base_data.get("run_utc") or datetime.now(timezone.utc).isoformat(timespec="seconds"))
+    extra_files = list(getattr(args, "extra", None) or [])
+    keep_base_ts = bool(getattr(args, "keep_base_timestamp", False))
+    now_merge_dt = datetime.now(timezone.utc)
+    now_merge_utc = now_merge_dt.isoformat(timespec="seconds")
+    base_run_utc = str(base_data.get("run_utc") or "").strip()
+    run_utc = base_run_utc or now_merge_utc
+    if extra_files and not keep_base_ts:
+        if base_run_utc:
+            try:
+                b_dt = datetime.fromisoformat(base_run_utc.replace("Z", "+00:00"))
+                if b_dt.tzinfo is None:
+                    b_dt = b_dt.replace(tzinfo=timezone.utc)
+                run_utc = base_run_utc if b_dt > now_merge_dt else now_merge_utc
+            except Exception:
+                run_utc = now_merge_utc
+        else:
+            run_utc = now_merge_utc
 
     aliases_normalized = 0
     baggage_aliases_backfilled = 0
@@ -3635,7 +3656,73 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         itineraries.append(_norm_it(it, is_extra=False))
     coverage.extend(base_data.get("coverage") or [])
 
-    for extra_raw in (getattr(args, "extra", None) or []):
+    def _merge_nearby_gateways(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Merge & deduplicate nearby_gateway_summary by (gateway, direction), preferring complete/feasible & cheaper entries."""
+        import math
+
+        merged_g: list[dict[str, Any]] = []
+        idx_by_key: dict[tuple[str, str], int] = {}
+        idx_by_gw: dict[str, int] = {}
+
+        def _gw_rank(g: dict[str, Any]) -> tuple[int, float]:
+            comb_v = g.get("combined_flight_est_cny")
+            try:
+                c_num = float(comb_v) if comb_v is not None else float("nan")
+            except Exception:
+                c_num = float("nan")
+            if math.isfinite(c_num):
+                feas = g.get("connection_feasible")
+                f_tier = 0 if feas is True else (1 if feas is None else 2)
+                return (f_tier, c_num)
+            lh_v = (g.get("long_haul_best") or {}).get("approx_cny") if isinstance(g.get("long_haul_best"), dict) else None
+            try:
+                lh_num = float(lh_v) if lh_v is not None else float("nan")
+            except Exception:
+                lh_num = float("nan")
+            if math.isfinite(lh_num):
+                return (3, lh_num)
+            return (4, float("inf"))
+
+        for raw_in in [*existing, *incoming]:
+            if not isinstance(raw_in, dict):
+                continue
+            gw_u = str(raw_in.get("gateway") or "").strip().upper()
+            dir_u = str(raw_in.get("direction") or "").strip().upper()
+            if not gw_u:
+                continue
+            hit_idx = idx_by_key.get((gw_u, dir_u))
+            upgraded_blank = False
+            if hit_idx is None and not dir_u:
+                hit_idx = idx_by_gw.get(gw_u)
+            elif hit_idx is None and (gw_u, "") in idx_by_key:
+                hit_idx = idx_by_key[(gw_u, "")]
+                upgraded_blank = True
+            if hit_idx is None:
+                new_i = len(merged_g)
+                merged_g.append(dict(raw_in))
+                idx_by_key[(gw_u, dir_u)] = new_i
+                idx_by_gw.setdefault(gw_u, new_i)
+            else:
+                if _gw_rank(raw_in) < _gw_rank(merged_g[hit_idx]):
+                    prev_dir = str(merged_g[hit_idx].get("direction") or "").strip().upper()
+                    new_obj = dict(raw_in)
+                    if not dir_u and prev_dir:
+                        new_obj["direction"] = prev_dir
+                    merged_g[hit_idx] = new_obj
+                    if upgraded_blank or (not prev_dir and dir_u):
+                        idx_by_key.pop((gw_u, ""), None)
+                        idx_by_key[(gw_u, dir_u)] = hit_idx
+                elif upgraded_blank and dir_u:
+                    # Existing directionless entry won on rank; preserve its direction if empty or re-key cleanly
+                    merged_g[hit_idx].setdefault("direction", dir_u)
+                    if not str(merged_g[hit_idx].get("direction") or "").strip():
+                        merged_g[hit_idx]["direction"] = dir_u
+                    idx_by_key.pop((gw_u, ""), None)
+                    idx_by_key[(gw_u, dir_u)] = hit_idx
+        merged_g.sort(key=_gw_rank)
+        return merged_g
+
+    for extra_raw in extra_files:
         ex_data = json.loads(Path(extra_raw).resolve().read_text(encoding="utf-8"))
         for it in ex_data.get("itineraries") or []:
             itineraries.append(_norm_it(it, is_extra=True))
@@ -3650,8 +3737,8 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             price_insights = ex_data["price_insights"]
         if ex_data.get("mode_comparison") and mode_comparison is None:
             mode_comparison = ex_data["mode_comparison"]
-        if ex_data.get("nearby_gateway_summary") and not nearby_gateway_summary:
-            nearby_gateway_summary = list(ex_data["nearby_gateway_summary"])
+        if isinstance(ex_data.get("nearby_gateway_summary"), list) and ex_data["nearby_gateway_summary"]:
+            nearby_gateway_summary = _merge_nearby_gateways(nearby_gateway_summary, ex_data["nearby_gateway_summary"])
         if ex_data.get("upstream_drift_alerts"):
             upstream_drift_alerts.extend(ex_data["upstream_drift_alerts"])
         if ex_data.get("calendar_points"):
@@ -3659,11 +3746,11 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         if str(ex_data.get("notes") or "").strip():
             notes_parts.append(str(ex_data["notes"]).strip())
 
-    # Deduplicate coverage units preserving latest entry per unit_key
+    # Deduplicate coverage units preserving latest entry per unit_key, then flag aggregated planned != 0/1
     dedup_cov: list[dict[str, Any]] = []
     seen_cov: dict[str, int] = {}
     for c in coverage:
-        uk = str(c.get("unit_key") or "")
+        uk = str(c.get("unit_key") or "") if isinstance(c, dict) else ""
         if uk:
             if uk in seen_cov:
                 dedup_cov[seen_cov[uk]] = c
@@ -3672,6 +3759,23 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 dedup_cov.append(c)
         else:
             dedup_cov.append(c)
+    for c_idx, c in enumerate(dedup_cov):
+        if isinstance(c, dict) and "planned" in c and c.get("planned") is not None:
+            raw_p = c.get("planned")
+            is_unit_p = (
+                isinstance(raw_p, bool)
+                or (isinstance(raw_p, int) and raw_p in (0, 1))
+                or (isinstance(raw_p, float) and raw_p in (0.0, 1.0))
+            )
+            if not is_unit_p:
+                try:
+                    p_int = int(str(raw_p).strip())
+                    is_unit_p = p_int in (0, 1)
+                except Exception:
+                    is_unit_p = False
+            if not is_unit_p:
+                c_lbl = str(c.get("unit_key") or f"row#{c_idx}")
+                schema_warnings.append(f"coverage:{c_lbl}:NON_UNIT_PLANNED({raw_p})_MUST_BE_0_OR_1")
 
     merged_payload: dict[str, Any] = {
         "run_utc": run_utc,
@@ -3730,14 +3834,15 @@ def cmd_sidecar_template(args: argparse.Namespace) -> int:
         f"按 {PROJECT_ROOT.as_posix()}/.agents/skills/flight-monitor/SKILL.md 执行任务 {args.task_key} 本轮机票监控"
         f"（优先使用工作区根目录 .\\fcli.ps1 或 ./fcli.sh 快速启动器）。"
         f"先运行 gate 门控：若 SKIP_FAR_SLOT / COOLDOWN_SKIP / PAUSED / STOPPED 则直接按规结束；若 RUN 则按序执行："
-        f"Stage 2.0 Chrome 远程调试前置握手门禁（先 1 路 browser 子代理 list_pages 探活，确认用户已点“允许/Allow”连通后才启动全流程，绝不跳过 Google Flights 或 Trip.com）-> "
+        f"Stage 2.0 浏览器前置探活握手门禁（先 1 路 browser 子代理探活：内置隔离 webview_browser 直接校验连通与 BROWSER_HOST_FACTS、无需 Allow 弹窗；外接 Chrome DevTools MCP 时先 list_pages 等待用户点击“允许/Allow”，确认连通后才启动全流程，绝不跳过 Google Flights 或 Trip.com）-> "
         f"fx -> plan-coverage -> "
         f"L0/L1 零 API Key 广域海选（search --providers fast 即 Kiwi 原生参数 / Ryanair / Wizz Air，支持往返联程混合、开口程与 Smart DIY3，不撞 Google urllib 边缘限流，自动输出 browser_verification_plan，标 DISCOVERED）+ "
         f"浏览器慢速稳查 Google Flights（精准 tfs= 直链；Explore 探索地图仅作可选扩池雷达绝不圈定范围）+ Trip.com（亚洲/中国出发压价与免费托运主力）+ 航司官网，对入围 TOP5 完成 ≥2 独立源双源交叉认证与 L3 终核"
         f"（以极致低价 TICKET_TOTAL 为最高优先级；签证按 user_visas 护照国籍/已有签证 + 全球 40+ 护照 / 199 国签证库自动全量打标，默认 ANNOTATE_ONLY，仅显式 HARD_FILTER 时剔除；"
-        f"仅使用 Antigravity browser 子代理，禁用无头 agent-browser 跑三家聚合站，并发上限 <=2，严禁触碰用户原有标签页，仅操作自身 new_page 白名单；"
-        f"单页超时 15s 或遇 403/空白页立即快速回退不死等；Google Flights 外链 404 时直访航司官网核价；遇 CAPTCHA 立即熔断严禁绕过；"
-        f"进入 L3 核价前先关闭中间搜索标签页，顺序 L3 核价每路子代理复用单一标签页以控内存，统一无参调用 take_screenshot(fullPage=true) 由主 Agent 拷贝至 evidence/<run_id>/ 并执行 compress-evidence evidence/<run_id> --in-place 压缩留证；"
+        f"仅使用 Antigravity browser 子代理，禁用无头 agent-browser 跑三家聚合站，并发上限 <=2，严禁触碰用户原有标签页；"
+        f"Trip.com L1/L2 广度扫价与 L3 结算终核解耦（单会话连查 >24 组后勿直接点结算，L3 优先走航司官网与 Kiwi 原生短链，需 Trip.com L3 时用新会话/冷却后再核）；"
+        f"单页超时 30s 或遇 403/空白页立即快速回退不死等；Google Flights 外链 404 时直访航司官网核价；遇 CAPTCHA 立即熔断严禁绕过；"
+        f"进入 L3 核价前先关闭中间搜索标签页，顺序 L3 核价每路子代理复用单一标签页以控内存，截图同步兼容 browser_evidence/<subagent_id>/final_step_<N>.png（内置 webview_browser）与 Chrome DevTools 临时路径并拷贝至 evidence/<run_id>/ 后执行 compress-evidence evidence/<run_id> --in-place 压缩留证；"
         f"全部查票与截图落盘完成后关闭本次自身新开标签页并按精确 ID 清理对应 browser 子代理，严禁 kill_all）-> "
         f"单进程合并执行 ingest {args.task_key} --run-id <run_id> --input <json> --export-excel --export-html --export-ics --render-brief [--lang zh|en] [--display-currency CNY]"
         f"（一次生成主榜 TOP10 + 零待核过境签最优 TOP5 + 含托运行李最优 TOP5 + 双源认证标牌、SQLite 购票时机建议 buy-advice、多币种已核验 Excel、离线交互 HTML 看板、.ics 航班日历及简报）。"
@@ -3796,8 +3901,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--no-merge-city-inbound", action="store_true", help="Disable automatic metro city merge on inbound wide sweeps (>=15 hubs)")
     p_s.add_argument("--no-region-radar", action="store_true", help="Disable 3-call Kiwi Region Wide-Radar Seed on regional sweeps")
     p_s.add_argument("--smart-diy3", action="store_true", help="Stitch 3-ticket Smart DIY3 (intercontinental gateway + Ryanair/Wizz Air LCC hop) deals")
-    p_s.add_argument("--expand-origin-gateways", action="store_true", help="Opt-in (default OFF): also search nearby intercontinental origin hubs (e.g. HKG/ICN/XMN/CAN for PVG/SHA)")
-    p_s.add_argument("--expand-dest-gateways", action="store_true", help="Opt-in (default OFF): also search nearby intercontinental destination hubs + feeders (symmetric for reverse regional sweeps like EUROPE->SHANGHAI)")
+    p_s.add_argument("--expand-origin-gateways", action="store_true", help="Opt-in (default OFF): also search nearby intercontinental/1h-HSR origin hubs (e.g. HKG/ICN/XMN/CAN/PEK/PKX/HGH/NKG for PVG/SHA)")
+    p_s.add_argument("--expand-dest-gateways", action="store_true", help="Opt-in (default OFF): also search nearby intercontinental/1h-HSR destination hubs + feeders (symmetric for reverse regional sweeps like EUROPE->SHANGHAI)")
     p_s.add_argument("--expand-gateways", action="store_true", help="Opt-in bidirectional alias: automatically expands nearby intercontinental hubs on whichever side is the single-city metro end")
     p_s.add_argument("--search-mode", choices=["hybrid", "browser_only", "dual_compare"], default="hybrid", help="hybrid (Rule B default), browser_only (Rule A zero-API Explore+8-10 hub plan), or dual_compare (Rule A+B)")
     p_s.add_argument("--checked-bags", type=int, default=0, choices=[0, 1, 2], help="Checked hold bags per adult for Kiwi native filter (default: 0 for backpacker bare fares)")
@@ -3890,6 +3995,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mq.add_argument("--extra", action="append", default=[], help="Additional browser/L3 quote JSON path (repeatable)")
     p_mq.add_argument("--evidence-dir", default=None, help="Optional evidence directory for resolving relative evidence_path filenames")
     p_mq.add_argument("--align-schedule-from-base", action="store_true", help="Align shorthand extra browser quotes (missing timestamps) to exact unique flight templates in --base (never guesses on ambiguity)")
+    p_mq.add_argument("--keep-base-timestamp", action="store_true", help="Keep --base run_utc instead of refreshing to completion UTC when --extra files are merged")
     p_mq.add_argument("--output", required=True, help="Merged payload JSON output path")
     p_mq.set_defaults(func=cmd_merge_quotes)
 

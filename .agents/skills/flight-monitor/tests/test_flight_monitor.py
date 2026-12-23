@@ -4647,13 +4647,13 @@ class TestCLISmoke(unittest.TestCase):
             self.assertEqual(exact_urls[0]["date"], "2027-02-07")
             self.assertIn("ddate=2027-02-07", exact_urls[0]["trip_com_url"])
 
-            # Rule B #5: Opt-in expand_origin_gateways adds HKG/ICN/XMN/CAN when explicitly enabled
+            # Rule B #5 / Rev 24 #5: Opt-in expand_origin_gateways adds HKG/ICN/XMN/CAN + PEK/PKX/HGH/NKG when explicitly enabled
             res_gw = se.search_multi_airport(
                 "PVG,SHA", "MAD", "2027-02-06", return_date="2027-02-12", open_jaw=True,
                 expand_origin_gateways_opt=True, providers="fast",
             )
             self.assertTrue(res_gw["query"]["origin_gateways_expanded"])
-            self.assertEqual(res_gw["query"]["origin_gateways_added"], ["HKG", "ICN", "XMN", "CAN"])
+            self.assertEqual(res_gw["query"]["origin_gateways_added"], ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"])
             self.assertIn("HKG", res_gw["query"]["origins"])
 
             # Verify intra-Europe pair STILL queries Ryanair/WizzAir!
@@ -5322,9 +5322,9 @@ class TestCLISmoke(unittest.TestCase):
         # Verify PVG & SHA were merged into Shanghai (not separate PVG + SHA calls for all 39 origins!)
         eu39_dests = {c[1] for c in rev_calls if c[0] in se.REGION_PRESETS["EUROPE"]}
         self.assertEqual(eu39_dests, {"Shanghai"})
-        # Verify destination nearby gateways (HKG/ICN/XMN/CAN) + feeders ran and archived cleanly
+        # Verify destination nearby gateways (HKG/ICN/XMN/CAN + PEK/PKX/HGH/NKG) + feeders ran and archived cleanly
         self.assertTrue(res_rev["query"]["dest_gateways_expanded"])
-        self.assertEqual(res_rev["query"]["dest_gateways_added"], ["HKG", "ICN", "XMN", "CAN"])
+        self.assertEqual(res_rev["query"]["dest_gateways_added"], ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"])
         arch_notes = {r.get("status_note") for r in res_rev["raw_search_records"]}
         self.assertIn("NEARBY_GATEWAY_REF", arch_notes)
         self.assertIn("GATEWAY_FEEDER_REF", arch_notes)
@@ -5341,7 +5341,7 @@ class TestCLISmoke(unittest.TestCase):
             origins="EUROPE", destinations="PVG,SHA", departure_date="2027-02-11", departure_date_end="2027-02-13", expand_dest_gateways_opt=True
         )
         self.assertTrue(bo_rev["query"]["dest_gateways_expanded"])
-        self.assertEqual(bo_rev["query"]["dest_gateways_added"], ["HKG", "ICN", "XMN", "CAN"])
+        self.assertEqual(bo_rev["query"]["dest_gateways_added"], ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"])
         self.assertTrue(all(u["route"].endswith("->PVG") for u in bo_rev["stage2_deep_dive"]["google_flights_browser_urls"]))
         gf_batches = bvp.get("google_flights_batches") or []
         self.assertGreaterEqual(len(gf_batches), 5, "Must keep broad multi-batch Google Flights coverage for EUROPE!")
@@ -6353,11 +6353,11 @@ class TestCLISmoke(unittest.TestCase):
                 providers="kiwi", max_concurrency=4,
             )
 
-        # 2 origins x 39 EU hubs x 3 days = 234 + 3 radar + 4x3 gateway origin + 4x4 per-day gateway feeders (02-04..07) = 265 calls (NOT 705!)
-        self.assertEqual(len(fwd_calls), 265, f"Expected 265 calls (with per-day feeders, no 705 Cartesian blowup), got {len(fwd_calls)}")
+        # 2 origins x 39 EU hubs x 3 days = 234 + 3 radar + 8x3 gateway origin + 6x4 per-day air feeders (HGH/NKG skip air feeders via HSR) = 285 calls (NOT 705+!)
+        self.assertEqual(len(fwd_calls), 285, f"Expected 285 calls (with per-day feeders & HSR-only skip, no 705 Cartesian blowup), got {len(fwd_calls)}")
         self.assertEqual(res_fwd["query"]["origins"], ["PVG", "SHA"])
         self.assertTrue(res_fwd["query"]["origin_gateways_expanded"])
-        self.assertEqual(res_fwd["query"]["origin_gateways_added"], ["HKG", "ICN", "XMN", "CAN"])
+        self.assertEqual(res_fwd["query"]["origin_gateways_added"], ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"])
         # Verify BOTH PVG and SHA independently covered all 39 Europe hubs (zero omission!)
         pvg_dests = {c[1] for c in fwd_calls if c[0] == "PVG" and c[1] in se.REGION_PRESETS["EUROPE"]}
         sha_dests = {c[1] for c in fwd_calls if c[0] == "SHA" and c[1] in se.REGION_PRESETS["EUROPE"]}
@@ -6708,7 +6708,7 @@ class TestCLISmoke(unittest.TestCase):
             search_mode="browser_only", expand_dest_gateways_opt=True,
         )
         self.assertTrue(bo_rev_via_sma["query"]["dest_gateways_expanded"])
-        self.assertEqual(bo_rev_via_sma["query"]["dest_gateways_added"], ["HKG", "ICN", "XMN", "CAN"])
+        self.assertEqual(bo_rev_via_sma["query"]["dest_gateways_added"], ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"])
         # Reverse BVP: ALL 4 origins encoded in GF batch tfs= + /m/06wjf + acity=sha + diversified by ORIGIN!
         top_rev = [
             _mk_it(f"bud-{i}", [f"FM87{i}"], "BUD", "PVG", "2027-02-11", str(2800 + i * 10)) for i in range(4)
@@ -7099,6 +7099,500 @@ class TestCLISmoke(unittest.TestCase):
                 u = b["google_flights_url"]
                 self.assertIn("tfu=EgoIABABGAAgAigB", u, f"{label} batch missing Cheapest-expanded tfu: {u}")
                 self.assertIn("tfs=", u)
+
+    def test_v1_rev24_core_hub_floor_gateway_hsr_multiday_urls_and_driver_sync(self) -> None:
+        """Verify Rev 24 (items 1, 4, 5, 6, 7):
+        1. Trip.com schedule guaranteed EUROPE_CORE floor + single-trunk non-core feeder cap (forward & reverse);
+        4. Trip.com L1/L2 vs L3 session decoupling & L3 priority order guard;
+        5. PVG/SHA extended domestic intercontinental & 1h-HSR gateways (PEK/PKX/HGH/NKG, skipping useless air feeders on HSR-only hubs, ZH/EN zero-CJK) + merge-quotes gateway dedup merge;
+        6. Short-window (2-4d) pre-encoded google_flights_urls_by_date + merge-quotes NON_UNIT_PLANNED warning + run_utc refresh;
+        7. Browser driver alignment (built-in webview_browser + BROWSER_HOST_FACTS alongside external Chrome DevTools Allow fallback)."""
+        import base64
+        from datetime import datetime, timedelta, timezone
+        import re
+        import urllib.parse
+        from unittest import mock
+        from openpyxl import load_workbook
+        import search_engine as se
+
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+
+        def _mk_seg_it(it_id: str, segs: list[dict[str, Any]], price: str, ps: str = "DIY2") -> dict[str, Any]:
+            return {
+                "itinerary_id": it_id,
+                "purchase_structure": ps,
+                "legs": [{"leg_id": "out", "segments": segs}],
+                "tickets": [{
+                    "seller": "Kiwi.com",
+                    "seller_type": "OTA",
+                    "verification_tier": "DISCOVERED",
+                    "currency": "CNY",
+                    "price_orig": price,
+                    "booking_url": "https://kiwi.com/u/rev24",
+                }],
+            }
+
+        # --- Item 1: Single-trunk ALG feeder flood MUST NOT crowd out EUROPE_CORE hubs in Trip.com schedule ---
+        non_core_alg_hubs = [
+            "OPO", "BGY", "NAP", "WMI", "CRL", "SOF", "OTP", "STN", "LTN", "EDI",
+            "TRF", "HHN", "TSF", "MAN", "DUB", "OSL", "BEG", "SAW", "GVA", "ORY", "VCE", "BRU",
+        ]
+        flooded_rev_its = [
+            _mk_seg_it(
+                "bcn-alg",
+                [
+                    {"operating_flight_no": "AH2015", "dep_iata": "BCN", "arr_iata": "ALG", "dep_local": "2027-02-12T19:05:00", "arr_local": "2027-02-12T20:25:00"},
+                    {"operating_flight_no": "AH3082", "dep_iata": "ALG", "arr_iata": "PVG", "dep_local": "2027-02-13T08:00:00", "arr_local": "2027-02-14T04:00:00"},
+                ],
+                "2811",
+                ps="SINGLE",
+            ),
+        ]
+        for idx_h, orig_h in enumerate(non_core_alg_hubs):
+            flooded_rev_its.append(
+                _mk_seg_it(
+                    f"alg-feed-{orig_h}",
+                    [
+                        {"operating_flight_no": f"FR{100+idx_h}", "dep_iata": orig_h, "arr_iata": "BCN", "dep_local": "2027-02-12T08:00:00", "arr_local": "2027-02-12T10:30:00"},
+                        {"operating_flight_no": "AH2015", "dep_iata": "BCN", "arr_iata": "ALG", "dep_local": "2027-02-12T19:05:00", "arr_local": "2027-02-12T20:25:00"},
+                        {"operating_flight_no": "AH3082", "dep_iata": "ALG", "arr_iata": "PVG", "dep_local": "2027-02-13T08:00:00", "arr_local": "2027-02-14T04:00:00"},
+                    ],
+                    str(2900 + idx_h * 10),
+                )
+            )
+        # Also include 5 diverse-trunk NON-CORE hubs ranked BELOW all 22 AH3082 feeders!
+        # With 16 EUROPE_CORE + <=3 AH3082 non-core feeders, ALL 5 diverse-trunk non-core hubs MUST win the remaining 5 slots!
+        diverse_noncore_hubs = [
+            ("ARN", "CZ6997"), ("CPH", "SK997"), ("HEL", "AY087"), ("BER", "HU490"), ("ZAG", "TK026"),
+        ]
+        for idx_d, (d_hub, d_trunk) in enumerate(diverse_noncore_hubs):
+            flooded_rev_its.append(
+                _mk_seg_it(
+                    f"div-{d_hub}",
+                    [
+                        {"operating_flight_no": f"LH{300+idx_d}", "dep_iata": d_hub, "arr_iata": "IST", "dep_local": "2027-02-11T13:45:00", "arr_local": "2027-02-11T19:35:00"},
+                        {"operating_flight_no": d_trunk, "dep_iata": "IST", "arr_iata": "SHA", "dep_local": "2027-02-12T15:30:00", "arr_local": "2027-02-13T05:15:00"},
+                    ],
+                    str(3400 + idx_d * 10),
+                )
+            )
+        bvp_rev = se.build_browser_verification_plan(
+            origins=list(se.REGION_PRESETS["EUROPE"]),
+            destinations=["PVG", "SHA"],
+            departure_date="2027-02-11",
+            departure_date_end="2027-02-13",
+            return_date=None,
+            cabin="ECONOMY",
+            adults=1,
+            currency="CNY",
+            top_itineraries=flooded_rev_its,
+            outbound_oneways=[],
+            inbound_oneways=[],
+        )
+        trip_hubs_rev = [x["hub"] for x in bvp_rev["trip_com_interleaved_schedule"]]
+        self.assertEqual(len(trip_hubs_rev), 24)
+        self.assertEqual(len(set(trip_hubs_rev)), 24, "Trip.com hubs must be deduplicated")
+        eu_core_set = set(se.REGION_PRESETS["EUROPE_CORE"])
+        missing_core_rev = eu_core_set - set(trip_hubs_rev)
+        self.assertEqual(missing_core_rev, set(), f"EUROPE_CORE hubs MUST NOT be crowded out: missing {missing_core_rev}")
+        for d_hub, _ in diverse_noncore_hubs:
+            self.assertIn(d_hub, trip_hubs_rev, f"Diverse-trunk non-core hub {d_hub} must beat 4th+ AH3082 feeder!")
+        noncore_alg_in = [h for h in trip_hubs_rev if h in set(non_core_alg_hubs)]
+        self.assertEqual(len(noncore_alg_in), 3, f"Non-core AH3082 feeders must be capped at exactly 3 (got {noncore_alg_in})!")
+        rules_rev = bvp_rev["browser_execution_rules"]
+        self.assertTrue(rules_rev.get("trip_com_guaranteed_core_hubs_floor"))
+        self.assertEqual(rules_rev.get("trip_com_max_noncore_feeders_per_trunk"), 3)
+        # Forward region symmetry: 20 non-core destinations sharing 1 trunk must still preserve all 16 EUROPE_CORE!
+        flooded_fwd_its = [
+            _mk_seg_it(
+                f"fwd-{d}",
+                [
+                    {"operating_flight_no": "MU219", "dep_iata": "PVG", "arr_iata": "FRA", "dep_local": "2027-02-05T00:05:00", "arr_local": "2027-02-05T06:00:00"},
+                    {"operating_flight_no": f"FR{200+i}", "dep_iata": "FRA", "arr_iata": d, "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T12:00:00"},
+                ],
+                str(2400 + i * 10),
+            )
+            for i, d in enumerate(non_core_alg_hubs[:18])
+        ]
+        bvp_fwd = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"],
+            destinations=list(se.REGION_PRESETS["EUROPE"]),
+            departure_date="2027-02-05",
+            departure_date_end="2027-02-07",
+            return_date=None,
+            cabin="ECONOMY",
+            adults=1,
+            currency="CNY",
+            top_itineraries=flooded_fwd_its,
+            outbound_oneways=[],
+            inbound_oneways=[],
+        )
+        trip_hubs_fwd = [x["hub"] for x in bvp_fwd["trip_com_interleaved_schedule"]]
+        self.assertEqual(eu_core_set - set(trip_hubs_fwd), set(), "Forward EUROPE_CORE hubs must never be crowded out!")
+
+        # --- Item 4: Trip.com L1/L2 vs L3 session decoupling & L3 priority order ---
+        self.assertTrue(rules_rev.get("trip_com_decouple_l1_l2_from_l3_session"))
+        self.assertEqual(rules_rev.get("trip_com_l1_l2_max_continuous_queries_before_l3"), 24)
+        self.assertEqual(
+            rules_rev.get("l3_priority_order"),
+            ["Airline_Direct", "Kiwi_Native_Shortlink", "Trip_Com_Fresh_Or_Cooled_Session"],
+        )
+        self.assertIn("decouple", rules_rev["note"].lower())
+        bo_rev24 = se.build_browser_only_plan(
+            origins="EUROPE", destinations="PVG,SHA", departure_date="2027-02-11", departure_date_end="2027-02-13", expand_dest_gateways_opt=True
+        )
+        self.assertTrue(bo_rev24["stage3_l3_verification"].get("decouple_trip_com_l1_l2_from_l3"))
+        self.assertEqual(bo_rev24["stage3_l3_verification"].get("trip_com_l1_l2_max_continuous_queries_before_l3"), 24)
+        self.assertEqual(
+            bo_rev24["stage3_l3_verification"].get("l3_priority_order"),
+            ["Airline_Direct", "Kiwi_Native_Shortlink", "Trip_Com_Fresh_Or_Cooled_Session"],
+        )
+        self.assertIn("webview_browser", bo_rev24["verification_note"])
+        self.assertIn("BROWSER_HOST_FACTS", bo_rev24["verification_note"])
+        self.assertIn("decoupling", bo_rev24["verification_note"].lower())
+
+        # Critical Regression Guard: Expanding PVG,SHA to 8 gateways (10 origins >= 8) MUST NOT misclassify forward
+        # <8-dest searches or Rule A EUROPE sweeps as reverse regional one-way sweeps!
+        bo_fwd_south = se.build_browser_only_plan(
+            origins="PVG,SHA", destinations="SOUTH_EUROPE",
+            departure_date="2027-02-05", return_date="2027-02-12",
+            expand_origin_gateways_opt=True,
+        )
+        self.assertTrue(bo_fwd_south["stage1_explore_radar"]["urls"], "Forward SOUTH_EUROPE RT must keep Explore radar!")
+        self.assertEqual(
+            {u["kind"] for u in bo_fwd_south["stage1_explore_radar"]["urls"]},
+            {"ROUND_TRIP", "OUTBOUND_ONE_WAY"},
+        )
+        self.assertIn("BCN", bo_fwd_south["query"]["deep_dive_hubs"], "Destinations after MAD must NOT be dropped!")
+        self.assertTrue(any(u["kind"] == "ROUND_TRIP" for u in bo_fwd_south["stage2_deep_dive"]["google_flights_browser_urls"]))
+        self.assertTrue(all("dcity=sha&" in u["url"] for u in bo_fwd_south["stage2_deep_dive"]["trip_com_browser_urls"] if u["kind"] in ("ROUND_TRIP", "OUTBOUND_ONE_WAY")))
+        bo_fwd_eu = se.build_browser_only_plan(
+            origins="PVG,SHA", destinations="EUROPE",
+            departure_date="2027-02-05", return_date="2027-02-12",
+            expand_origin_gateways_opt=True,
+        )
+        self.assertIn("HKG", bo_fwd_eu["query"]["origins"])
+        self.assertEqual(bo_fwd_eu["query"]["origin_gateways_added"], ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"])
+        self.assertTrue(all("dcity=sha&" in u["url"] for u in bo_fwd_eu["stage2_deep_dive"]["trip_com_browser_urls"] if u["kind"] in ("ROUND_TRIP", "OUTBOUND_ONE_WAY")))
+        # Also verify /m/06wjf (Shanghai metro Freebase MID) stayed intact on Google Flights URLs despite 10 expanded origins!
+        gf_eu0_tfs = urllib.parse.parse_qs(urllib.parse.urlparse(bo_fwd_eu["stage2_deep_dive"]["google_flights_browser_urls"][0]["url"]).query)["tfs"][0]
+        gf_eu0_raw = base64.urlsafe_b64decode(gf_eu0_tfs + "=" * (-len(gf_eu0_tfs) % 4))
+        self.assertIn(b"/m/06wjf", gf_eu0_raw)
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "sid-fwd-rt")), \
+             mock.patch.object(se, "search_kiwi_direct", return_value={"provider": "Kiwi", "status": "NO_FARE", "itineraries": [], "manual_url": "https://kiwi.com/t"}):
+            res_fwd_rt2 = se.search_multi_airport(
+                "PVG,SHA", "MAD,BCN", "2027-02-05", return_date="2027-02-12",
+                open_jaw=True, expand_origin_gateways_opt=True, providers="kiwi",
+            )
+        bvp_fwd_rt2 = res_fwd_rt2["browser_verification_plan"]
+        self.assertEqual({e["kind"] for e in bvp_fwd_rt2["google_explore_radar"]}, {"ROUND_TRIP", "OUTBOUND_ONE_WAY"})
+        self.assertTrue(any("BCN" in u["route"] for u in bvp_fwd_rt2["google_flights_browser_urls"]), "BCN must not be dropped!")
+        self.assertTrue(any(u["kind"] == "ROUND_TRIP" for u in bvp_fwd_rt2["google_flights_browser_urls"]))
+        self.assertTrue(all("dcity=sha&" in r["trip_com_url"] for r in bvp_fwd_rt2["trip_com_interleaved_schedule"]))
+
+        # --- Item 6a: Short-window (2-4d) pre-encoded google_flights_urls_by_date ---
+        self.assertEqual(rules_rev.get("gf_short_window_preencoded_all_dates_max_days"), 4)
+        for batch in bvp_rev["google_flights_batches"]:
+            by_dt = batch.get("google_flights_urls_by_date")
+            self.assertIsInstance(by_dt, dict, "3-day window batch MUST include google_flights_urls_by_date")
+            self.assertEqual(sorted(by_dt.keys()), ["2027-02-11", "2027-02-12", "2027-02-13"])
+            for d_k, u_v in by_dt.items():
+                self.assertIn("tfs=", u_v)
+                self.assertIn("tfu=EgoIABABGAAgAigB", u_v)
+                # Ensure each date URL actually differs (distinct encoded date in tfs=)
+            self.assertEqual(len(set(by_dt.values())), 3, "Each date in google_flights_urls_by_date must encode its own date!")
+        for batch_f in bvp_fwd["google_flights_batches"]:
+            by_dt_f = batch_f.get("google_flights_urls_by_date")
+            self.assertEqual(sorted((by_dt_f or {}).keys()), ["2027-02-05", "2027-02-06", "2027-02-07"])
+        # Single-day and long (>4d) windows must NOT bloat batches with google_flights_urls_by_date
+        bvp_1d = se.build_browser_verification_plan(
+            origins=["BCN", "MAD"], destinations=["PVG", "SHA"], departure_date="2027-02-12", return_date=None,
+            cabin="ECONOMY", adults=1, currency="CNY", top_itineraries=[], outbound_oneways=[], inbound_oneways=[],
+        )
+        self.assertNotIn("google_flights_urls_by_date", bvp_1d["google_flights_batches"][0])
+        bvp_7d = se.build_browser_verification_plan(
+            origins=["BCN", "MAD"], destinations=["PVG", "SHA"], departure_date="2027-02-11", departure_date_end="2027-02-17", return_date=None,
+            cabin="ECONOMY", adults=1, currency="CNY", top_itineraries=[], outbound_oneways=[], inbound_oneways=[],
+        )
+        self.assertNotIn("google_flights_urls_by_date", bvp_7d["google_flights_batches"][0])
+        # Round-trip short windows: 2 dep x 2 ret -> 4 keys; 1 dep x 3 ret -> 3 keys; 3 dep x 1 ret -> 3 keys
+        bvp_rt22 = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"], destinations=["MAD", "BCN"],
+            departure_date="2027-02-05", departure_date_end="2027-02-06",
+            return_date="2027-02-12", return_date_end="2027-02-13",
+            cabin="ECONOMY", adults=1, currency="CNY", top_itineraries=[], outbound_oneways=[], inbound_oneways=[],
+        )
+        self.assertEqual(
+            sorted((bvp_rt22["google_flights_batches"][0].get("google_flights_urls_by_date") or {}).keys()),
+            ["2027-02-05..2027-02-12", "2027-02-05..2027-02-13", "2027-02-06..2027-02-12", "2027-02-06..2027-02-13"],
+        )
+        bvp_rt13 = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"], destinations=["MAD", "BCN"],
+            departure_date="2027-02-05", return_date="2027-02-11", return_date_end="2027-02-13",
+            cabin="ECONOMY", adults=1, currency="CNY", top_itineraries=[], outbound_oneways=[], inbound_oneways=[],
+        )
+        self.assertEqual(
+            sorted((bvp_rt13["google_flights_batches"][0].get("google_flights_urls_by_date") or {}).keys()),
+            ["2027-02-05..2027-02-11", "2027-02-05..2027-02-12", "2027-02-05..2027-02-13"],
+        )
+        bvp_rt31 = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"], destinations=["MAD", "BCN"],
+            departure_date="2027-02-05", departure_date_end="2027-02-07", return_date="2027-02-13",
+            cabin="ECONOMY", adults=1, currency="CNY", top_itineraries=[], outbound_oneways=[], inbound_oneways=[],
+        )
+        self.assertEqual(
+            sorted((bvp_rt31["google_flights_batches"][0].get("google_flights_urls_by_date") or {}).keys()),
+            ["2027-02-05", "2027-02-06", "2027-02-07"],
+        )
+
+        # --- Item 7: Browser driver alignment (webview_browser + BROWSER_HOST_FACTS AND Chrome DevTools Allow) ---
+        for pg_txt in (bvp_rev["preflight_gate"], bo_rev24["preflight_gate"]):
+            self.assertIn("webview_browser", pg_txt)
+            self.assertIn("BROWSER_HOST_FACTS", pg_txt)
+            self.assertIn("Allow", pg_txt)
+            self.assertIn("list_pages", pg_txt)
+        drv_modes = rules_rev.get("browser_driver_modes") or {}
+        self.assertIn("builtin_webview", drv_modes)
+        self.assertIn("external_chrome_devtools", drv_modes)
+
+        # --- Item 5a: PVG/SHA extended gateways (HKG/ICN/XMN/CAN + PEK/PKX/HGH/NKG) + HSR-only feeder skip ---
+        _, added_pvg = se.expand_origin_gateways(["PVG", "SHA"])
+        self.assertEqual(added_pvg, ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"])
+        rev_gw_calls: list[tuple[str, str, str]] = []
+
+        def _fake_kiwi_rev24(origin: str, destination: str, departure_date: str, **kw: Any) -> dict[str, Any]:
+            rev_gw_calls.append((origin, destination, departure_date))
+            its: list[dict[str, Any]] = []
+            if origin == "Europe" and destination == "PEK" and departure_date == "2027-02-12":
+                its = [_mk_seg_it("t5-pek", [{"operating_flight_no": "T5607", "dep_iata": "IST", "arr_iata": "PEK", "dep_local": "2027-02-12T07:20:00", "arr_local": "2027-02-13T05:05:00"}], "2236", ps="SINGLE")]
+            elif origin == "Europe" and destination == "HGH" and departure_date == "2027-02-11":
+                its = [_mk_seg_it("jd-hgh", [{"operating_flight_no": "JD430", "dep_iata": "MAD", "arr_iata": "HGH", "dep_local": "2027-02-11T12:00:00", "arr_local": "2027-02-12T06:00:00"}], "2600", ps="SINGLE")]
+            elif origin == "Europe" and destination == "NKG" and departure_date == "2027-02-13":
+                # Lands at 08:30 on Feb 14 -> only 90m before 10:00 cutoff, cannot make 60m HSR + 180m buffer -> infeasible!
+                its = [_mk_seg_it("no-nkg-late", [{"operating_flight_no": "NO976", "dep_iata": "MXP", "arr_iata": "NKG", "dep_local": "2027-02-13T12:00:00", "arr_local": "2027-02-14T08:30:00"}], "2500", ps="SINGLE")]
+            elif origin == "Europe" and destination == "HKG" and departure_date == "2027-02-11":
+                its = [_mk_seg_it("cx-hkg", [{"operating_flight_no": "CX252", "dep_iata": "LHR", "arr_iata": "HKG", "dep_local": "2027-02-11T12:00:00", "arr_local": "2027-02-12T08:00:00"}], "2700", ps="SINGLE")]
+            elif origin == "HKG" and destination == "Shanghai" and departure_date == "2027-02-12":
+                its = [_mk_seg_it("mu-hkg-sha", [{"operating_flight_no": "MU726", "dep_iata": "HKG", "arr_iata": "PVG", "dep_local": "2027-02-12T15:00:00", "arr_local": "2027-02-12T17:30:00"}], "900", ps="SINGLE")]
+            elif origin == "PEK" and destination == "Shanghai" and departure_date == "2027-02-13":
+                # Air feeder ¥980 vs Beijing-Shanghai HSR ¥553 -> HSR ¥553 should win!
+                its = [_mk_seg_it("ca-pek-sha", [{"operating_flight_no": "CA1527", "dep_iata": "PEK", "arr_iata": "SHA", "dep_local": "2027-02-13T10:00:00", "arr_local": "2027-02-13T12:15:00"}], "980", ps="SINGLE")]
+            return {"provider": "Kiwi", "status": "PRICED" if its else "NO_FARE", "itineraries": its, "manual_url": "https://kiwi.com/t"}
+
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "sid-rev24")), \
+             mock.patch.object(se, "search_kiwi_direct", side_effect=_fake_kiwi_rev24):
+            res_r24 = se.search_multi_airport(
+                "EUROPE", "PVG,SHA", "2027-02-11",
+                departure_date_end="2027-02-13",
+                expand_dest_gateways_opt=True,
+                arrive_before_local="2027-02-14T10:00:00",
+                arrive_before_tz="Asia/Shanghai",
+                providers="kiwi", max_concurrency=4,
+            )
+        self.assertEqual(res_r24["query"]["dest_gateways_added"], ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"])
+        # HSR-only hubs HGH & NKG MUST NOT waste Kiwi air-feeder calls to Shanghai!
+        hsr_air_feeder_calls = [c for c in rev_gw_calls if c[0] in ("HGH", "NKG") and c[1] == "Shanghai"]
+        self.assertEqual(hsr_air_feeder_calls, [], f"HGH/NKG must NOT run air GATEWAY_FEEDER calls: {hsr_air_feeder_calls}")
+        gw_r24 = {g["gateway"]: g for g in res_r24["nearby_gateway_summary"]}
+        self.assertTrue(gw_r24["HGH"]["connection_feasible"])
+        self.assertEqual(gw_r24["HGH"]["combined_flight_est_cny"], 2673.0)  # 2600 + 73 HSR
+        self.assertEqual(gw_r24["HGH"]["feeder_best"].get("mode"), "HSR")
+        self.assertFalse(gw_r24["NKG"]["connection_feasible"], "NKG landing 08:30 cannot reach Shanghai by 10:00 via HSR+buffer!")
+        self.assertTrue(gw_r24["PEK"]["connection_feasible"])
+        self.assertEqual(gw_r24["PEK"]["combined_flight_est_cny"], 2789.0)  # 2236 + 553 HSR beats 2236 + 980 air!
+        self.assertEqual(gw_r24["PEK"]["feeder_best"].get("mode"), "HSR")
+        # Cheapest feasible gateway (HGH ¥2673) must be sorted first, infeasible NKG sorted last!
+        self.assertEqual(res_r24["nearby_gateway_summary"][0]["gateway"], "HGH")
+        self.assertEqual(res_r24["nearby_gateway_summary"][-1]["gateway"], "NKG")
+
+        # Forward symmetry: PVG,SHA -> EUROPE --expand-origin-gateways skips HGH/NKG air feeders and uses HSR!
+        fwd_gw_calls24: list[tuple[str, str, str]] = []
+
+        def _fake_kiwi_fwd24(origin: str, destination: str, departure_date: str, **kw: Any) -> dict[str, Any]:
+            fwd_gw_calls24.append((origin, destination, departure_date))
+            if origin == "HGH" and destination == "Europe" and departure_date == "2027-02-05":
+                return {"provider": "Kiwi", "status": "PRICED", "itineraries": [_mk_seg_it("jd-fwd-hgh", [{"operating_flight_no": "JD429", "dep_iata": "HGH", "arr_iata": "MAD", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T20:00:00"}], "2500", ps="SINGLE")], "manual_url": "https://kiwi.com/f"}
+            return {"provider": "Kiwi", "status": "NO_FARE", "itineraries": [], "manual_url": "https://kiwi.com/f"}
+
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "sid-rev24f")), \
+             mock.patch.object(se, "search_kiwi_direct", side_effect=_fake_kiwi_fwd24):
+            res_f24 = se.search_multi_airport(
+                "PVG,SHA", "EUROPE", "2027-02-05", departure_date_end="2027-02-06",
+                expand_origin_gateways_opt=True, providers="kiwi", max_concurrency=4,
+            )
+        self.assertEqual([c for c in fwd_gw_calls24 if c[0] == "Shanghai" and c[1] in ("HGH", "NKG")], [])
+        gw_f24 = {g["gateway"]: g for g in res_f24["nearby_gateway_summary"]}
+        self.assertEqual(gw_f24["HGH"]["direction"], "ORIGIN")
+        self.assertTrue(gw_f24["HGH"]["connection_feasible"])
+        self.assertEqual(gw_f24["HGH"]["feeder_best"].get("mode"), "HSR")
+        self.assertEqual(gw_f24["HGH"]["combined_flight_est_cny"], 2573.0)
+
+        # --- Items 5b + 6b + 6c: merge-quotes gateway dedup merge, NON_UNIT_PLANNED warning, and run_utc refresh ---
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base24 = root / "base24.json"
+            extra24 = root / "extra24.json"
+            merged24 = root / "merged24.json"
+            merged24_keep = root / "merged24_keep.json"
+            old_dt = datetime.now(timezone.utc) - timedelta(hours=5)
+            old_ts = old_dt.isoformat(timespec="seconds")
+            old_ts_p8 = old_dt.astimezone(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+            base24.write_text(json.dumps({
+                "run_utc": old_ts,
+                "itineraries": [
+                    _mk_seg_it("b-1", [{"operating_flight_no": "FM870", "dep_iata": "BUD", "arr_iata": "PVG", "dep_local": "2027-02-11T11:30:00", "arr_local": "2027-02-12T05:25:00"}], "3425", ps="SINGLE")
+                ],
+                "coverage": [{"unit_key": "k-bud", "source": "Kiwi", "planned": 1, "attempted": 1, "status": "PRICED"}],
+                "nearby_gateway_summary": [
+                    # Duplicate HKG in base + directionless ICN + complete infeasible NKG (must NOT be clobbered by comb=None!)
+                    {"gateway": "HKG", "direction": "DEST", "combined_flight_est_cny": 3600.0, "connection_feasible": True, "long_haul_best": {"origin": "LHR", "dest": "HKG", "approx_cny": 2700.0}, "feeder_best": {"origin": "HKG", "dest": "PVG", "approx_cny": 900.0}},
+                    {"gateway": "HKG", "direction": "DEST", "combined_flight_est_cny": 3999.0, "connection_feasible": True, "long_haul_best": {"origin": "LHR", "dest": "HKG", "approx_cny": 2999.0}, "feeder_best": {"origin": "HKG", "dest": "PVG", "approx_cny": 1000.0}},
+                    {"gateway": "CAN", "direction": "DEST", "combined_flight_est_cny": 3490.0, "connection_feasible": True, "long_haul_best": {"origin": "ATH", "dest": "CAN", "approx_cny": 2426.0}, "feeder_best": {"origin": "CAN", "dest": "SHA", "approx_cny": 1064.0}},
+                    {"gateway": "NKG", "direction": "DEST", "combined_flight_est_cny": 2635.0, "connection_feasible": False, "long_haul_best": {"origin": "MXP", "dest": "NKG", "approx_cny": 2500.0}, "feeder_best": {"origin": "NKG", "dest": "SHA", "approx_cny": 135.0, "mode": "HSR"}},
+                    {"gateway": "ICN", "combined_flight_est_cny": 3800.0, "connection_feasible": True, "long_haul_best": {"origin": "FRA", "dest": "ICN", "approx_cny": 2900.0}, "feeder_best": {"origin": "ICN", "dest": "PVG", "approx_cny": 900.0}},
+                    {"gateway": "XMN", "direction": "DEST", "combined_flight_est_cny": None, "connection_feasible": None, "long_haul_best": {"origin": "AMS", "dest": "XMN", "approx_cny": 2900.0}, "feeder_best": None},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            extra24.write_text(json.dumps({
+                "itineraries": [],
+                "coverage": [
+                    {"unit_key": "trip-agg-bad", "source": "Trip.com", "planned": 72, "attempted": 72, "status": "PRICED"},
+                    {"unit_key": "gf-ok-1", "source": "Google_Flights", "planned": 1, "attempted": 1, "status": "PRICED"},
+                    {"unit_key": "gf-ok-float", "source": "Google_Flights", "planned": 1.0, "attempted": 1, "status": "PRICED"},
+                ],
+                "nearby_gateway_summary": [
+                    # Better CAN -> should replace base CAN (3490 -> 3100)
+                    {"gateway": "CAN", "direction": "DEST", "combined_flight_est_cny": 3100.0, "connection_feasible": True, "long_haul_best": {"origin": "MXP", "dest": "CAN", "approx_cny": 2200.0}, "feeder_best": {"origin": "CAN", "dest": "SHA", "approx_cny": 900.0}},
+                    # Worse HKG -> must NOT clobber base HKG (3600)
+                    {"gateway": "HKG", "direction": "DEST", "combined_flight_est_cny": 4100.0, "connection_feasible": True, "long_haul_best": {"origin": "ATH", "dest": "HKG", "approx_cny": 2700.0}, "feeder_best": {"origin": "HKG", "dest": "PVG", "approx_cny": 1400.0}},
+                    # Incomplete NKG (comb=None) MUST NOT clobber complete infeasible NKG (2635.0)!
+                    {"gateway": "NKG", "direction": "DEST", "combined_flight_est_cny": None, "connection_feasible": None, "long_haul_best": None, "feeder_best": {"origin": "NKG", "dest": "SHA", "approx_cny": 135.0}},
+                    # Directionless ICN upgraded to ORIGIN + separate DEST ICN must BOTH survive without clobbering!
+                    {"gateway": "ICN", "direction": "ORIGIN", "combined_flight_est_cny": 3300.0, "connection_feasible": True, "long_haul_best": {"origin": "ICN", "dest": "FRA", "approx_cny": 2400.0}, "feeder_best": {"origin": "PVG", "dest": "ICN", "approx_cny": 900.0}},
+                    {"gateway": "ICN", "direction": "DEST", "combined_flight_est_cny": 3500.0, "connection_feasible": True, "long_haul_best": {"origin": "FRA", "dest": "ICN", "approx_cny": 2600.0}, "feeder_best": {"origin": "ICN", "dest": "PVG", "approx_cny": 900.0}},
+                    # Cheaper long_haul_best-only XMN (2400) MUST replace pricier long_haul_best-only XMN (2900)!
+                    {"gateway": "XMN", "direction": "DEST", "combined_flight_est_cny": None, "connection_feasible": None, "long_haul_best": {"origin": "AMS", "dest": "XMN", "approx_cny": 2400.0}, "feeder_best": None},
+                    # Brand-new PEK & HGH -> MUST be appended (not dropped!)
+                    {"gateway": "PEK", "direction": "DEST", "combined_flight_est_cny": 2789.0, "connection_feasible": True, "long_haul_best": {"origin": "IST", "dest": "PEK", "approx_cny": 2236.0}, "feeder_best": {"origin": "PEK", "dest": "SHA", "approx_cny": 553.0, "mode": "HSR"}},
+                    {"gateway": "HGH", "direction": "DEST", "combined_flight_est_cny": 2673.0, "connection_feasible": True, "long_haul_best": {"origin": "MAD", "dest": "HGH", "approx_cny": 2600.0}, "feeder_best": {"origin": "HGH", "dest": "SHA", "approx_cny": 73.0, "mode": "HSR"}},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            mq24 = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes",
+                 "--base", str(base24), "--extra", str(extra24), "--output", str(merged24)],
+                text=True, encoding="utf-8",
+            ))
+            # 6b: NON_UNIT_PLANNED warning emitted for planned=72, NOT for planned=1 or 1.0
+            self.assertTrue(any("NON_UNIT_PLANNED(72)" in w for w in (mq24.get("schema_warnings") or [])), mq24)
+            self.assertFalse(any("gf-ok-1" in w or "gf-ok-float" in w for w in (mq24.get("schema_warnings") or [])), mq24)
+            m24_obj = json.loads(merged24.read_text(encoding="utf-8"))
+            # 6c: run_utc auto-refreshed when --extra is merged
+            self.assertGreater(m24_obj["run_utc"], old_ts, "merge-quotes with --extra must refresh stale base run_utc!")
+            # 5b: Deduped & merged cleanly (HGH cheapest first, NKG not clobbered, ICN ORIGIN & DEST both kept, XMN updated to 2400)
+            gw_m24_pairs = {(g["gateway"], g.get("direction", "")): g for g in m24_obj["nearby_gateway_summary"]}
+            self.assertEqual(len(m24_obj["nearby_gateway_summary"]), 8, m24_obj["nearby_gateway_summary"])
+            self.assertEqual(m24_obj["nearby_gateway_summary"][0]["gateway"], "HGH")
+            self.assertEqual(gw_m24_pairs[("CAN", "DEST")]["combined_flight_est_cny"], 3100.0)
+            self.assertEqual(gw_m24_pairs[("HKG", "DEST")]["combined_flight_est_cny"], 3600.0)
+            self.assertEqual(gw_m24_pairs[("PEK", "DEST")]["combined_flight_est_cny"], 2789.0)
+            self.assertEqual(gw_m24_pairs[("HGH", "DEST")]["combined_flight_est_cny"], 2673.0)
+            self.assertEqual(gw_m24_pairs[("NKG", "DEST")]["combined_flight_est_cny"], 2635.0)
+            self.assertEqual(gw_m24_pairs[("ICN", "ORIGIN")]["combined_flight_est_cny"], 3300.0)
+            self.assertEqual(gw_m24_pairs[("ICN", "DEST")]["combined_flight_est_cny"], 3500.0)
+            self.assertEqual(gw_m24_pairs[("XMN", "DEST")]["long_haul_best"]["approx_cny"], 2400.0)
+
+            # Verify --keep-base-timestamp preserves base run_utc when requested, AND +08:00 older base is still refreshed!
+            subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes",
+                 "--base", str(base24), "--extra", str(extra24), "--keep-base-timestamp", "--output", str(merged24_keep)],
+                text=True, encoding="utf-8",
+            )
+            self.assertEqual(json.loads(merged24_keep.read_text(encoding="utf-8"))["run_utc"], old_ts)
+            base24_tz = root / "base24_tz.json"
+            merged24_tz = root / "merged24_tz.json"
+            base24_tz.write_text(json.dumps({"run_utc": old_ts_p8, "itineraries": [], "coverage": []}), encoding="utf-8")
+            subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes",
+                 "--base", str(base24_tz), "--extra", str(extra24), "--output", str(merged24_tz)],
+                text=True, encoding="utf-8",
+            )
+            self.assertNotEqual(json.loads(merged24_tz.read_text(encoding="utf-8"))["run_utc"], old_ts_p8)
+
+            # Verify sidecar-template prompt reflects Item 4 & Item 7 (webview_browser + BROWSER_HOST_FACTS + L1/L2 vs L3 decoupling)
+            ws_sc = root / "ws_sc"
+            cfg_sc = root / "cfg_sc.yaml"
+            cfg_sc.write_text(
+                "task_key: rev24-sc\nroute_label: Europe-Shanghai-SC\nmode: MONITOR\ntrip_type: ONE_WAY\n"
+                "rank_mode: ITINERARY_TOP5\nbaggage: NONE\nvisa_policy: ANNOTATE_ONLY\ncurrency: CNY\n"
+                "legs:\n  - origin: EUROPE\n    destination: PVG,SHA\n"
+                "    departure_windows:\n      - start: '2027-02-11T00:00:00'\n        end: '2027-02-14T00:00:00'\n        tz: LOCAL\n",
+                encoding="utf-8",
+            )
+            env_sc = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(ws_sc))
+            subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "init", "rev24-sc", "--config", str(cfg_sc)],
+                text=True, encoding="utf-8", env=env_sc,
+            )
+            sc_out = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "sidecar-template", "rev24-sc"],
+                text=True, encoding="utf-8", env=env_sc,
+            ))
+            sc_prompt = str((sc_out.get("args") or [""])[-1])
+            self.assertIn("webview_browser", sc_prompt)
+            self.assertIn("BROWSER_HOST_FACTS", sc_prompt)
+            self.assertIn("Allow", sc_prompt)
+            self.assertIn("解耦", sc_prompt)
+
+            # Verify ZH & EN (zero CJK!) query + Excel + HTML render all 8 gateways + HSR tag cleanly!
+            cfg24 = root / "cfg24.yaml"
+            cfg24.write_text(
+                "task_key: rev24-test\nroute_label: Europe-Shanghai-Rev24\nmode: QUERY\ntrip_type: ONE_WAY\n"
+                "rank_mode: ITINERARY_TOP5\nbaggage: NONE\nvisa_policy: ANNOTATE_ONLY\n"
+                "user_visas:\n  passport: CN\n  held: [SCHENGEN]\n  unsupported: []\ncurrency: CNY\n"
+                "legs:\n  - origin: EUROPE\n    destination: PVG,SHA\n"
+                "    departure_windows:\n      - start: '2027-02-11T00:00:00'\n        end: '2027-02-14T00:00:00'\n        tz: LOCAL\n",
+                encoding="utf-8",
+            )
+            pay24 = root / "pay24.json"
+            pay24.write_text(json.dumps({
+                "run_utc": "2026-12-23T06:00:00+00:00",
+                "nearby_gateway_summary": [
+                    {"gateway": g, "direction": "DEST", "combined_flight_est_cny": 2600.0 + i * 100, "connection_feasible": True,
+                     "long_haul_best": {"origin": "IST", "dest": g, "approx_cny": 2500.0 + i * 50},
+                     "feeder_best": {"origin": g, "dest": "SHA", "approx_cny": 100.0 + i * 50, "mode": "HSR" if g in ("HGH", "NKG", "PEK") else "FLIGHT"}}
+                    for i, g in enumerate(["HGH", "PEK", "NKG", "CAN", "HKG", "ICN", "XMN", "PKX"])
+                ],
+                "itineraries": [_mk_seg_it("b-1", [{"operating_flight_no": "FM870", "dep_iata": "BUD", "arr_iata": "PVG", "dep_local": "2027-02-11T11:30:00", "arr_local": "2027-02-12T05:25:00"}], "3425", ps="SINGLE")],
+                "coverage": [{"unit_key": "k24", "source": "Kiwi", "planned": 1, "attempted": 1, "status": "PRICED"}],
+            }, ensure_ascii=False), encoding="utf-8")
+            fx24 = root / "fx24.json"
+            fx24.write_text(json.dumps({"CNY": cny_identity_rate("2026-12-23T06:00:00+00:00").to_dict()}, ensure_ascii=False), encoding="utf-8")
+            out24_zh = subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "query", "--config", str(cfg24), "--input", str(pay24),
+                 "--offline-fx", str(fx24), "--export-excel-dir", str(root / "zh"), "--export-html-dir", str(root / "zh"), "--lang", "zh"],
+                text=True, encoding="utf-8",
+            )
+            self.assertIn("PKX", out24_zh, "All 8 gateways must appear in ZH brief (not truncated at 6)!")
+            self.assertIn("高铁", out24_zh)
+            out24_en = subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "query", "--config", str(cfg24), "--input", str(pay24),
+                 "--offline-fx", str(fx24), "--export-excel-dir", str(root / "en"), "--export-html-dir", str(root / "en"), "--lang", "en"],
+                text=True, encoding="utf-8",
+            )
+            self.assertIn("PKX", out24_en, "All 8 gateways must appear in EN brief!")
+            self.assertIn("HSR", out24_en)
+            self.assertFalse(re.search(r"[\u4e00-\u9fff]", out24_en), f"EN brief leaked CJK: {out24_en}")
+            en_html24 = next((root / "en").glob("*.html")).read_text(encoding="utf-8")
+            self.assertIn("PKX", en_html24)
+            self.assertIn("HSR", en_html24)
+            self.assertFalse(re.search(r"[\u4e00-\u9fff]", en_html24), "EN HTML leaked CJK!")
+            en_wb24 = load_workbook(next((root / "en").glob("*.xlsx")), read_only=True, data_only=True)
+            ov24_en = " ".join(str(c) for r in en_wb24["Overview"].iter_rows(values_only=True) for c in r if c is not None)
+            en_wb24.close()
+            self.assertIn("PKX", ov24_en)
+            self.assertIn("HSR", ov24_en)
+            self.assertFalse(re.search(r"[\u4e00-\u9fff]", ov24_en), "EN Excel leaked CJK!")
 
 
 if __name__ == "__main__":

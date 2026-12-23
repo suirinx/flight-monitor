@@ -2577,10 +2577,11 @@ _EU_LCC_EXTRA_TZS = frozenset({
     "Asia/Tashkent", "Asia/Bishkek", "Asia/Aqtau", "Asia/Istanbul", "Asia/Beirut",
 })
 
-# Opt-in nearby intercontinental origin gateways (DEFAULT OFF — enabled only when user opts in via --expand-origin-gateways)
+# Opt-in nearby intercontinental & domestic HSR origin/destination gateways
+# (DEFAULT OFF — enabled only when user opts in via --expand-gateways / --expand-origin-gateways / --expand-dest-gateways)
 ORIGIN_GATEWAY_EXPANSIONS: dict[str, list[str]] = {
-    "PVG": ["HKG", "ICN", "XMN", "CAN"],
-    "SHA": ["HKG", "ICN", "XMN", "CAN"],
+    "PVG": ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"],
+    "SHA": ["HKG", "ICN", "XMN", "CAN", "PEK", "PKX", "HGH", "NKG"],
     "HGH": ["PVG", "SHA", "HKG", "ICN"],
     "NKG": ["PVG", "SHA", "HKG", "ICN"],
     "PEK": ["ICN", "HKG", "PVG"],
@@ -2596,9 +2597,29 @@ ORIGIN_GATEWAY_EXPANSIONS: dict[str, list[str]] = {
     "SIN": ["KUL", "BKK", "HKG"],
 }
 
+# Deterministic High-Speed Rail (HSR) feeder references for nearby domestic hubs around major metros.
+# hsr_only=True hubs (e.g. HGH/NKG for Shanghai) skip useless Kiwi air-feeder calls that return NO_FARE.
+NEARBY_HSR_GATEWAY_REFS: dict[tuple[str, str], dict[str, Any]] = {
+    ("SHANGHAI", "HGH"): {"est_cny": 73.0, "rail_minutes": 45, "min_buffer_minutes": 180, "hsr_only": True, "home_iata": "SHA"},
+    ("SHANGHAI", "NKG"): {"est_cny": 135.0, "rail_minutes": 60, "min_buffer_minutes": 180, "hsr_only": True, "home_iata": "SHA"},
+    ("SHANGHAI", "PEK"): {"est_cny": 553.0, "rail_minutes": 270, "min_buffer_minutes": 240, "hsr_only": False, "home_iata": "SHA"},
+    ("SHANGHAI", "PKX"): {"est_cny": 553.0, "rail_minutes": 270, "min_buffer_minutes": 240, "hsr_only": False, "home_iata": "SHA"},
+}
 
-def expand_origin_gateways(origins: list[str], *, max_added: int = 4) -> tuple[list[str], list[str]]:
-    """Expand origin airports with optional nearby intercontinental hubs (opt-in feeder/self-positioning)."""
+
+def _get_hsr_gateway_ref(home_airports: list[str], gateway: str) -> dict[str, Any] | None:
+    """Return deterministic HSR rail feeder reference for (home metro, gateway) if defined."""
+    gw = str(gateway or "").strip().upper()
+    if not gw:
+        return None
+    home_set = {str(a).strip().upper() for a in home_airports if str(a).strip()}
+    if home_set & {"PVG", "SHA"}:
+        return NEARBY_HSR_GATEWAY_REFS.get(("SHANGHAI", gw))
+    return None
+
+
+def expand_origin_gateways(origins: list[str], *, max_added: int = 8) -> tuple[list[str], list[str]]:
+    """Expand origin airports with optional nearby intercontinental & HSR hubs (opt-in feeder/self-positioning)."""
     base = [str(o).strip().upper() for o in origins if str(o).strip()]
     seen = set(base)
     added: list[str] = []
@@ -2615,8 +2636,8 @@ def expand_origin_gateways(origins: list[str], *, max_added: int = 4) -> tuple[l
 NEARBY_GATEWAY_EXPANSIONS = ORIGIN_GATEWAY_EXPANSIONS
 
 
-def expand_dest_gateways(destinations: list[str], *, max_added: int = 4) -> tuple[list[str], list[str]]:
-    """Expand destination airports with optional nearby intercontinental hubs (symmetric counterpart of expand_origin_gateways)."""
+def expand_dest_gateways(destinations: list[str], *, max_added: int = 8) -> tuple[list[str], list[str]]:
+    """Expand destination airports with optional nearby intercontinental & HSR hubs (symmetric counterpart of expand_origin_gateways)."""
     return expand_origin_gateways(destinations, max_added=max_added)
 
 
@@ -2792,6 +2813,9 @@ def build_browser_verification_plan(
     outbound_oneways: list[dict[str, Any]],
     inbound_oneways: list[dict[str, Any]],
     per_day_active: bool = True,
+    is_reverse_region: bool | None = None,
+    base_origins: list[str] | None = None,
+    base_destinations: list[str] | None = None,
 ) -> dict[str, Any]:
     """Generate a browser-first Google Flights (tfs= + Explore radar) & Trip.com cross-verification plan.
 
@@ -2847,16 +2871,22 @@ def build_browser_verification_plan(
         if len(top_dest_hubs) >= 6:
             break
 
-    prim_orig = origins[0] if origins else "PVG"
-    prim_dest = destinations[0] if destinations else "PVG"
-    is_rev_region_early = len(origins) >= 8 and len(destinations) < 8
-    dest_hint = _infer_region_hint(destinations)
-    orig_city_label = _radar_origin_label(origins) or prim_orig
-    dest_city_label = _radar_origin_label(destinations) or prim_dest
-    fwd_trip_orig = _trip_com_metro_code(origins) or prim_orig
-    rev_trip_dest = _trip_com_metro_code(destinations) or prim_dest
-    fwd_gf_orig = _google_metro_target(origins) or prim_orig
-    rev_gf_dest = _google_metro_target(destinations) or prim_dest
+    metro_origins = list(base_origins) if base_origins else list(origins)
+    metro_destinations = list(base_destinations) if base_destinations else list(destinations)
+    prim_orig = metro_origins[0] if metro_origins else (origins[0] if origins else "PVG")
+    prim_dest = metro_destinations[0] if metro_destinations else (destinations[0] if destinations else "PVG")
+    is_rev_region_early = (
+        bool(is_reverse_region)
+        if is_reverse_region is not None
+        else (len(metro_origins) >= 8 and len(metro_destinations) < 8 and not return_date)
+    )
+    dest_hint = _infer_region_hint(metro_destinations)
+    orig_city_label = _radar_origin_label(metro_origins) or prim_orig
+    dest_city_label = _radar_origin_label(metro_destinations) or prim_dest
+    fwd_trip_orig = _trip_com_metro_code(metro_origins) or prim_orig
+    rev_trip_dest = _trip_com_metro_code(metro_destinations) or prim_dest
+    fwd_gf_orig = _google_metro_target(metro_origins) or prim_orig
+    rev_gf_dest = _google_metro_target(metro_destinations) or prim_dest
 
     dep_win_lbl = f"{departure_date[:10]}..{departure_date_end[:10]}" if (departure_date_end and departure_date_end[:10] > departure_date[:10]) else departure_date[:10]
     ret_win_lbl = (
@@ -2882,7 +2912,7 @@ def build_browser_verification_plan(
             }
         )
     else:
-        explore_origs = [orig_city_label] if orig_city_label in _GOOGLE_METRO_MIDS else list(origins[:2])
+        explore_origs = [orig_city_label] if orig_city_label in _GOOGLE_METRO_MIDS else list(metro_origins[:2])
         for o in explore_origs:
             if return_date:
                 explore_radar.append(
@@ -3047,10 +3077,10 @@ def build_browser_verification_plan(
             d_out = str(l0_s[0].get("dep_local") or "")[:10]
             d_ret = str(l1_s[0].get("dep_local") or "")[:10]
             if lo and ld and len(d_out) == 10 and len(d_ret) == 10:
-                trip_o = _trip_com_metro_code(origins, target_iata=lo)
-                trip_d = _trip_com_metro_code(destinations, target_iata=ld)
-                gf_o = _google_metro_target(origins, target_iata=lo)
-                gf_d = _google_metro_target(destinations, target_iata=ld)
+                trip_o = _trip_com_metro_code(metro_origins, target_iata=lo)
+                trip_d = _trip_com_metro_code(metro_destinations, target_iata=ld)
+                gf_o = _google_metro_target(metro_origins, target_iata=lo)
+                gf_d = _google_metro_target(metro_destinations, target_iata=ld)
                 exact_leg_urls.append(
                     {
                         "leg": "ROUND_TRIP",
@@ -3074,8 +3104,8 @@ def build_browser_verification_plan(
                 ld = str(l_segs[-1].get("arr_iata") or "").strip().upper()
                 ldt = str(l_segs[0].get("dep_local") or "")[:10]
                 if lo and ld and len(ldt) == 10:
-                    o_pool = destinations if l_idx == 1 else origins
-                    d_pool = origins if l_idx == 1 else destinations
+                    o_pool = metro_destinations if l_idx == 1 else metro_origins
+                    d_pool = metro_origins if l_idx == 1 else metro_destinations
                     trip_o = _trip_com_metro_code(o_pool, target_iata=lo)
                     trip_d = _trip_com_metro_code(d_pool, target_iata=ld)
                     gf_o = _google_metro_target(o_pool, target_iata=lo)
@@ -3142,18 +3172,102 @@ def build_browser_verification_plan(
 
     # Comprehensive interleaved browser plan (honors broad multi-hub verification without shrinking coverage):
     # - Google Flights batches capped at <=4 hubs/batch with metro city entity (prevents >4-airport "Oops" errors)
-    # - Trip.com preserves comprehensive hub list (>=16 hubs on wide regions, cheapest hubs first), interleaved in 3-4 hub waves
-    # - L1/L2 price/baggage checks stay on search/drawer level (skip per-hub checkout clicks to avoid burst WAF)
-    # - Forbids Google Flights /travel/clk/f redirect links (direct native shortlinks / midpolicyid / airline URLs only)
-    is_rev_region = len(origins) >= 8 and len(destinations) < 8
+    #   and pre-encode google_flights_urls_by_date for short multi-day windows (2-4d) so no boundary date is skipped
+    # - Trip.com enforces a guaranteed core intercontinental hub floor (e.g. all 16 EUROPE_CORE hubs) + single-trunk
+    #   non-core feeder diversity cap (<=3 per long-haul trunk) so LCC feeders into one cheap trunk never crowd out
+    #   major direct/1-stop hubs (CDG/FRA/AMS/ATH/IST/MUC/etc.)
+    # - Decouples high-volume Trip.com L1/L2 sweeps from Trip.com L3 checkout (Airline Direct & Kiwi shortlink first)
+    is_rev_region = is_rev_region_early
     dep_dates_sorted = sorted(dep_win_meta["allowed_dates"])
+    ret_dates_sorted = sorted(ret_win_meta["allowed_dates"]) if ret_win_meta else []
+    max_noncore_per_trunk = 3
+    short_gf_all_dates = 2 <= len(dep_dates_sorted) <= 4
+
+    def _extract_hub_trunk_map(
+        items: list[dict[str, Any]],
+        *,
+        reverse: bool,
+        fallback_oneways: list[dict[str, Any]] | None = None,
+    ) -> dict[str, str]:
+        """Map each hub to its cheapest itinerary's long-haul trunk flight signature (for single-trunk feeder capping)."""
+        out_t: dict[str, str] = {}
+
+        def _record_segs(segs_x: list[dict[str, Any]]) -> None:
+            if not segs_x:
+                return
+            hub_c = str((segs_x[0].get("dep_iata") if reverse else segs_x[-1].get("arr_iata")) or "").strip().upper()
+            if not hub_c or hub_c in out_t:
+                return
+            # Reverse (EUROPE->CN): final long-haul/destination trunk; Forward (CN->EUROPE): first intercontinental trunk
+            trunk_seg = segs_x[-1] if reverse else segs_x[0]
+            raw_fno = str(trunk_seg.get("operating_flight_no") or trunk_seg.get("flight_no") or "")
+            trunk_fno = re.sub(r"[^A-Z0-9]", "", raw_fno.upper())
+            if not trunk_fno:
+                t_dep = str(trunk_seg.get("dep_iata") or "").strip().upper()
+                t_arr = str(trunk_seg.get("arr_iata") or "").strip().upper()
+                if t_dep and t_arr:
+                    trunk_fno = f"{t_dep}->{t_arr}"
+            if trunk_fno:
+                out_t[hub_c] = trunk_fno
+
+        for it_x in items[:500]:
+            lgs_x = it_x.get("legs") or []
+            s0_x = (lgs_x[0].get("segments") or []) if lgs_x else []
+            _record_segs(s0_x)
+        for ow_x in (fallback_oneways or [])[:500]:
+            _record_segs(ow_x.get("segments") or [])
+        return out_t
+
+    def _select_trip_hubs_with_core_floor(
+        ranked_pool: list[str],
+        raw_pool: list[str],
+        trunk_by_hub: dict[str, str],
+        cap: int,
+    ) -> list[str]:
+        """Select up to `cap` Trip.com hubs guaranteeing core intercontinental hubs + capping non-core single-trunk floods."""
+        if len(ranked_pool) <= cap:
+            return list(ranked_pool)
+        pool_set = set(ranked_pool)
+        eu_core_list = [h for h in REGION_PRESETS["EUROPE_CORE"] if h in pool_set]
+        if len(eu_core_list) >= 8:
+            guaranteed_core = eu_core_list[:cap]
+        elif len(raw_pool) >= 16:
+            guaranteed_core = [h for h in raw_pool[:12] if h in pool_set][:cap]
+        else:
+            guaranteed_core = []
+        selected: set[str] = set(guaranteed_core)
+        trunk_counts: dict[str, int] = {}
+        # Phase 1: Add trunk-diversified non-core dynamic winners (<= max_noncore_per_trunk per shared trunk)
+        for h in ranked_pool:
+            if len(selected) >= cap:
+                break
+            if h in selected:
+                continue
+            tk_sig = trunk_by_hub.get(h) or f"UNIQUE:{h}"
+            if trunk_counts.get(tk_sig, 0) >= max_noncore_per_trunk:
+                continue
+            selected.add(h)
+            trunk_counts[tk_sig] = trunk_counts.get(tk_sig, 0) + 1
+        # Phase 2: Backfill any remaining slots up to `cap` in ranked price order
+        for h in ranked_pool:
+            if len(selected) >= cap:
+                break
+            if h not in selected:
+                selected.add(h)
+        # Preserve price-priority ordering among selected hubs (with guaranteed core hubs preserved even if ranked later)
+        ordered = [h for h in ranked_pool if h in selected]
+        for h in guaranteed_core:
+            if h in selected and h not in ordered:
+                ordered.append(h)
+        return ordered[:cap]
+
     gf_batches: list[dict[str, Any]] = []
     trip_interleaved: list[dict[str, Any]] = []
     if is_rev_region:
         dest_city_q = dest_city_label
         orig_best_date: dict[str, str] = {}
         ranked_origs: list[str] = []
-        for it_t in top_itineraries[:40]:
+        for it_t in top_itineraries[:500]:
             lgs_t = it_t.get("legs") or []
             s0_t = (lgs_t[0].get("segments") or []) if lgs_t else []
             if s0_t:
@@ -3174,19 +3288,29 @@ def build_browser_verification_plan(
                 cabin=cabin, adults=adults, currency=curr,
                 tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
             )
-            gf_batches.append(
-                {
-                    "batch_no": (bi // 4) + 1,
-                    "origins": chunk,
-                    "destination_query": dest_city_q,
-                    "dates": dep_dates_sorted,
-                    "wave": (bi // 4) + 1,
-                    "google_flights_url": batch_gf_url,
-                    "note": "Open google_flights_url (/travel/flights/search?tfs=...&tfu=EgoIABABGAAgAigB) directly — pre-encodes <=4 origins + metro city entity and opens Cheapest tab pre-expanded; tally per-hub cards and re-query any hub with <=10 cards when total hits >=295.",
+            batch_rec: dict[str, Any] = {
+                "batch_no": (bi // 4) + 1,
+                "origins": chunk,
+                "destination_query": dest_city_q,
+                "dates": dep_dates_sorted,
+                "wave": (bi // 4) + 1,
+                "google_flights_url": batch_gf_url,
+                "note": "Open google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — pre-encodes <=4 origins + metro city entity and opens Cheapest tab pre-expanded; tally per-hub cards and re-query any hub with <=10 cards when total hits >=295.",
+            }
+            if short_gf_all_dates:
+                batch_rec["google_flights_urls_by_date"] = {
+                    d_str: build_google_flights_url(
+                        [{"origin": chunk, "destination": rev_gf_dest, "date": d_str}],
+                        cabin=cabin, adults=adults, currency=curr,
+                        tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                    )
+                    for d_str in dep_dates_sorted
                 }
-            )
+            gf_batches.append(batch_rec)
         trip_hub_cap = max(16, min(24, len(ranked_origs)))
-        for idx_h, hub_o in enumerate(ranked_origs[:trip_hub_cap]):
+        rev_trunks = _extract_hub_trunk_map(top_itineraries, reverse=True)
+        trip_selected_origs = _select_trip_hubs_with_core_floor(ranked_origs, origins, rev_trunks, trip_hub_cap)
+        for idx_h, hub_o in enumerate(trip_selected_origs):
             b_dt = orig_best_date.get(hub_o) or departure_date
             trip_interleaved.append(
                 {
@@ -3203,6 +3327,16 @@ def build_browser_verification_plan(
     else:
         orig_city_q = orig_city_label
         ranked_dests: list[str] = list(top_dest_hubs)
+        for it_tf in top_itineraries[:500]:
+            lgs_tf = it_tf.get("legs") or []
+            s0_tf = (lgs_tf[0].get("segments") or []) if lgs_tf else []
+            if s0_tf:
+                di_tf = str(s0_tf[-1].get("arr_iata") or "").strip().upper()
+                dt_tf = str(s0_tf[0].get("dep_local") or "")[:10]
+                if di_tf and di_tf not in hub_out_best_date and len(dt_tf) == 10:
+                    hub_out_best_date[di_tf] = dt_tf
+                if di_tf and di_tf not in ranked_dests and di_tf != prim_orig:
+                    ranked_dests.append(di_tf)
         for d_i in destinations:
             if d_i not in ranked_dests and d_i != prim_orig:
                 ranked_dests.append(d_i)
@@ -3217,21 +3351,64 @@ def build_browser_verification_plan(
                 legs_b, cabin=cabin, adults=adults, currency=curr,
                 tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
             )
-            gf_batches.append(
-                {
-                    "batch_no": (bi // 4) + 1,
-                    "origin_query": orig_city_q,
-                    "origins": [orig_city_q] if len(origins) > 4 else list(origins),
-                    "destinations": chunk,
-                    "destination_query": chunk[0] if len(chunk) == 1 else " / ".join(chunk),
-                    "dates": dep_dates_sorted,
-                    "wave": (bi // 4) + 1,
-                    "google_flights_url": batch_gf_url,
-                    "note": "Open google_flights_url (/travel/flights/search?tfs=...&tfu=EgoIABABGAAgAigB) directly — pre-encodes metro origin entity + <=4 batch destinations and opens Cheapest tab pre-expanded; tally per-hub cards and re-query any hub with <=10 cards when total hits >=295.",
-                }
-            )
+            batch_rec_f: dict[str, Any] = {
+                "batch_no": (bi // 4) + 1,
+                "origin_query": orig_city_q,
+                "origins": [orig_city_q] if len(metro_origins) > 4 else list(metro_origins),
+                "destinations": chunk,
+                "destination_query": chunk[0] if len(chunk) == 1 else " / ".join(chunk),
+                "dates": dep_dates_sorted,
+                "wave": (bi // 4) + 1,
+                "google_flights_url": batch_gf_url,
+                "note": "Open google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — pre-encodes metro origin entity + <=4 batch destinations and opens Cheapest tab pre-expanded; tally per-hub cards and re-query any hub with <=10 cards when total hits >=295.",
+            }
+            by_dt_map: dict[str, str] = {}
+            if not return_date:
+                if short_gf_all_dates:
+                    by_dt_map = {
+                        d_str: build_google_flights_url(
+                            [{"origin": fwd_gf_orig, "destination": chunk, "date": d_str}],
+                            cabin=cabin, adults=adults, currency=curr,
+                            tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                        )
+                        for d_str in dep_dates_sorted
+                    }
+            else:
+                eff_ret_dates = ret_dates_sorted or [return_date]
+                if (
+                    1 <= len(dep_dates_sorted) <= 4
+                    and 1 <= len(eff_ret_dates) <= 4
+                    and 2 <= (len(dep_dates_sorted) * len(eff_ret_dates)) <= 9
+                ):
+                    if len(eff_ret_dates) == 1:
+                        r_fix = eff_ret_dates[0]
+                        by_dt_map = {
+                            d_str: build_google_flights_url(
+                                [{"origin": fwd_gf_orig, "destination": chunk, "date": d_str}, {"origin": chunk, "destination": fwd_gf_orig, "date": r_fix}],
+                                cabin=cabin, adults=adults, currency=curr,
+                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                            )
+                            for d_str in dep_dates_sorted
+                            if r_fix >= d_str
+                        }
+                    else:
+                        by_dt_map = {
+                            f"{d_str}..{r_str}": build_google_flights_url(
+                                [{"origin": fwd_gf_orig, "destination": chunk, "date": d_str}, {"origin": chunk, "destination": fwd_gf_orig, "date": r_str}],
+                                cabin=cabin, adults=adults, currency=curr,
+                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                            )
+                            for d_str in dep_dates_sorted
+                            for r_str in eff_ret_dates
+                            if r_str >= d_str
+                        }
+            if by_dt_map:
+                batch_rec_f["google_flights_urls_by_date"] = by_dt_map
+            gf_batches.append(batch_rec_f)
         trip_hub_cap = max(16, min(24, len(ranked_dests))) if len(ranked_dests) >= 16 else len(ranked_dests)
-        for idx_h, hub_d in enumerate(ranked_dests[:trip_hub_cap]):
+        fwd_trunks = _extract_hub_trunk_map(top_itineraries, reverse=False, fallback_oneways=outbound_oneways)
+        trip_selected_dests = _select_trip_hubs_with_core_floor(ranked_dests, destinations, fwd_trunks, trip_hub_cap)
+        for idx_h, hub_d in enumerate(trip_selected_dests):
             b_dt = hub_out_best_date.get(hub_d) or departure_date
             b_rt = (hub_in_best_date.get(hub_d) or return_date) if return_date else None
             trip_interleaved.append(
@@ -3251,6 +3428,7 @@ def build_browser_verification_plan(
         "forbid_google_clk_redirect": True,
         "prefer_direct_tfs_entry_url": True,
         "gf_cheapest_expanded_tfu": GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+        "gf_short_window_preencoded_all_dates_max_days": 4,
         "max_origins_per_gf_batch": 4,
         "use_city_entity_for_multi_airport_metro": True,
         "gf_300_card_starvation_requery_guard": True,
@@ -3263,12 +3441,21 @@ def build_browser_verification_plan(
         "trip_com_reset_all_filters_nonstop_and_baggage": True,
         "trip_com_short_window_force_all_dates_max_days": 4,
         "trip_com_standard_adult_fare_only": True,
+        "trip_com_guaranteed_core_hubs_floor": True,
+        "trip_com_max_noncore_feeders_per_trunk": max_noncore_per_trunk,
+        "trip_com_decouple_l1_l2_from_l3_session": True,
+        "trip_com_l1_l2_max_continuous_queries_before_l3": 24,
+        "l3_priority_order": ["Airline_Direct", "Kiwi_Native_Shortlink", "Trip_Com_Fresh_Or_Cooled_Session"],
+        "browser_driver_modes": {
+            "builtin_webview": "Primary isolated Antigravity browser subagent (webview_browser): fast page-load probe (no Allow popup), screenshots auto-saved under browser_evidence/<subagent_id>/final_step_<N>.png and host-verified via BROWSER_HOST_FACTS.",
+            "external_chrome_devtools": "Fallback external Chrome DevTools MCP: call list_pages first and wait for user to click 'Allow' on Chrome remote debugging prompt; screenshots under Temp\\chrome-devtools-mcp-*\\screenshot.png or .system_generated/steps/<N>/media_0.png.",
+        },
         "page_load_timeout_seconds": 30,
         "note": (
-            "Preserve broad Google Flights & Trip.com hub coverage (never narrow down to only 6-8 hubs); "
+            "Preserve broad Google Flights & Trip.com hub coverage (guaranteeing core intercontinental hubs and capping non-core single-trunk feeders at <=3 per trunk so LCC feeders never crowd out major hubs); "
             "stagger dual browser workers across domains (e.g., Worker 1 starts on Trip.com while Worker 2 starts on Google Flights) "
             "to avoid simultaneous cold-starts on the same domain; "
-            "open each batch's pre-encoded google_flights_url (/travel/flights/search?tfs=...&tfu=EgoIABABGAAgAigB) directly — "
+            "open each batch's pre-encoded google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — "
             "lands straight on the expanded Cheapest tab (zero ~4s View-more render lag) while keeping Best tab 1 click away for nonstop baselines; "
             "chunk Google Flights multi-hub queries to <=4 airports + metro city entity; "
             "GF 300-CARD STARVATION & NEAR-STARVATION GUARD: on Google Flights 'Cheapest' expanded view, Google hard-caps total cards at 300 across the batch — "
@@ -3279,11 +3466,13 @@ def build_browser_verification_plan(
             "(Trip.com persists Checked baggage in session storage and can auto-check Nonstop on hubs like FRA), then toggle Checked baggage ON for checked-bag lowest and immediately uncheck again; "
             "ALWAYS read/select Standard Adult Economy fares on Trip.com (NEVER mix restricted Student/Youth 3rd-column or sidebar promo prices into adult rankings); "
             "on short multi-day windows (<=4 days), click EVERY window date on Trip.com regardless of 7-day strip numbers (stale numeric strip prices can exceed live fares by CNY 480-1,400); "
-            "verify live flight prices & baggage on L1/L2 search/drawer only "
-            "(do NOT click checkout on every hub); NEVER call take_screenshot on busy/loading or network-error pages — "
+            "verify live flight prices & baggage on L1/L2 search/drawer only (do NOT click checkout on every hub); "
+            "TRIP.COM L1/L2 vs L3 SESSION DECOUPLING: never click Select/Book into Trip.com L3 checkout immediately after >24 continuous L1/L2 search queries in the same session (high anti-bot trigger risk) — "
+            "decouple L3 checkout by prioritizing Airline Direct websites and Kiwi native shortlinks first, and use a fresh or cooled session if Trip.com L3 checkout is needed; "
+            "NEVER call take_screenshot on busy/loading or network-error pages — "
             "if a page exceeds 30s timeout, immediately reload or switch/skip instead of hanging 3 minutes; "
-            "NEVER click Google Flights /travel/clk/f redirects — use direct Kiwi shortlinks, "
-            "Trip.com midpolicyid links, or Airline Direct URLs for final TOP L3 verification."
+            "NEVER click Google Flights /travel/clk/f redirects — use Airline Direct URLs, direct Kiwi shortlinks, "
+            "or fresh/cooled Trip.com midpolicyid links for final TOP L3 verification."
         ),
     }
 
@@ -3315,7 +3504,9 @@ def build_browser_verification_plan(
 
     return {
         "preflight_gate": (
-            "MANDATORY: Probe 1 browser subagent via list_pages FIRST. Wait until the user clicks 'Allow' on Chrome's "
+            "MANDATORY: Probe 1 browser subagent FIRST — for built-in isolated webview_browser, verify connectivity/page load directly "
+            "(no remote-debugging popup required; screenshots auto-saved under browser_evidence/<subagent_id>/ and verified via BROWSER_HOST_FACTS); "
+            "for external Chrome DevTools MCP, call list_pages and wait until the user clicks 'Allow' on Chrome's "
             "remote debugging prompt before running the full workflow so Google Flights & Trip.com are never skipped."
         ),
         "google_flights_policy": "BROWSER_SUBAGENT_ONLY_SLOW_PACED (never bulk-hammer Google Flights via headless urllib)",
@@ -3362,24 +3553,28 @@ def build_browser_only_plan(
     dest_list = expand_airport_spec(destinations)
     if not orig_list or not dest_list:
         raise ValueError(f"Empty airport pool for browser-only plan: origins={origins!r}, destinations={destinations!r}")
+    base_orig_list = list(orig_list)
+    base_dest_list = list(dest_list)
+    is_rev_b = len(base_orig_list) >= 8 and len(base_dest_list) < 8 and not return_date
     origin_gateways_added: list[str] = []
     if expand_origin_gateways_opt:
-        orig_list, origin_gateways_added = expand_origin_gateways(orig_list)
-    is_rev_b = len(orig_list) >= 8 and len(dest_list) < 8
+        _exp_ob, origin_gateways_added = expand_origin_gateways(base_orig_list)
+        if origin_gateways_added:
+            orig_list = _exp_ob
     dest_gateways_added: list[str] = []
     if expand_dest_gateways_opt:
-        _exp_db, dest_gateways_added = expand_dest_gateways(dest_list)
+        _exp_db, dest_gateways_added = expand_dest_gateways(base_dest_list)
         if dest_gateways_added and not is_rev_b:
             dest_list = _exp_db
     curr = currency.strip().upper() or "CNY"
-    prim_orig = orig_list[0]
-    prim_dest = dest_list[0]
-    dest_hint = _infer_region_hint(dest_list)
+    prim_orig = base_orig_list[0]
+    prim_dest = base_dest_list[0]
+    dest_hint = _infer_region_hint(base_dest_list)
     is_region_preset = (
         isinstance(destinations, str)
         and any(tok.strip().upper() in REGION_PRESETS for tok in destinations.split(",") if tok.strip())
-    ) or any(dest_list == v for v in REGION_PRESETS.values()) or is_rev_b
-    all_valid_dests = [h for h in (orig_list if is_rev_b else dest_list) if h != (prim_dest if is_rev_b else prim_orig)]
+    ) or any(base_dest_list == v for v in REGION_PRESETS.values()) or is_rev_b
+    all_valid_dests = [h for h in (base_orig_list if is_rev_b else dest_list) if h != (prim_dest if is_rev_b else prim_orig)]
     if is_region_preset:
         deep_cap = max(1, min(16 if is_rev_b else 12, int(max_deep_hubs or (16 if is_rev_b else 10))))
         trip_cap = max(1, min(deep_cap, int(max_trip_hubs or (16 if is_rev_b else 8))))
@@ -3396,9 +3591,9 @@ def build_browser_only_plan(
     is_multi_day_b = dep_win_b["span_days"] > 1 or bool(ret_win_b and ret_win_b["span_days"] > 1)
 
     explore_urls: list[dict[str, str]] = []
-    bo_orig_city = _radar_origin_label(orig_list) or prim_orig
+    bo_orig_city = _radar_origin_label(base_orig_list) or prim_orig
     if not is_rev_b:
-        bo_explore_origs = [bo_orig_city] if bo_orig_city in _GOOGLE_METRO_MIDS else list(orig_list[:2])
+        bo_explore_origs = [bo_orig_city] if bo_orig_city in _GOOGLE_METRO_MIDS else list(base_orig_list[:2])
         for o in bo_explore_origs:
             if eff_ret_b:
                 explore_urls.append(
@@ -3432,10 +3627,10 @@ def build_browser_only_plan(
 
     gf_urls: list[dict[str, str]] = []
     trip_urls: list[dict[str, str]] = []
-    rev_trip_dest_b = _trip_com_metro_code(dest_list) or prim_dest
-    fwd_trip_orig_b = _trip_com_metro_code(orig_list) or prim_orig
-    rev_gf_dest_b = _google_metro_target(dest_list) or prim_dest
-    fwd_gf_orig_b = _google_metro_target(orig_list) or prim_orig
+    rev_trip_dest_b = _trip_com_metro_code(base_dest_list) or prim_dest
+    fwd_trip_orig_b = _trip_com_metro_code(base_orig_list) or prim_orig
+    rev_gf_dest_b = _google_metro_target(base_dest_list) or prim_dest
+    fwd_gf_orig_b = _google_metro_target(base_orig_list) or prim_orig
     for idx_h, hub in enumerate(deep_hubs):
         if is_rev_b:
             gf_urls.append(
@@ -3554,7 +3749,9 @@ def build_browser_only_plan(
             "providers": ["browser_google_flights", "browser_trip_com", "browser_airline_direct"],
         },
         "preflight_gate": (
-            "MANDATORY: Probe 1 browser subagent via list_pages FIRST. Wait until the user clicks 'Allow' on Chrome's "
+            "MANDATORY: Probe 1 browser subagent FIRST — for built-in isolated webview_browser, verify connectivity/page load directly "
+            "(no remote-debugging popup required; screenshots auto-saved under browser_evidence/<subagent_id>/ and verified via BROWSER_HOST_FACTS); "
+            "for external Chrome DevTools MCP, call list_pages and wait until the user clicks 'Allow' on Chrome's "
             "remote debugging prompt before starting Rule A browser verification."
         ),
         "multi_day_strategy": (
@@ -3599,12 +3796,19 @@ def build_browser_only_plan(
             "trip_com_browser_urls": trip_urls,
         },
         "stage3_l3_verification": {
-            "rule": "Close intermediate search tabs first; reuse 1 tab serially to enter checkout/fare-summary (strictly BEFORE passenger/ID/payment fields) for TOP3 & anomalous discounts, verify exact tax-inclusive price + baggage + transit baggage re-check, and capture WebP screenshots.",
+            "decouple_trip_com_l1_l2_from_l3": True,
+            "trip_com_l1_l2_max_continuous_queries_before_l3": 24,
+            "l3_priority_order": ["Airline_Direct", "Kiwi_Native_Shortlink", "Trip_Com_Fresh_Or_Cooled_Session"],
+            "rule": "Decouple Trip.com L1/L2 sweeps from L3 checkout (prioritize Airline Direct websites and Kiwi native shortlinks first; use a fresh/cooled session if Trip.com L3 checkout is required after >24 hub-date queries). Close intermediate search tabs first; reuse 1 tab serially to enter checkout/fare-summary (strictly BEFORE passenger/ID/payment fields) for TOP3 & anomalous discounts, verify exact tax-inclusive price + baggage + transit baggage re-check, and capture WebP screenshots.",
         },
         "itineraries_count": 0,
         "itineraries": [],
         "coverage": [],
-        "verification_note": "Rule A pure browser-only plan generated with 0 aggregator API calls. Execute via <=2 real Chrome browser subagents after Chrome Allow handshake.",
+        "verification_note": (
+            "Rule A pure browser-only plan generated with 0 aggregator API calls. Execute via <=2 browser subagents "
+            "(built-in isolated webview_browser probe with BROWSER_HOST_FACTS, or external Chrome DevTools list_pages + Allow handshake), "
+            "decoupling Trip.com L1/L2 sweeps from L3 checkout."
+        ),
     }
 
 
@@ -3848,8 +4052,9 @@ def search_flights_concurrent(
         "browser_verification_plan": browser_plan,
         "verification_note": (
             "Fast-search results are honestly marked DISCOVERED. "
-            "Follow browser_verification_plan (Chrome remote-debugging Allow handshake -> browser subagent slow-paced "
-            "Google Flights tfs= + Trip.com dual-source cross-check -> L3 checkout verification BOOKING_CHECKED)."
+            "Follow browser_verification_plan (built-in isolated webview_browser probe with BROWSER_HOST_FACTS, "
+            "or external Chrome DevTools list_pages + Allow handshake -> browser subagent slow-paced "
+            "Google Flights tfs= + Trip.com dual-source cross-check -> decoupled L3 checkout verification BOOKING_CHECKED)."
             + (" Note: multiple currencies returned; pass through query/ingest for unified official FX ranking." if mixed_ccy else "")
         ),
     }
@@ -4502,8 +4707,10 @@ def search_multi_airport(
     dest_list = expand_airport_spec(destinations)
     if not orig_list or not dest_list:
         raise ValueError(f"Empty airport pool after expanding origins={origins!r}, destinations={destinations!r}")
-    is_reverse_region = len(orig_list) >= 8 and len(dest_list) < 8
-    is_forward_region = len(dest_list) >= 8 and len(orig_list) < 8
+    base_orig_list = list(orig_list)
+    base_dest_list = list(dest_list)
+    is_reverse_region = len(base_orig_list) >= 8 and len(base_dest_list) < 8
+    is_forward_region = len(base_dest_list) >= 8 and len(base_orig_list) < 8
     origin_gateways_added: list[str] = []
     if expand_origin_gateways_opt:
         _exp_o, origin_gateways_added = expand_origin_gateways(orig_list)
@@ -5038,8 +5245,10 @@ def search_multi_airport(
             for gw in dest_gateways_added:
                 for sd, sfl in dep_slices:
                     _enqueue_job(phase1_jobs, "GATEWAY_DEST", gw_orig_lbl, gw, sd, None, "kiwi", sfl, 0, None, {gw})
-                for fd, ffl in rev_feeder_win["query_slices"]:
-                    _enqueue_job(phase1_jobs, "GATEWAY_FEEDER", gw, gw_dest_lbl, fd, None, "kiwi", ffl, 0, {gw}, dest_set)
+                hsr_ref_d = _get_hsr_gateway_ref(dest_list, gw)
+                if not (hsr_ref_d and hsr_ref_d.get("hsr_only")):
+                    for fd, ffl in rev_feeder_win["query_slices"]:
+                        _enqueue_job(phase1_jobs, "GATEWAY_FEEDER", gw, gw_dest_lbl, fd, None, "kiwi", ffl, 0, {gw}, dest_set)
 
     # Symmetric opt-in origin nearby intercontinental gateways on wide forward-region sweeps
     # Per-day full-window feeder coverage: [dep_win.start - 1d .. dep_win.end] (no missed same-day feeders on last window day!)
@@ -5062,8 +5271,10 @@ def search_multi_airport(
         for gw in origin_gateways_added:
             for sd, sfl in dep_slices:
                 _enqueue_job(phase1_jobs, "GATEWAY_ORIGIN", gw, gw_o_dest_lbl, sd, None, "kiwi", sfl, 0, {gw}, radar_allowed_dest)
-            for fd, ffl in fwd_feeder_win["query_slices"]:
-                _enqueue_job(phase1_jobs, "GATEWAY_ORIGIN_FEEDER", gw_o_orig_lbl, gw, fd, None, "kiwi", ffl, 0, orig_set, {gw})
+            hsr_ref_o = _get_hsr_gateway_ref(orig_list, gw)
+            if not (hsr_ref_o and hsr_ref_o.get("hsr_only")):
+                for fd, ffl in fwd_feeder_win["query_slices"]:
+                    _enqueue_job(phase1_jobs, "GATEWAY_ORIGIN_FEEDER", gw_o_orig_lbl, gw, fd, None, "kiwi", ffl, 0, orig_set, {gw})
 
     outbound_oneways: list[dict[str, Any]] = []
     inbound_oneways: list[dict[str, Any]] = []
@@ -5851,6 +6062,9 @@ def search_multi_airport(
         outbound_oneways=outbound_oneways,
         inbound_oneways=inbound_oneways,
         per_day_active=bool(per_day),
+        is_reverse_region=bool(is_reverse_region and not return_date),
+        base_origins=base_orig_list,
+        base_destinations=base_dest_list,
     )
 
     def _strip_gw_priv(rec: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -5863,9 +6077,13 @@ def search_multi_airport(
         fd_cands: list[dict[str, Any]],
         *,
         direction: str,
+        gateway: str = "",
+        hsr_ref: dict[str, Any] | None = None,
+        cutoff_utc: datetime | None = None,
         min_layover_min: int = 180,
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool, int | None]:
-        """Pick the cheapest chronologically feasible (long_haul, feeder) pair enforcing self-transfer MCT (>=180m).
+        """Pick the cheapest chronologically feasible (long_haul, feeder) pair enforcing self-transfer MCT (>=180m),
+        also competing against deterministic HSR rail feeders when defined for nearby domestic hubs (HGH/NKG/PEK/PKX).
 
         Symmetric:
           - direction == 'ORIGIN' (forward): feeder arrives at gateway BEFORE long_haul departs (+ >=180m).
@@ -5887,8 +6105,8 @@ def search_multi_airport(
 
         lh_s = _dedup_sort(lh_cands)
         fd_s = _dedup_sort(fd_cands)
+        best_pair: tuple[float, float, dict[str, Any], dict[str, Any]] | None = None
         if lh_s and fd_s:
-            best_pair: tuple[float, float, dict[str, Any], dict[str, Any]] | None = None
             for lh in lh_s:
                 for fd in fd_s:
                     if direction == "ORIGIN":
@@ -5904,14 +6122,57 @@ def search_multi_airport(
                     cand_key = (tot, gap_m)
                     if best_pair is None or cand_key < (best_pair[0], best_pair[1]):
                         best_pair = (tot, gap_m, lh, fd)
-            if best_pair is not None:
-                return (
-                    _strip_gw_priv(best_pair[2]),
-                    _strip_gw_priv(best_pair[3]),
-                    True,
-                    int(round(best_pair[1])),
-                )
+
+        # Evaluate deterministic HSR rail feeder option if configured for this (metro, gateway)
+        hsr_fd_template: dict[str, Any] | None = None
+        if hsr_ref and lh_s:
+            home_code = str(hsr_ref.get("home_iata") or "").strip().upper()
+            gw_u = str(gateway or lh_s[0].get("gateway") or "").strip().upper()
+            rail_m = int(hsr_ref.get("rail_minutes") or 60)
+            buf_m = int(hsr_ref.get("min_buffer_minutes") or 180)
+            hsr_cny = float(hsr_ref["est_cny"])
+            hsr_fd_template = {
+                "gateway": gw_u,
+                "origin": home_code if direction == "ORIGIN" else gw_u,
+                "dest": gw_u if direction == "ORIGIN" else home_code,
+                "approx_cny": hsr_cny,
+                "flights": "HSR",
+                "mode": "HSR",
+                "rail_minutes": rail_m,
+                "booking_url": "https://www.12306.cn/",
+            }
+            for lh in lh_s:
+                hsr_ok = True
+                if direction == "DEST" and cutoff_utc is not None:
+                    arr_u = lh.get("_arr_utc")
+                    if arr_u is None or (arr_u + timedelta(minutes=rail_m + buf_m)) >= cutoff_utc:
+                        hsr_ok = False
+                if not hsr_ok:
+                    continue
+                tot_h = float(lh["approx_cny"]) + hsr_cny
+                cand_h = (tot_h, float(buf_m))
+                if best_pair is None or cand_h < (best_pair[0], best_pair[1]):
+                    best_pair = (tot_h, float(buf_m), lh, hsr_fd_template)
+                break  # lh_s is sorted ascending by price; first feasible HSR match is cheapest HSR pair
+
+        if best_pair is not None:
+            return (
+                _strip_gw_priv(best_pair[2]),
+                _strip_gw_priv(best_pair[3]),
+                True,
+                int(round(best_pair[1])),
+            )
+        if lh_s and fd_s and hsr_fd_template is not None:
+            best_infeas_fd = (
+                dict(hsr_fd_template)
+                if float(hsr_fd_template["approx_cny"]) < float(fd_s[0]["approx_cny"])
+                else _strip_gw_priv(fd_s[0])
+            )
+            return _strip_gw_priv(lh_s[0]), best_infeas_fd, False, None
+        if lh_s and fd_s:
             return _strip_gw_priv(lh_s[0]), _strip_gw_priv(fd_s[0]), False, None
+        if lh_s and hsr_fd_template is not None:
+            return _strip_gw_priv(lh_s[0]), dict(hsr_fd_template), False, None
         return (
             _strip_gw_priv(lh_s[0]) if lh_s else None,
             _strip_gw_priv(fd_s[0]) if fd_s else None,
@@ -5926,6 +6187,8 @@ def search_multi_airport(
                 gateway_origin_cands.get(gw) or [],
                 gateway_origin_feeder_cands.get(gw) or [],
                 direction="ORIGIN",
+                gateway=gw,
+                hsr_ref=_get_hsr_gateway_ref(orig_list, gw),
             )
             if go or gof:
                 comb = (
@@ -5952,6 +6215,9 @@ def search_multi_airport(
                 gateway_dest_cands.get(gw) or [],
                 gateway_feeder_cands.get(gw) or [],
                 direction="DEST",
+                gateway=gw,
+                hsr_ref=_get_hsr_gateway_ref(dest_list, gw),
+                cutoff_utc=arr_cutoff_utc,
             )
             if gd or gf:
                 comb = (
@@ -5972,6 +6238,30 @@ def search_multi_airport(
                 elif comb is not None:
                     gw_rec_d["feasibility_note"] = "⚠参考独立最低·需核对衔接时间"
                 nearby_gateway_summary.append(gw_rec_d)
+
+    if nearby_gateway_summary:
+        import math
+
+        def _gw_sort_key(g: dict[str, Any]) -> tuple[int, float]:
+            comb_v = g.get("combined_flight_est_cny")
+            try:
+                c_num = float(comb_v) if comb_v is not None else float("nan")
+            except Exception:
+                c_num = float("nan")
+            if math.isfinite(c_num):
+                feas = g.get("connection_feasible")
+                f_tier = 0 if feas is True else (1 if feas is None else 2)
+                return (f_tier, c_num)
+            lh_v = (g.get("long_haul_best") or {}).get("approx_cny") if isinstance(g.get("long_haul_best"), dict) else None
+            try:
+                lh_num = float(lh_v) if lh_v is not None else float("nan")
+            except Exception:
+                lh_num = float("nan")
+            if math.isfinite(lh_num):
+                return (3, lh_num)
+            return (4, float("inf"))
+
+        nearby_gateway_summary.sort(key=_gw_sort_key)
 
     multi_drift_alerts = _collect_drift_alerts(multi_drift_signals)
     out_dict: dict[str, Any] = {
@@ -6048,7 +6338,8 @@ def search_multi_airport(
         "browser_verification_plan": browser_plan,
         "verification_note": (
             "Multi-airport fast sweep uses Kiwi/Ryanair/WizzAir (DISCOVERED only; Ryanair/WizzAir automatically pruned on intercontinental pairs). "
-            "Google Flights & Trip.com MUST be checked slow-paced via browser subagent (after Chrome remote-debugging Allow handshake) using browser_verification_plan "
+            "Google Flights & Trip.com MUST be checked slow-paced via browser subagent (built-in isolated webview_browser probe with BROWSER_HOST_FACTS, "
+            "or external Chrome DevTools list_pages + Allow handshake) using browser_verification_plan (decoupling Trip.com L1/L2 sweeps from L3 checkout) "
             "to achieve dual-source cross-verification (>=2 independent sources) and L3 checkout verification (BOOKING_CHECKED)."
         ),
     }
