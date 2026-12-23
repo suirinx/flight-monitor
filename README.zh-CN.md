@@ -1,127 +1,63 @@
 <div align="center">
 
-# ✈️ Flight Monitor
+<img src="./docs/assets/flight-monitor-logo.svg" alt="Flight Monitor" width="80" height="80" />
 
-**跟 AI 说一句“我想去旅游”，帮你把真正买得到的低价机票清清楚楚摆到眼前。**
+# Flight Monitor
 
-<p>
-  <a href="README.md">English</a> &nbsp;·&nbsp; <strong>简体中文</strong> &nbsp;·&nbsp; <a href="https://suirinx.github.io/flight-monitor/?lang=zh"><strong>🌐 在线交互看板体验 ↗</strong></a> &nbsp;·&nbsp; <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.2"><strong>🎉 v1.2.2 更新说明 ↗</strong></a>
-</p>
+在整片区域里找出真正买得到的低价机票，付款前替你核清托运、转机与签证。
 
-<p>
-  <a href="https://suirinx.github.io/flight-monitor/?lang=zh"><img alt="在线体验看板" src="https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-%E4%BA%A4%E4%BA%92%E7%9C%8B%E6%9D%BF-0f766e?style=flat-square" /></a>
-  <a href="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml/badge.svg" /></a>
-  <a href="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml"><img alt="Live Canary" src="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml/badge.svg" /></a>
-  <a href="LICENSE"><img alt="MIT 开源协议" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square" /></a>
-  <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.2"><img alt="版本" src="https://img.shields.io/badge/release-v1.2.2-2563eb?style=flat-square" /></a>
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
-  <img alt="支持 uvx 免克隆" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-uvx%20%E5%85%8D%E5%85%8B%E9%9A%86-0284c7?style=flat-square" />
-  <img alt="本地 MCP 服务" src="https://img.shields.io/badge/MCP-%E9%9B%B6%E4%BE%9D%E8%B5%96%E6%9C%AC%E5%9C%B0%E6%9C%8D%E5%8A%A1-7c3aed?style=flat-square" />
-  <img alt="只查不订安全" src="https://img.shields.io/badge/%E5%AE%89%E5%85%A8-%E5%8F%AA%E6%9F%A5%E4%B8%8D%E8%AE%A2%20%7C%20%E4%B8%8D%E4%BB%98%E6%AC%BE-16a34a?style=flat-square" />
-</p>
+[![版本](https://img.shields.io/github/v/release/suirinx/flight-monitor?style=flat-square&color=0f766e&label=%E7%89%88%E6%9C%AC)](https://github.com/suirinx/flight-monitor/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/suirinx/flight-monitor/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml)
+[![在线演示](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-%E4%BA%A4%E4%BA%92%E7%9C%8B%E6%9D%BF-0284c7?style=flat-square)](https://suirinx.github.io/flight-monitor/?lang=zh)
+[![MIT 许可](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-10b981?style=flat-square)](./LICENSE)
+[![只查不订安全](https://img.shields.io/badge/%E5%AE%89%E5%85%A8-%E5%8F%AA%E6%9F%A5%E4%B8%8D%E8%AE%A2%20%C2%B7%20%E6%9C%AC%E5%9C%B0%E4%BC%98%E5%85%88-0f172a?style=flat-square)](./PRIVACY.md)
 
-<img src="docs/images/zh/hero-workflow.webp" alt="开场引导反问对话、39城双向大区并发秒查、低价日历与SQLite购票时机建议" width="100%" />
+**[在线体验](https://suirinx.github.io/flight-monitor/?lang=zh) · [快速开始](#快速开始) · [更新记录](./CHANGELOG.md) · [English](./README.md)**
+
+<img src="./docs/images/zh/html-dashboard.webp" alt="Flight Monitor 离线交互机票看板" width="100%" />
 
 </div>
 
----
+## 那张看似超低的机票，加上托运、转机和签证，还真的便宜吗？
 
-## 👋 为什么做这个项目
+搜索列表里“¥2,499 起”的裸票，点进去加上行李可能直接翻倍，或者到结账页才发现是过期缓存价，甚至在中转地悄悄卡一道过境签。**Flight Monitor** 会帮你整片区域并发扫价、用真实浏览器核清付款前总价，并按**你的真实护照与签证**把托运和转机坑提前标出来——半夜不用再开二十个标签页，30 秒就能看懂怎么买最划算。
 
-**买张真正便宜的机票，不该熬掉你一整个晚上。**
+> 从设计上严格只读、本地优先：绝不下单、绝不索要护照号或银行卡、不付款、不绕过任何验证码，所有查票记录和 SQLite 历史只留在你自己的电脑里。
 
-只要自己买过几次国际机票，这些崩溃瞬间你一定熟：半夜开着二十个标签页来回切、点进“¥1,999 起”的钓鱼裸票发现加上托运直接翻倍、汇率心算到眼花，或者好不容易拼出一张超低价中转票，临出发才发现那趟中转悄悄要办过境签。
+### 说一句“我想去旅游”，或者先打开在线演示看看
 
-**Flight Monitor** 把你的 AI Agent（既可在 **Antigravity** 里开箱即用，也支持终端 **`uvx`** 免克隆运行，或接入任意 **本地 MCP 客户端**）变成一位冷静、靠谱、懂机票规则的朋友。它会帮你整片区域并发扫价、用真实浏览器交叉核实、按**你的真实护照和签证**把坑提前标出来，最后交给你一份打开 30 秒就能拍板的离线 HTML 看板和清晰多表 Excel。
+1. **[直接打开在线交互看板](https://suirinx.github.io/flight-monitor/?lang=zh)**（免安装），体验 **主榜 TOP10 / 零待核过境签 TOP5 / 含托运行李 TOP5 / 分机场最优速览 TOP10** 四榜切换、按**预估含 20kg 托运**重排，或下载查看 [中文多表 Excel 样例](./docs/examples/sample-flight-deals-zh.xlsx)。
+2. **像聊天一样告诉 AI 你想去哪**——在 **Antigravity** 打开本仓库（或把 `flight-monitor-mcp` 接入任意 MCP 客户端），随口说一句*“我明年 2 月想去欧洲玩一周，帮我找最便宜的飞法”*。AI 只会顺口确认几件小事（跳过不答就用最省心的默认值），随后对窗口内每一天并发扫完最多 **39 座欧洲枢纽**（同时内置日、英、东南亚、美西/美东、澳新与中东区域池），用真实浏览器在 **Google Flights** 与 **Trip.com** 交叉核价，并把入围方案一路核到付款前一步。
+3. **30 秒离线拍板**：拿到一份断网也能秒开的零依赖交互 HTML 看板、一份多币种自动核验 Excel（附全量检索底表与历史走势图）、一份标准 `.ics` 航班日历，以及冷静的 **`BUY_NOW` / `BOOK_SOON` / `WATCH_WAIT`** 购票时机建议。
 
-> [!NOTE]
-> 🛡️ **安全底线写死在设计里**：全程**只查价、只核验结算前真实总价、只在本机 SQLite 记录走势与导出报告**。绝不下单、绝不索要护照号或证件号、不填银行卡、不付款、不绕过任何验证码。
+每次查票都原生支持**异地开口程**（*马德里进、巴塞罗那回*）、可选的 **Smart DIY3**（*洲际大门户 + 欧洲廉航短驳*）及周边高铁/洲际门户衔接，内置 **54 家航司 `+20kg` 托运估算**与覆盖 `405` 座机场的 **40+ 国际护照及中国内地护照 199 国签证细则**——自动揪出 `ESTA`、`UK ETA`、伦敦换场（`LHR→STN`）、自转入境与双申根中转陷阱。你可以自由选择**混合模式** *（默认：零 Key 快扫 + 真实浏览器交叉认证 + 预订页实核）*、**纯浏览器直查** *（不走聚合接口的独立路径）* 或**双模式对照** *（两条路径合并进一份总账互相检验）*。
 
----
+### 看看一次查票会交给你什么
 
-## ✨ v1.2.2 新变化
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="./docs/images/zh/hero-workflow.webp" alt="开场引导对话与大区并发海选" /><br /><sub>零门槛对话与整片区域并发扫价</sub></td>
+    <td align="center" width="50%"><img src="./docs/images/zh/excel-top-picks.webp" alt="自动核验多表Excel与历史走势图" /><br /><sub>多币种 Excel、签证红绿标与走势图</sub></td>
+  </tr>
+</table>
 
-先看这版在大区并发海选与 L3 终核上的稳态提速升级——[查看完整 v1.2.2 双语发布说明 ↗](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.2)：
+| 交到你手上的成品 | 为什么 30 秒就能拍板 | 样例 |
+| :--- | :--- | :--- |
+| **单文件离线 HTML 看板** | 零外部 CDN，断网秒开。支持四榜单切换、筛选 **仅看 L3 实核** 或 **仅看航司直出**、按 **预估含托运** 重排、关键词秒搜与走势图浏览。 | [在线体验 ↗](https://suirinx.github.io/flight-monitor/?lang=zh) · [本地中文 HTML](./docs/examples/sample-flight-deals-zh.html) |
+| **多币种自动核验 Excel** | 分色排版 **`精选方案速览`**（支持 `CNY / USD / EUR / GBP / JPY` 切换）、按名次展开 **`分票明细`**、永不截断的 **`全量检索底表`**，跑满 2 轮自动内嵌 **价格走势折线图**。 | [中文 `.xlsx` 样例](./docs/examples/sample-flight-deals-zh.xlsx) |
+| **`.ics` 航班日历与长期盯价** | 精准换算机场时区并带 24h / 3h 值机提醒的 `.ics` 日历、本地 SQLite 价格曲线、±3 天错峰扫描，以及可选的 **飞书 / Telegram / Discord / Bark** 脱敏降价提醒。 | 每次 `query` 与 `ingest` 一键生成 |
 
-- **⚡ Kiwi 无状态会话免重复握手（TLS 请求减半）**：入口探测一次 `initialize` 返回 HTTP 200 且无 `mcp-session-id` 时，自动进入 `stateless` 模式跳过后续 237+ 路重复握手，输出如实标注 `kiwi_session_mode`（`shared` / `stateless` / `per_call`），仅在偶遇 `400`/`404` 时自动回退重初始化一次。
-- **🔁 纯传输层瞬断单次退避重试（严禁重试 403/429）**：将单次 2.5 秒退避重试扩展到 `SSLEOFError`、`WinError 10054` 连接重置、读超时与 `IncompleteRead` 等纯传输层抖动（兼容中文 Windows `errno`）；对 HTTP `401`/`403`/`429`、证书错误及任何 CAPTCHA/WAF 拦截严格保持 **0 重试**，并为长耗时批量海选新增不污染 `stdout` 的轻量 `stderr` 进度输出。
-- **🧭 最长/跨洲干线精准识别（正反向对称）**：Trip.com 单干线非核心接驳上限（`≤3` 城）现改为自动识别整程**飞行时长最长的跨洲主干航段**（如 `PVG/SHA→HKG→MAD(890m)→STN/LTN` 统一归并到 `HKG→MAD` 干线），彻底避免因短途接驳航班号不同而挤占多元欧洲枢纽席位。
-- **🛡️ 航司官网 L3 防 WAF 穿插冷却 + 国内登录墙切国际站**：多航司官网终核默认穿插不同域名、同航司间隔 `≥8–10` 秒避开 Akamai WAF；遇国内站强制会员登录（如厦航 `en-cn`）绝不绕过，直接切至游客可访国际站（`en-ww` / `global.*`）并如实披露外币结算口径。
+## 快速开始
 
----
+环境要求：**Python 3.11+** 与 **[uv](https://docs.astral.sh/uv/)** *（仅 3 个核心依赖，`< 80 ms` 启动；可选安装 `ffmpeg` 压缩 L3 截图）*。
 
-## 💬 像跟朋友聊天一样用，不用背任何命令
+| 使用方式 | 适合谁 | 上手方式 |
+| :--- | :--- | :--- |
+| **免克隆体验（`uvx`）** | 30 秒先跑一次真实查票看看效果 | 直接在终端运行 `uvx` |
+| **AI Agent 工作区 *（推荐）*** | 完整对话引导、真实浏览器交叉核价与 L3 截图存证 | `git clone` + `uv sync`，用 Antigravity 打开 |
+| **本地 MCP 服务** | 接入任意兼容 MCP 的 AI 客户端 | 一段 JSON 配置 `flight-monitor-mcp` |
 
-不用学参数、不用手改配置。用 AI Agent 打开这个项目，想到什么直接说就行：
-
-> **你：** `我明年 2 月想去欧洲玩一周，帮我找找最便宜的飞法！`
->
-> **AI：** `没问题！开查前我先一次性确认几件小事（不想填的直接跳过，我按最省心的默认值来）：只查这次还是持续盯降价？接受异地开口程吗？具体日期窗口和最晚落地时间？你拿什么护照、手头已有哪国签证？要不要算托运行李？需要先检查下接口有没有变动，还是直接走默认的混合查票？`
-
-### 不想细答？直接跳过，默认值已经帮你选好了
-
-| AI 会顺口问你的 7 件事 | 跳过不答时的默认做法 |
-|---|---|
-| **只查这一次，还是长期帮你盯降价？** | 只查本次，不留长期后台任务 |
-| **出发/目的地、异地开口与周边门户？** | 支持异地开口程 *（如马德里进、巴塞罗那回）*；周边洲际门户衔接默认**关闭**，你点头才开 |
-| **日期窗口（含年份）与最晚落地时间？** | 窗口内每一天都会单独查满配额，低价日不会被别的日期挤掉 |
-| **所持护照与目前已有有效签证？** | 自动按 40+ 国际护照与中国 199 国细则提示过境/入境风险——**绝不问护照号** |
-| **是否需要计算托运行李额？** | **不算托运**——按极限背包客裸票最低价优先，随时可一键切到“预估含 20kg 托运”视图 |
-| **要先只读检查下机票接口更新吗？** | **默认跳过**直接开查；如果正常查票途中顺带撞见接口或页面改版，依然会主动告诉你并等你确认 |
-| **选哪种查票模式？** | **混合模式（默认）**——零 Key 39 城快扫 + 真实 Chrome 双源交叉认证 + 预订页实核 |
-
-### 三种查票模式，同一套诚实核验流程
-
-| 模式 | 适合什么场景 | 怎么跑 |
-|---|---|---|
-| **① 混合模式 *（默认）*** | 既要扫得全、又要核得准 | 零 Key **39 城并发海选** → 真实 Chrome 交叉核查 **Google Flights & Trip.com** → TOP 方案进预订页核价留证 |
-| **② 纯浏览器直查** | 不走聚合接口，想独立走一遍真实网页核实 | 真实 Chrome 扫 **Google Flights Explore**（15–25 城），深钻 **Top 8–10 枢纽** + Trip.com 并做预订页终核（约 12–18 分钟） |
-| **③ 双模式对照** | 想把两条路径放一起互相检验 | 一次连跑完，合并进 **1 份总账**，并在简报、Excel 与 HTML 看板里直接标出两条路径的差异 |
-
-不管哪种模式，最终入榜的方案都会过这 **3 道诚实关**：
-1. **广域海选**：覆盖 **39 座欧洲枢纽**（内置日、英、东南亚、美西/美东、澳新、中东等大区池），并发查 Kiwi、Ryanair、Wizz Air，还支持 **Smart DIY3**（*洲际大门户 + 欧洲廉航短驳*）拼出隐藏低价。
-2. **真实 Chrome 交叉核查**：开查前先确认浏览器远程调试连通，不让任何平台静默掉队；自动把代码共享同航班（如 `FM870` ≈ `MU8640`）合为同一席位；如果某单源价格低得离谱，会自动标红提醒 **`⚠ 疑似幽灵缓存价`**。
-3. **预订页终核留证（L3）**：把最终入围方案一路点到填写乘客/付款的前一步，确认真实含税总价与中转行李是否直挂，并保存压缩后的 WebP 截图存证。
-
----
-
-## 🖥️ 在线体验，看看最终拿到什么
-
-不用装任何东西，点开下面链接直接在浏览器里感受一下真实成品：
-**[🌐 在线打开交互看板演示（GitHub Pages）](https://suirinx.github.io/flight-monitor/?lang=zh)** · **[本地中文 HTML 样例](docs/examples/sample-flight-deals-zh.html)** · **[下载中文多表 Excel 样例 `.xlsx`](docs/examples/sample-flight-deals-zh.xlsx)**
-
-<p align="center">
-  <img src="docs/images/zh/html-dashboard.webp" alt="零依赖单文件离线交互HTML看板：四榜单切换、L3实核与预估含托运排序、即时搜索与历史价格趋势图" width="100%" />
-</p>
-
-| 交到你手上的成品 | 为什么 30 秒就能拍板 |
-|---|---|
-| **🌐 单文件离线交互 HTML 看板** | 不依赖任何外部 CDN，断网也能浏览器秒开。一键切换 **主榜 TOP10 / 零待核过境签 TOP5 / 含托运行李 TOP5 / 分机场最优速览 TOP10**；可筛选 **仅看 L3 实核** 或 **仅看航司直出**，支持按 **预估含托运总价** 重排、关键词秒搜、展开每段时刻与查看走势图。 |
-| **📊 人类可读多币种自动核验 Excel** | 首表 **`精选方案速览`** 分色排版，支持切换 `CNY / USD / EUR / GBP / JPY` 等展示币种，旁附透明 **`预估含托运`** 列；次表 **`分票明细`** 按名次列清航班与直达链接；第三表 **`全量检索底表`** 把本轮扫到的所有班次完整存档带筛选（绝不截断！）；跑满 2 轮自动内嵌 **价格走势折线图**。 |
-| **📅 标准 `.ics` 日历 + 购票时机建议** | 一键导出标准 `.ics` 航班日历导入苹果 / 谷歌 / Outlook（精准换算机场时区 + 起飞前 24h / 3h 值机提醒），配合本地历史走势与 ±3 天错峰扫描，给出冷静的 **`BUY_NOW` / `BOOK_SOON` / `WATCH_WAIT`** 建议。 |
-
-<p align="center">
-  <img src="docs/images/zh/excel-top-picks.webp" alt="自动核验多表Excel精选方案速览：托运加价估算、签证红绿标与内嵌历史价格走势图" width="100%" />
-</p>
-
----
-
-## 🌟 用过就回不去的几个细节
-
-- **🌍 整片区域一起扫，不再盲人摸象**：内置 `EUROPE`（39 城）、`EUROPE_CORE`（16 城）、`CN_HUBS`、`JP`、`UK`、`SE_ASIA`、`US_WEST`、`US_EAST`、`AU_NZ`、`MEDITERRANEAN`、`NORDIC`、`GULF` 等区域池；多日窗口逐日查满配额，还能用 **Smart DIY3** 在截止时间前自动拼出“大门户 + 欧洲廉航”的隐藏神价。
-- **🧳 裸票与托运行李清清楚楚，绝不混为一谈**：默认永远把真正便宜的背包客裸票放最前；如果你临时要带箱子，内置 **54 家航司**的 `+20kg` 托运估算参考和多币种一键切换（`CNY / USD / EUR / GBP / JPY / HKD / SGD / AUD / CAD`）随时够用。
-- **🛂 按你的真实护照排坑，覆盖 199 国细则**：内置 **40+ 国际护照**（美、英、加、澳、新、港澳台、日、韩、欧盟申根与爱尔兰）及默认封闭的 **中国内地护照 199 国细则**（涵盖 `405` 座机场），自动揪出 `ESTA / UK ETA / eTA / K-ETA / ETIAS`、伦敦换场（`LHR→STN`）、自转入境、双申根中转与境外国内段陷阱。
-- **🔔 懂分寸的上游变动提醒**：不主动拖慢你的查票速度；如果正常查票过程中顺带发现了接口或网页改版，会主动向你说明并询问是否更新——**没经你点头，一行代码都不会动**。
-- **🔌 怎么顺手怎么接**：免克隆直接 `uvx` 跑，10 秒用 `flight-monitor-mcp` 接入任意 MCP 客户端，还能导出 `.ics` 日历或通过脱敏 HTTPS 给 **Telegram / 飞书 / Discord / Bark / 通用 Webhook** 推降价提醒。
-- **🪶 轻量、极速、100% 留在你本机**：只装 **3 个** Python 核心依赖（`openpyxl`、`pyyaml`、`tzdata`），`< 80 ms` 启动，L3 截图自动压成 WebP（省磁盘 `93%–95%`），所有个人记录只在本地流转。
-
----
-
-## 🚀 60 秒跑起来
-
-**环境要求：** Python **3.11+** 与 [uv](https://docs.astral.sh/uv/) *（可选：安装 `ffmpeg` 用于 L3 截图 WebP 压缩）*
-
-### 方式 A · 免克隆直接体验（`uvx`）
+**免克隆直接体验（`uvx`）：**
 
 ```bash
 # 一键自检环境、405 座机场库、54 家航司托运库与全球多护照签证库
@@ -131,7 +67,7 @@ uvx --from git+https://github.com/suirinx/flight-monitor flight-monitor doctor
 uvx --from git+https://github.com/suirinx/flight-monitor flight-monitor search --from STN --to BCN --depart 2027-01-16 --providers ryanair,kiwi
 ```
 
-### 方式 B · 克隆为 AI Agent 工作区 *（推荐搭配 Antigravity）*
+**克隆为 AI Agent 工作区（推荐搭配 Antigravity）：**
 
 ```bash
 git clone https://github.com/suirinx/flight-monitor.git
@@ -142,10 +78,9 @@ uv sync
 ./fcli.sh doctor        # macOS / Linux / Git Bash
 ```
 
-用你的 AI Agent（例如 **Antigravity**）打开 `flight-monitor` 文件夹，随口发一句：
-> **“我想去旅游，帮我找最低价机票！”**
+用 **Antigravity** 打开 `flight-monitor` 文件夹，随口发一句：*“我想去旅游，帮我找最低价机票！”*
 
-### 方式 C · 作为标准本地 MCP Server 接入 *（任意 MCP 客户端通用）*
+**作为标准本地 MCP 服务接入：**
 
 ```json
 {
@@ -158,15 +93,21 @@ uv sync
 }
 ```
 
----
+## 出票之前
 
-## 🛠️ 进阶命令、测试与目录结构 *（选读）*
+Flight Monitor 会在多个独立票源间交叉核价、自动合并代码共享物理同机（如 `FM870` ≈ `MU8640`）、把离谱的单源低价标红为疑似幽灵缓存价，并把入围方案核实到付款前页面、保存压缩 WebP 截图留证。
+
+实时机票库存仍可能随时变动。Flight Monitor 会严格停在填写乘客信息、证件号与付款之前——你只需点开核验好的航司官网或平台直达链接，自行核对退改签条款并完成下单。如果网页弹出验证码或要求强制登录，工具会如实停下、绝不绕过并如实说明缺口；上游接口变动检测默认仅只读汇报，未经你明确确认绝不自动修改代码。
+
+## 开源与隐私
+
+项目采用 [MIT 许可](./LICENSE)。查看[隐私与数据边界](./PRIVACY.md)、[安全政策](./SECURITY.md)、[更新记录](./CHANGELOG.md)、[完整中文执行规范](./docs/机票比价监控规则_Antigravity版_v1.0.md)，或[参与贡献](./CONTRIBUTING.md)。
 
 <details>
-<summary><strong>点击展开：常用 CLI 示例、测试套件与完整目录结构</strong></summary>
+<summary>进阶 CLI 命令、测试套件与目录结构</summary>
 
 ```powershell
-# 上海双场 ⇄ 全欧 39 城双向大区开口程 + 动态前 16 城往返 + Smart DIY3（可选周边洲际门户与最晚落地剪枝）
+# 上海双场 ⇄ 全欧 39 城双向大区开口程 + 动态前 16 城往返 + Smart DIY3
 .\fcli.ps1 search --from PVG,SHA --to EUROPE --depart 2027-02-05 --depart-end 2027-02-07 `
   --return 2027-02-11 --return-end 2027-02-13 --open-jaw --max-roundtrip-hubs 16 --smart-diy3 `
   --expand-gateways --checked-bags 0 --arrive-before 2027-02-14T09:00:00 --arrive-tz Asia/Shanghai `
@@ -191,7 +132,7 @@ uv sync
 .\fcli.ps1 buy-advice <task_key> --lang zh
 .\fcli.ps1 notify <task_key> --provider feishu --webhook-url <https_url> --dry-run
 
-# 运行全部 35 组跨平台单元与端到端测试
+# 运行全部 37 组跨平台单元与端到端测试
 uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/tests -p "test_*.py" -v
 ```
 
@@ -199,17 +140,16 @@ uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/t
 flight-monitor/
 ├── README.md                                 # 英文首页
 ├── README.zh-CN.md                           # 简体中文首页（本文件）
+├── CHANGELOG.md                              # 双语版本更新记录
+├── PRIVACY.md / SECURITY.md / CONTRIBUTING.md
 ├── LICENSE                                   # MIT 开源协议
-├── pyproject.toml                            # PEP 621 打包配置（flight-monitor 与 flight-monitor-mcp，仅 3 依赖）
+├── pyproject.toml / uv.lock                  # PEP 621 打包配置（flight-monitor 与 flight-monitor-mcp，仅 3 依赖）
 ├── fcli.ps1 / fcli.sh                        # Windows 与 macOS/Linux 快速启动器
 ├── AGENTS.md                                 # Agent 协作规则与安全红线
 ├── flight_monitor/                           # 可直接 uvx / pip 安装的命令与 MCP 入口包
-├── .github/workflows/
-│   ├── ci.yml                                # 跨平台自动化测试 CI（Ubuntu 3.11/3.13 + Windows 3.13）
-│   ├── canary.yml                            # 每周只读线上票源健康巡检（+ 手动按需上游漂移检查）
-│   ├── pages.yml                             # GitHub Pages 在线交互看板自动部署
-│   └── publish-pypi.yml                      # PyPI OIDC 可信发布流水线
+├── .github/workflows/                        # CI、线上巡检、GitHub Pages 与 PyPI 发布流水线
 ├── docs/
+│   ├── assets/flight-monitor-logo.svg        # 品牌矢量图标
 │   ├── pages/index.html                      # GitHub Pages 零 CDN 双语在线演示入口页
 │   ├── images/zh/ & docs/images/en/          # 中英分离的高清 WebP 实景展示图
 │   ├── examples/                             # 脱敏真实生成的中/英文交互 HTML 看板与多表 Excel 样例
@@ -224,12 +164,3 @@ flight-monitor/
 *（运行时生成的 `monitors/` 与 `exports/` 目录已加入 `.gitignore`，个人查票记录、SQLite 账本、HTML 看板、Excel 和 L3 核价截图永远留在你本机。）*
 
 </details>
-
----
-
-## 📖 延伸文档与开源协议
-
-- **完整中文执行规范**: [docs/机票比价监控规则_Antigravity版_v1.0.md](docs/机票比价监控规则_Antigravity版_v1.0.md)
-- **Agent 技能执行流程**: [.agents/skills/flight-monitor/SKILL.md](.agents/skills/flight-monitor/SKILL.md)
-- **版本更新记录**: [v1.2.2 双语发布说明](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.2)
-- **开源协议**: [MIT License](LICENSE)

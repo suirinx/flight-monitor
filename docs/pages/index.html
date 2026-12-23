@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Flight Monitor — Live Interactive Demo | 极速比价交互看板在线体验</title>
+  <title>Flight Monitor — Live Interactive Demo | 离线交互机票看板在线体验</title>
+  <link rel="icon" type="image/svg+xml" href="assets/flight-monitor-logo.svg" />
   <style>
     :root {
       --bg: #f6f8fc;
@@ -38,6 +39,18 @@
       align-items: center;
       justify-content: space-between;
       gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+    }
+    .brand-logo {
+      width: 44px;
+      height: 44px;
+      border-radius: 11px;
+      flex: 0 0 auto;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
     }
     .brand h1 {
       margin: 0;
@@ -169,8 +182,11 @@
   <header>
     <div class="header-inner">
       <div class="brand">
-        <h1>Flight Monitor — Interactive Offline Deal Dashboard Demo</h1>
-        <p>Zero API Keys · Open-Jaw &amp; Smart DIY3 · 199-Country Visa Alerts · 54-Airline Baggage Estimates · Verified Excel + ICS</p>
+        <img class="brand-logo" src="assets/flight-monitor-logo.svg" alt="Flight Monitor" />
+        <div>
+          <h1 id="brand-title">Flight Monitor — Interactive Offline Deal Dashboard</h1>
+          <p id="brand-sub">Whole-region sweeps · Live pre-payment checks · 54-airline baggage math · 199-country passport visa alerts</p>
+        </div>
       </div>
       <div class="controls">
         <div class="tab-group" role="tablist" aria-label="Language switcher">
@@ -191,7 +207,7 @@
       <span class="badge">Main TOP10 + Specialty TOP5</span>
       <span class="badge">Strictly Read-Only · Never Books or Pays</span>
     </div>
-    <code class="quick-cmd">uvx --from git+https://github.com/suirinx/flight-monitor.git flight-monitor doctor</code>
+    <code class="quick-cmd">uvx --from git+https://github.com/suirinx/flight-monitor flight-monitor doctor</code>
   </div>
 
   <main>
@@ -218,6 +234,10 @@
       var htmlUrl = isZh ? "examples/sample-flight-deals-zh.html" : "examples/sample-flight-deals-en.html";
       var xlsxUrl = isZh ? "examples/sample-flight-deals-zh.xlsx" : "examples/sample-flight-deals-en.xlsx";
       document.getElementById("demo-frame").src = htmlUrl;
+      document.getElementById("brand-title").textContent = isZh ? "Flight Monitor — 离线交互机票看板演示" : "Flight Monitor — Interactive Offline Deal Dashboard";
+      document.getElementById("brand-sub").textContent = isZh
+        ? "整片区域并发扫价 · 付款前实核总价 · 54 家航司托运估算 · 199 国护照签证排坑"
+        : "Whole-region sweeps · Live pre-payment checks · 54-airline baggage math · 199-country passport visa alerts";
       document.getElementById("open-full").href = htmlUrl;
       document.getElementById("open-full").textContent = isZh ? "新窗口全屏打开 ↗" : "Open Fullscreen ↗";
       document.getElementById("dl-xlsx").href = xlsxUrl;
