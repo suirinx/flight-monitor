@@ -16,7 +16,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-SERVER_INFO = {"name": "flight-monitor", "version": "1.2.0"}
+SERVER_INFO = {"name": "flight-monitor", "version": "1.2.1"}
 PROTOCOL_VERSION = "2025-06-18"
 
 TOOLS_SPEC: list[dict[str, Any]] = [

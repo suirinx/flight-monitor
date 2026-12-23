@@ -5,7 +5,7 @@
 **Tell your AI *"I want to travel."* Get real, bookable low fares — without the midnight tab fatigue.**
 
 <p>
-  <strong>English</strong> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="https://suirinx.github.io/flight-monitor/"><strong>🌐 Live Interactive Demo ↗</strong></a> &nbsp;·&nbsp; <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.0"><strong>🎉 v1.2.0 Release ↗</strong></a>
+  <strong>English</strong> &nbsp;·&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;·&nbsp; <a href="https://suirinx.github.io/flight-monitor/"><strong>🌐 Live Interactive Demo ↗</strong></a> &nbsp;·&nbsp; <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.1"><strong>🎉 v1.2.1 Release ↗</strong></a>
 </p>
 
 <p>
@@ -13,7 +13,7 @@
   <a href="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml"><img alt="Live Canary" src="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml/badge.svg" /></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square" /></a>
-  <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.0"><img alt="Release" src="https://img.shields.io/badge/release-v1.2.0-2563eb?style=flat-square" /></a>
+  <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.1"><img alt="Release" src="https://img.shields.io/badge/release-v1.2.1-2563eb?style=flat-square" /></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
   <img alt="uvx Ready" src="https://img.shields.io/badge/install-uvx%20ready-0284c7?style=flat-square" />
   <img alt="MCP Ready" src="https://img.shields.io/badge/MCP-zero--dep%20stdio-7c3aed?style=flat-square" />
@@ -39,14 +39,14 @@ If you've ever booked an international trip, you know the drill: twenty tabs ope
 
 ---
 
-## ✨ What's New in v1.2.0
+## ✨ What's New in v1.2.1
 
-A quick look at what got noticeably better for everyday trip hunting — [read the full v1.2.0 release notes ↗](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.0):
+A quick look at what just got sharper and steadier for everyday trip hunting — [read the full v1.2.1 release notes ↗](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.1):
 
-- **🧭 Works Cleanly Both Ways — Plus Realistic Nearby-Hub Combos**: Whether you're flying *to* Europe or flying *home from* Europe, all 39 hubs are now swept symmetrically. Want to check nearby intercontinental gateways (like `HKG / ICN / XMN / CAN`) too? It pairs feeder and long-haul flights in real travel order with at least a 3-hour self-transfer buffer — no more impossible connections.
-- **🗺️ New "Best by Airport TOP10" Board**: Tired of six departures from the same city filling up your entire top-10 list? Every regional search now adds a dedicated city-by-city board showing the single cheapest option for each distinct airport at a glance.
-- **🔍 Zero-Miss Browser Safeguards**: Closed sneaky Google Flights and Trip.com blind spots — batches that hit card limits automatically re-check starved airports, short date windows click every single day instead of trusting stale price bars, filters reset cleanly before reading bare fares, and student-only prices never sneak into standard adult results.
-- **🧘 Steadier Searches**: Brief server hiccups (`502/503/504`) get one polite retry automatically, while rate limits and CAPTCHAs are still respected immediately without ever trying to bypass them.
+- **🛡️ Major Hubs Protected + Calmer Trip.com Checkout**: Wide regional Trip.com sweeps now guarantee all 16 core European hubs (`EUROPE_CORE`) and cap non-core LCC feeders sharing one long-haul trunk at `≤3` — while decoupling high-volume L1/L2 sweeps (`>24` queries) from L3 checkout (`Airline Direct → Kiwi → fresh/cooled Trip.com`) to avoid mid-run anti-bot sliders.
+- **🚄 Expanded 8-Hub Shanghai Gateways with 1-Hour HSR Circle**: Opt-in `--expand-gateways` for Shanghai (`PVG`/`SHA`) now checks 8 nearby hubs (`HKG / ICN / XMN / CAN / PEK / PKX / HGH / NKG`), skipping pointless air-feeder calls on HSR-only `HGH`/`NKG`, competing rail vs. air on `PEK`/`PKX` against your arrival cutoff, and rendering up to 8 gateways cleanly with `[HSR]` rail tags.
+- **📅 Pre-Encoded Short-Window All-Date Google Flights Links**: Short `2–4` day one-way and `≤9`-pair round-trip batches now pre-encode `google_flights_urls_by_date` (all landing directly on expanded `Cheapest`), alongside smarter `merge-quotes` gateway deduplication, non-unit coverage warnings (`NON_UNIT_PLANNED`), and automatic UTC completion timestamp refreshes.
+- **🧭 Built-In & External Browser Driver Alignment**: Rules, prompts, and pre-flight gates now clearly align the primary built-in isolated `webview_browser` path (`BROWSER_HOST_FACTS`) with the external Chrome DevTools MCP fallback (`list_pages` + `Allow`).
 
 ---
 
@@ -218,7 +218,7 @@ flight-monitor/
     ├── SKILL.md                              # 5-stage agent execution workflow
     ├── assets/                               # 405 airports, 54 baggage fees, 40+ passport & 199-country visa DBs
     ├── scripts/                              # CLI, regional & Smart DIY3 engine, HTML/Excel/ICS exporters & MCP server
-    └── tests/                                # 35 comprehensive unit & end-to-end test suites
+    └── tests/                                # 36 comprehensive unit & end-to-end test suites
 ```
 
 *(Runtime folders `monitors/` and `exports/` are `.gitignore`d so personal searches, SQLite ledgers, dashboards, Excels, and checkout proof screenshots always stay strictly on your machine.)*
@@ -231,5 +231,5 @@ flight-monitor/
 
 - **Detailed Architecture & Operational Guide**: [docs/workflow-spec.en.md](docs/workflow-spec.en.md)
 - **Agent Skill Workflow**: [.agents/skills/flight-monitor/SKILL.md](.agents/skills/flight-monitor/SKILL.md)
-- **Release Notes**: [v1.2.0 Changelog](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.0)
+- **Release Notes**: [v1.2.1 Changelog](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.1)
 - **License**: [MIT License](LICENSE)

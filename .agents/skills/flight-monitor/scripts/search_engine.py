@@ -1651,7 +1651,7 @@ def _init_kiwi_session(timeout: float = 12.0) -> tuple[int, str]:
             "params": {
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
-                "clientInfo": {"name": "flight-monitor", "version": "1.2.0"},
+                "clientInfo": {"name": "flight-monitor", "version": "1.2.1"},
             },
         }
     ).encode("utf-8")

@@ -5,7 +5,7 @@
 **跟 AI 说一句“我想去旅游”，帮你把真正买得到的低价机票清清楚楚摆到眼前。**
 
 <p>
-  <a href="README.md">English</a> &nbsp;·&nbsp; <strong>简体中文</strong> &nbsp;·&nbsp; <a href="https://suirinx.github.io/flight-monitor/?lang=zh"><strong>🌐 在线交互看板体验 ↗</strong></a> &nbsp;·&nbsp; <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.0"><strong>🎉 v1.2.0 更新说明 ↗</strong></a>
+  <a href="README.md">English</a> &nbsp;·&nbsp; <strong>简体中文</strong> &nbsp;·&nbsp; <a href="https://suirinx.github.io/flight-monitor/?lang=zh"><strong>🌐 在线交互看板体验 ↗</strong></a> &nbsp;·&nbsp; <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.1"><strong>🎉 v1.2.1 更新说明 ↗</strong></a>
 </p>
 
 <p>
@@ -13,7 +13,7 @@
   <a href="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml/badge.svg" /></a>
   <a href="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml"><img alt="Live Canary" src="https://github.com/suirinx/flight-monitor/actions/workflows/canary.yml/badge.svg" /></a>
   <a href="LICENSE"><img alt="MIT 开源协议" src="https://img.shields.io/badge/license-MIT-10b981?style=flat-square" /></a>
-  <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.0"><img alt="版本" src="https://img.shields.io/badge/release-v1.2.0-2563eb?style=flat-square" /></a>
+  <a href="https://github.com/suirinx/flight-monitor/releases/tag/v1.2.1"><img alt="版本" src="https://img.shields.io/badge/release-v1.2.1-2563eb?style=flat-square" /></a>
   <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square&logo=python&logoColor=white" />
   <img alt="支持 uvx 免克隆" src="https://img.shields.io/badge/%E5%AE%89%E8%A3%85-uvx%20%E5%85%8D%E5%85%8B%E9%9A%86-0284c7?style=flat-square" />
   <img alt="本地 MCP 服务" src="https://img.shields.io/badge/MCP-%E9%9B%B6%E4%BE%9D%E8%B5%96%E6%9C%AC%E5%9C%B0%E6%9C%8D%E5%8A%A1-7c3aed?style=flat-square" />
@@ -39,14 +39,14 @@
 
 ---
 
-## ✨ v1.2.0 新变化
+## ✨ v1.2.1 新变化
 
-先看这版最直接省心的几个升级——[查看完整 v1.2.0 双语发布说明 ↗](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.0)：
+先看这版最直接省心的几个稳态与零遗漏升级——[查看完整 v1.2.1 双语发布说明 ↗](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.1)：
 
-- **🧭 正向飞出去、反向飞回国一样顺手，周边门户还能帮你算清衔接时间**：无论“国内 → 全欧洲”还是“全欧洲 → 国内”，39 座欧洲枢纽现已双向对称覆盖；如果你愿意顺带看看周边洲际门户（如 `HKG / ICN / XMN / CAN`），引擎会按真实起降时序配对并强制留足 3 小时以上自助转机时间，不再给你拼出赶不上的伪低价。
-- **🗺️ 新增「分机场最优速览 TOP10」**：再也不用担心某一个低价城市的五六个班次把总榜占满——大区查票现在会自动多出一张按城市/机场去重的速览榜，每个机场的最低价一眼看清。
-- **🔍 把 Google Flights 和 Trip.com 最容易“悄悄漏票”的坑堵上了**：批量查询撞到页面卡片上限时会自动把“挨饿”的机场单独补查一遍；短日期窗口逐日点开核对，不迷信顶部过期价格条；读裸票前自动清空直飞和托运筛选；成人标准价自动挡掉容易混进来的学生优惠价。
-- **🧘 抗抖动更稳**：遇到上游短暂的 `502/503/504` 抖动会自动温和重试一次，把能抓的票抓全；遇到限流或验证码依然第一时间停手，绝不硬刚或绕过。
+- **🛡️ 核心枢纽保底 + Trip.com 扫价与结账解耦**：大区 Trip.com 核价强制保底 16 座欧洲核心洲际枢纽（`EUROPE_CORE`），并把共享同一跨洲主干线的非核心廉航接驳上限压在 `≤3` 城；同时将高量 L1/L2 扫价（`>24` 次）与 L3 结账解耦，终核优先走 **航司官网 → Kiwi 原生短链 → 全新/冷却后的 Trip.com 会话**，大幅降低滑块拦截。
+- **🚄 上海周边门户扩至 8 城（含 1 小时高铁圈）**：主动开启 `--expand-gateways` 后，上海（`PVG`/`SHA`）现已覆盖 `HKG / ICN / XMN / CAN / PEK / PKX / HGH / NKG` 8 城；其中 `HGH`/`NKG` 跳过无效航空短驳直接走高铁参考估算，`PEK`/`PKX` 自动做高铁 vs 航空比价择优并严格校验最晚落地截止，简报/Excel/HTML 同步支持 8 城展示与 `[高铁]`/`[HSR]` 标牌。
+- **📅 短日期窗 Google Flights 逐日预编码直链 + 合并体检**：`2–4` 天单程及 `≤9` 组合短往返窗口自动预生成全日期 `google_flights_urls_by_date`（直达展开态 `Cheapest`）；`merge-quotes` 同步升级门户择优去重合并、非单位覆盖聚合行预警（`NON_UNIT_PLANNED`）及成稿 UTC 时间自动刷新（支持 `--keep-base-timestamp`）。
+- **🧭 内置与外接浏览器驱动口径全仓统一**：全面对齐内置隔离 `webview_browser`（直验页面加载、`BROWSER_HOST_FACTS` 核验）与外接 Chrome DevTools MCP（`list_pages` + `Allow`）双路径规范，告别执行口径冲突。
 
 ---
 
@@ -218,7 +218,7 @@ flight-monitor/
     ├── SKILL.md                              # 5 阶段 Agent 执行流程
     ├── assets/                               # 405 机场库、54 航司托运库、全球 40+ 多护照与 199 国签证库
     ├── scripts/                              # CLI、大区与 Smart DIY3 引擎、HTML/Excel/ICS 导出器与 MCP Server
-    └── tests/                                # 35 组单元与端到端测试套件
+    └── tests/                                # 36 组单元与端到端测试套件
 ```
 
 *（运行时生成的 `monitors/` 与 `exports/` 目录已加入 `.gitignore`，个人查票记录、SQLite 账本、HTML 看板、Excel 和 L3 核价截图永远留在你本机。）*
@@ -231,5 +231,5 @@ flight-monitor/
 
 - **完整中文执行规范**: [docs/机票比价监控规则_Antigravity版_v1.0.md](docs/机票比价监控规则_Antigravity版_v1.0.md)
 - **Agent 技能执行流程**: [.agents/skills/flight-monitor/SKILL.md](.agents/skills/flight-monitor/SKILL.md)
-- **版本更新记录**: [v1.2.0 双语发布说明](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.0)
+- **版本更新记录**: [v1.2.1 双语发布说明](https://github.com/suirinx/flight-monitor/releases/tag/v1.2.1)
 - **开源协议**: [MIT License](LICENSE)
