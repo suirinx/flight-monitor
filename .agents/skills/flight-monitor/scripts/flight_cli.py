@@ -3841,6 +3841,7 @@ def cmd_sidecar_template(args: argparse.Namespace) -> int:
         f"（以极致低价 TICKET_TOTAL 为最高优先级；签证按 user_visas 护照国籍/已有签证 + 全球 40+ 护照 / 199 国签证库自动全量打标，默认 ANNOTATE_ONLY，仅显式 HARD_FILTER 时剔除；"
         f"仅使用 Antigravity browser 子代理，禁用无头 agent-browser 跑三家聚合站，并发上限 <=2，严禁触碰用户原有标签页；"
         f"Trip.com L1/L2 广度扫价与 L3 结算终核解耦（单会话连查 >24 组后勿直接点结算，L3 优先走航司官网与 Kiwi 原生短链，需 Trip.com L3 时用新会话/冷却后再核）；"
+        f"航司官网 L3 优先交替穿插不同航司且同航司连查间隔 >=8–10s 防 Akamai WAF，遇国内站强制登录改切国际站（en-ww/global.*）并如实记录外币 POS 换算；"
         f"单页超时 30s 或遇 403/空白页立即快速回退不死等；Google Flights 外链 404 时直访航司官网核价；遇 CAPTCHA 立即熔断严禁绕过；"
         f"进入 L3 核价前先关闭中间搜索标签页，顺序 L3 核价每路子代理复用单一标签页以控内存，截图同步兼容 browser_evidence/<subagent_id>/final_step_<N>.png（内置 webview_browser）与 Chrome DevTools 临时路径并拷贝至 evidence/<run_id>/ 后执行 compress-evidence evidence/<run_id> --in-place 压缩留证；"
         f"全部查票与截图落盘完成后关闭本次自身新开标签页并按精确 ID 清理对应 browser 子代理，严禁 kill_all）-> "

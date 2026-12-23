@@ -1639,6 +1639,140 @@ def parse_kiwi_response(
 
 _KIWI_TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
 _KIWI_TRANSIENT_RETRY_SLEEP = 2.5
+_KIWI_TRANSIENT_ERRNOS = frozenset({32, 53, 54, 60, 103, 104, 110, 10053, 10054, 10060})
+_KIWI_NEVER_RETRY_TEXT_MARKERS = (
+    "forbidden",
+    "too many requests",
+    "unauthorized",
+    "access denied",
+    "captcha",
+    "turnstile",
+    "cloudflare",
+    "akamai",
+    "perimeterx",
+)
+_KIWI_NEVER_RETRY_CODE_RE = re.compile(r"\b(?:401|403|429)\b")
+_KIWI_SSL_LINE_RE = re.compile(r"_ssl\.c:\d+")
+_KIWI_TRANSIENT_STR_MARKERS = (
+    "eof",
+    "unexpected_eof",
+    "connection reset",
+    "connection aborted",
+    "broken pipe",
+    "timed out",
+    "timeout",
+    "remote end closed",
+    "temporarily unavailable",
+    "10054",
+    "10053",
+    "10060",
+)
+
+
+def _has_kiwi_never_retry_signal(text: str, *, check_codes: bool = True) -> bool:
+    t_l = text.lower()
+    if any(tok in t_l for tok in _KIWI_NEVER_RETRY_TEXT_MARKERS):
+        return True
+    if check_codes:
+        cleaned = _KIWI_SSL_LINE_RE.sub("", t_l)
+        if _KIWI_NEVER_RETRY_CODE_RE.search(cleaned):
+            return True
+    return False
+
+
+def _is_kiwi_transient_transport_error(exc: BaseException, *, _depth: int = 0) -> bool:
+    """Return True ONLY for pure transport-layer transient network/TLS drops eligible for 1 backoff retry.
+
+    STRICT COMPLIANCE: NEVER returns True for HTTP 403/429, HTTPError, SSL cert errors, or any CAPTCHA/WAF/Turnstile block.
+    """
+    if isinstance(exc, urllib.error.HTTPError):
+        return False
+    if _is_cert_verify_error(exc):
+        return False
+    if isinstance(exc, urllib.error.URLError):
+        if _depth > 4:
+            return False
+        reason = getattr(exc, "reason", None)
+        if isinstance(reason, BaseException):
+            return _is_kiwi_transient_transport_error(reason, _depth=_depth + 1)
+        if isinstance(reason, str):
+            if _has_kiwi_never_retry_signal(reason, check_codes=True):
+                return False
+            r_l = reason.lower()
+            return any(tok in r_l for tok in _KIWI_TRANSIENT_STR_MARKERS)
+        return False
+    import http.client
+    import socket
+
+    msg_s = str(exc)
+    if _has_kiwi_never_retry_signal(msg_s, check_codes=not isinstance(exc, http.client.IncompleteRead)):
+        return False
+    if isinstance(
+        exc,
+        (
+            ssl.SSLEOFError,
+            ssl.SSLZeroReturnError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            BrokenPipeError,
+            TimeoutError,
+            socket.timeout,
+            http.client.RemoteDisconnected,
+            http.client.IncompleteRead,
+        ),
+    ):
+        return True
+    if isinstance(exc, ssl.SSLError):
+        err_no = getattr(exc, "errno", None)
+        win_err = getattr(exc, "winerror", None)
+        if err_no in _KIWI_TRANSIENT_ERRNOS or win_err in _KIWI_TRANSIENT_ERRNOS:
+            return True
+        msg_l = msg_s.lower()
+        return any(
+            tok in msg_l
+            for tok in ("eof", "unexpected_eof", "timed out", "connection reset", "10054", "10053", "10060")
+        )
+    if isinstance(exc, OSError):
+        err_no = getattr(exc, "errno", None)
+        win_err = getattr(exc, "winerror", None)
+        if err_no in _KIWI_TRANSIENT_ERRNOS or win_err in _KIWI_TRANSIENT_ERRNOS:
+            return True
+    return False
+
+
+def _kiwi_http_post_with_retry(
+    *,
+    headers: dict[str, str],
+    data: bytes,
+    timeout: float,
+    want_response_headers: bool = False,
+) -> tuple[int, bytes, dict[str, str]]:
+    """POST to KIWI_MCP_URL with at most 1 backoff retry on HTTP 502/503/504 or pure transport-layer transient drops.
+
+    STRICT COMPLIANCE: NEVER retries HTTP 403/429 or any CAPTCHA/WAF/Turnstile/Cloudflare block.
+    """
+    req_kw: dict[str, Any] = {
+        "method": "POST",
+        "headers": headers,
+        "data": data,
+        "timeout": timeout,
+    }
+    if want_response_headers:
+        req_kw["want_response_headers"] = True
+    for attempt in range(2):
+        try:
+            st, body, hdrs = _http_request(KIWI_MCP_URL, **req_kw)
+        except Exception as exc:
+            if attempt == 0 and _is_kiwi_transient_transport_error(exc):
+                time.sleep(_KIWI_TRANSIENT_RETRY_SLEEP)
+                continue
+            raise
+        if attempt == 0 and st in _KIWI_TRANSIENT_HTTP_CODES:
+            # Single backoff retry ONLY on transient gateway 502/503/504 (NEVER retry 403/429/CAPTCHA!)
+            time.sleep(_KIWI_TRANSIENT_RETRY_SLEEP)
+            continue
+        return st, body, hdrs
+    raise RuntimeError("Kiwi MCP retry loop exited unexpectedly")
 
 
 def _init_kiwi_session(timeout: float = 12.0) -> tuple[int, str]:
@@ -1655,26 +1789,13 @@ def _init_kiwi_session(timeout: float = 12.0) -> tuple[int, str]:
             },
         }
     ).encode("utf-8")
-    st_i, _, hdrs_i = _http_request(
-        KIWI_MCP_URL,
-        method="POST",
+    st_i, _, hdrs_i = _kiwi_http_post_with_retry(
         headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
         data=init_payload,
         timeout=timeout,
         want_response_headers=True,
     )
-    if st_i in _KIWI_TRANSIENT_HTTP_CODES:
-        # Single backoff retry ONLY on transient gateway 502/503/504 (NEVER retry 403/429/CAPTCHA!)
-        time.sleep(_KIWI_TRANSIENT_RETRY_SLEEP)
-        st_i, _, hdrs_i = _http_request(
-            KIWI_MCP_URL,
-            method="POST",
-            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-            data=init_payload,
-            timeout=timeout,
-            want_response_headers=True,
-        )
-    return st_i, str(hdrs_i.get("mcp-session-id") or "")
+    return st_i, str(hdrs_i.get("mcp-session-id") or "").strip()
 
 
 def search_kiwi_direct(
@@ -1701,11 +1822,14 @@ def search_kiwi_direct(
     timeout: float = 20.0,
     max_results: int = 25,
     session_id: str | None = None,
+    skip_init: bool = False,
 ) -> dict[str, Any]:
     """Query Kiwi.com's official zero-API-key Streamable HTTP MCP endpoint (`https://mcp.kiwi.com`).
 
     Uses the verified live Kiwi MCP parameter names (`departureDateFlexDays`, `returnDateFlexDays`,
     `currency`, top-level `adults`, `adults_hold_bags`, `max_sector_stopovers`, `select_airlines`).
+    Supports both stateful (`session_id`) and stateless (`skip_init=True`) MCP reuse with single
+    400/404 fallback re-initialization and single transport-layer transient retry (never 403/429).
     """
     t0 = time.perf_counter()
     orig = _norm_kiwi_loc(origin)
@@ -1719,8 +1843,9 @@ def search_kiwi_direct(
     if return_date:
         manual_url += f"/{return_date}"
     try:
-        sid = str(session_id or "")
-        if not sid:
+        sid = str(session_id or "").strip()
+        used_pre_sid = bool(sid)
+        if not sid and not skip_init:
             st_i, sid = _init_kiwi_session(timeout=min(timeout, 12.0))
             if st_i in (403, 429):
                 return {
@@ -1783,23 +1908,41 @@ def search_kiwi_direct(
                 "params": {"name": "search-flight", "arguments": args},
             }
         ).encode("utf-8")
-        st_c, body_c, _ = _http_request(
-            KIWI_MCP_URL,
-            method="POST",
+        st_c, body_c, _ = _kiwi_http_post_with_retry(
             headers=call_headers,
             data=call_payload,
             timeout=timeout,
         )
-        if st_c in _KIWI_TRANSIENT_HTTP_CODES:
-            # Single backoff retry ONLY on transient gateway 502/503/504 (NEVER retry 403/429/CAPTCHA!)
-            time.sleep(_KIWI_TRANSIENT_RETRY_SLEEP)
-            st_c, body_c, _ = _http_request(
-                KIWI_MCP_URL,
-                method="POST",
-                headers=call_headers,
-                data=call_payload,
-                timeout=timeout,
-            )
+        if st_c in (400, 404) and (skip_init or used_pre_sid):
+            # Fallback re-init ONCE if stateless/shared session unexpectedly rejected with 400/404.
+            st_fb, sid_fb = _init_kiwi_session(timeout=min(timeout, 12.0))
+            sid_fb = str(sid_fb or "").strip()
+            if st_fb in (403, 429):
+                return {
+                    "provider": "Kiwi",
+                    "status": "BLOCKED_BY_CAPTCHA",
+                    "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                    "itineraries": [],
+                    "manual_url": manual_url,
+                    "error": f"Kiwi MCP fallback init HTTP {st_fb}",
+                }
+            if st_fb == 200 and sid_fb and sid_fb != sid:
+                sid = sid_fb
+                call_headers["Mcp-Session-Id"] = sid
+                st_c, body_c, _ = _kiwi_http_post_with_retry(
+                    headers=call_headers,
+                    data=call_payload,
+                    timeout=timeout,
+                )
+            elif used_pre_sid and st_c == 404 and st_fb == 200 and not sid_fb:
+                # Server transitioned from stateful to stateless mid-sweep: drop stale header and retry once.
+                sid = ""
+                call_headers.pop("Mcp-Session-Id", None)
+                st_c, body_c, _ = _kiwi_http_post_with_retry(
+                    headers=call_headers,
+                    data=call_payload,
+                    timeout=timeout,
+                )
         if st_c in (403, 429):
             return {
                 "provider": "Kiwi",
@@ -1853,6 +1996,34 @@ def search_kiwi_direct(
                 message_en=f"Kiwi MCP payload missing 'itineraries' key (observed keys: {keys_s}), indicating a response schema change",
             )
         return out_ok
+    except urllib.error.HTTPError as he:
+        st_he = int(getattr(he, "code", 0) or 0)
+        if st_he in (403, 429):
+            return {
+                "provider": "Kiwi",
+                "status": "BLOCKED_BY_CAPTCHA",
+                "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                "itineraries": [],
+                "manual_url": manual_url,
+                "error": f"Kiwi MCP HTTP {st_he}",
+            }
+        out_he: dict[str, Any] = {
+            "provider": "Kiwi",
+            "status": "FAILED",
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "manual_url": manual_url,
+            "error": f"Kiwi MCP HTTP {st_he}" if st_he else str(he),
+        }
+        if st_he in (400, 404, 410, 422):
+            out_he["upstream_drift_signal"] = _make_drift_signal(
+                "Kiwi",
+                "SCHEMA_OR_ENDPOINT_CHANGE",
+                f"HTTP {st_he}",
+                message_zh=f"Kiwi MCP 返回 HTTP {st_he}，疑似接口路径或参数规范发生变动",
+                message_en=f"Kiwi MCP returned HTTP {st_he}, indicating a possible endpoint or parameter schema change",
+            )
+        return out_he
     except Exception as exc:
         err_s = str(exc)
         out_exc: dict[str, Any] = {
@@ -3189,8 +3360,37 @@ def build_browser_verification_plan(
         reverse: bool,
         fallback_oneways: list[dict[str, Any]] | None = None,
     ) -> dict[str, str]:
-        """Map each hub to its cheapest itinerary's long-haul trunk flight signature (for single-trunk feeder capping)."""
+        """Map each hub to its cheapest itinerary's longest/intercontinental trunk flight signature (for single-trunk feeder capping)."""
+        import math
+        from time_gate import airport_tz, parse_dt_to_utc
+
         out_t: dict[str, str] = {}
+
+        def _seg_duration_minutes(seg_x: dict[str, Any]) -> float:
+            d_raw = seg_x.get("duration_min")
+            if d_raw is not None and not isinstance(d_raw, bool):
+                try:
+                    d_val = float(d_raw)
+                    if math.isfinite(d_val) and d_val > 0:
+                        return d_val
+                except Exception:
+                    pass
+            dep_s = str(seg_x.get("dep_local") or "").strip()
+            arr_s = str(seg_x.get("arr_local") or "").strip()
+            if dep_s and arr_s:
+                try:
+                    d_ap = str(seg_x.get("dep_iata") or "").strip().upper()
+                    a_ap = str(seg_x.get("arr_iata") or "").strip().upper()
+                    d_tz = str(seg_x.get("dep_tz") or "").strip() or (airport_tz(d_ap) if d_ap else None)
+                    a_tz = str(seg_x.get("arr_tz") or "").strip() or (airport_tz(a_ap) if a_ap else None)
+                    dt_d = parse_dt_to_utc(dep_s, d_tz)
+                    dt_a = parse_dt_to_utc(arr_s, a_tz)
+                    diff_m = (dt_a - dt_d).total_seconds() / 60.0
+                    if math.isfinite(diff_m) and diff_m > 0:
+                        return diff_m
+                except Exception:
+                    pass
+            return -1.0
 
         def _record_segs(segs_x: list[dict[str, Any]]) -> None:
             if not segs_x:
@@ -3198,8 +3398,17 @@ def build_browser_verification_plan(
             hub_c = str((segs_x[0].get("dep_iata") if reverse else segs_x[-1].get("arr_iata")) or "").strip().upper()
             if not hub_c or hub_c in out_t:
                 return
-            # Reverse (EUROPE->CN): final long-haul/destination trunk; Forward (CN->EUROPE): first intercontinental trunk
-            trunk_seg = segs_x[-1] if reverse else segs_x[0]
+            # Identify the true longest/intercontinental trunk segment (e.g. CX297 890m HKG->MAD inside
+            # PVG/SHA->HKG->MAD->STN/LTN) rather than a short regional feeder; tie-break by direction.
+            if len(segs_x) == 1:
+                trunk_seg = segs_x[0]
+            else:
+                durs = [_seg_duration_minutes(s) for s in segs_x]
+                if all(d > 0 for d in durs) or max(durs) >= 300.0:
+                    best_i = max(range(len(segs_x)), key=lambda i: (durs[i], i if reverse else -i))
+                    trunk_seg = segs_x[best_i]
+                else:
+                    trunk_seg = segs_x[-1] if reverse else segs_x[0]
             raw_fno = str(trunk_seg.get("operating_flight_no") or trunk_seg.get("flight_no") or "")
             trunk_fno = re.sub(r"[^A-Z0-9]", "", raw_fno.upper())
             if not trunk_fno:
@@ -3446,6 +3655,9 @@ def build_browser_verification_plan(
         "trip_com_decouple_l1_l2_from_l3_session": True,
         "trip_com_l1_l2_max_continuous_queries_before_l3": 24,
         "l3_priority_order": ["Airline_Direct", "Kiwi_Native_Shortlink", "Trip_Com_Fresh_Or_Cooled_Session"],
+        "l3_airline_same_domain_cooldown_seconds": 10,
+        "l3_interleave_different_airlines": True,
+        "l3_cn_login_wall_fallback_global_pos": True,
         "browser_driver_modes": {
             "builtin_webview": "Primary isolated Antigravity browser subagent (webview_browser): fast page-load probe (no Allow popup), screenshots auto-saved under browser_evidence/<subagent_id>/final_step_<N>.png and host-verified via BROWSER_HOST_FACTS.",
             "external_chrome_devtools": "Fallback external Chrome DevTools MCP: call list_pages first and wait for user to click 'Allow' on Chrome remote debugging prompt; screenshots under Temp\\chrome-devtools-mcp-*\\screenshot.png or .system_generated/steps/<N>/media_0.png.",
@@ -3469,6 +3681,10 @@ def build_browser_verification_plan(
             "verify live flight prices & baggage on L1/L2 search/drawer only (do NOT click checkout on every hub); "
             "TRIP.COM L1/L2 vs L3 SESSION DECOUPLING: never click Select/Book into Trip.com L3 checkout immediately after >24 continuous L1/L2 search queries in the same session (high anti-bot trigger risk) — "
             "decouple L3 checkout by prioritizing Airline Direct websites and Kiwi native shortlinks first, and use a fresh or cooled session if Trip.com L3 checkout is needed; "
+            "L3 AIRLINE DIRECT ANTI-WAF & CN LOGIN-WALL GUARD: when verifying multiple candidates on Airline Direct websites, "
+            "interleave different airline domains (e.g. MU -> CX -> MF -> CX) and keep >=8-10s cooldown between consecutive L3 searches on the same Akamai/WAF-protected airline site (e.g. Cathay Pacific); "
+            "if a Mainland China airline site (e.g. XiamenAir en-cn) enforces a member login wall before fare selection, NEVER bypass login — "
+            "switch directly to that airline's guest-accessible Global/English POS (e.g. en-ww / global.*) or fall back to Kiwi/Trip.com L3, and disclose any POS settlement-currency difference honestly; "
             "NEVER call take_screenshot on busy/loading or network-error pages — "
             "if a page exceeds 30s timeout, immediately reload or switch/skip instead of hanging 3 minutes; "
             "NEVER click Google Flights /travel/clk/f redirects — use Airline Direct URLs, direct Kiwi shortlinks, "
@@ -3799,7 +4015,10 @@ def build_browser_only_plan(
             "decouple_trip_com_l1_l2_from_l3": True,
             "trip_com_l1_l2_max_continuous_queries_before_l3": 24,
             "l3_priority_order": ["Airline_Direct", "Kiwi_Native_Shortlink", "Trip_Com_Fresh_Or_Cooled_Session"],
-            "rule": "Decouple Trip.com L1/L2 sweeps from L3 checkout (prioritize Airline Direct websites and Kiwi native shortlinks first; use a fresh/cooled session if Trip.com L3 checkout is required after >24 hub-date queries). Close intermediate search tabs first; reuse 1 tab serially to enter checkout/fare-summary (strictly BEFORE passenger/ID/payment fields) for TOP3 & anomalous discounts, verify exact tax-inclusive price + baggage + transit baggage re-check, and capture WebP screenshots.",
+            "l3_airline_same_domain_cooldown_seconds": 10,
+            "l3_interleave_different_airlines": True,
+            "l3_cn_login_wall_fallback_global_pos": True,
+            "rule": "Decouple Trip.com L1/L2 sweeps from L3 checkout (prioritize Airline Direct websites and Kiwi native shortlinks first; use a fresh/cooled session if Trip.com L3 checkout is required after >24 hub-date queries). Interleave different airline domains during Airline Direct L3 with >=8-10s same-domain cooldown on Akamai/WAF sites (e.g., Cathay Pacific), and switch to guest-accessible Global/English POS (en-ww/global.*, disclosing settlement currency) if a CN domestic site (e.g., XiamenAir en-cn) enforces a member login wall (never bypass login). Close intermediate search tabs first; reuse 1 tab serially to enter checkout/fare-summary (strictly BEFORE passenger/ID/payment fields) for TOP3 & anomalous discounts, verify exact tax-inclusive price + baggage + transit baggage re-check, and capture WebP screenshots.",
         },
         "itineraries_count": 0,
         "itineraries": [],
@@ -4764,16 +4983,6 @@ def search_multi_airport(
         effective_caps[p] = cap
         sems[p] = threading.Semaphore(cap)
 
-    # Shared Kiwi MCP session across the entire multi-airport sweep (halves HTTP round-trips)
-    shared_kiwi_sid = ""
-    if "kiwi" in prov_list:
-        try:
-            st_k, sid_k = _init_kiwi_session(timeout=min(timeout, 12.0))
-            if st_k == 200 and sid_k:
-                shared_kiwi_sid = sid_k
-        except Exception:
-            shared_kiwi_sid = ""
-
     # Shared Google & Kiwi circuit-breakers across pairs: never keep hammering a rate-limited/challenged provider!
     google_tripped = threading.Event()
     google_trip_lock = threading.Lock()
@@ -4781,6 +4990,29 @@ def search_multi_airport(
     kiwi_tripped = threading.Event()
     kiwi_trip_lock = threading.Lock()
     kiwi_trip_state: dict[str, Any] = {"consec_blocked": 0, "msg": ""}
+
+    # Shared/stateless Kiwi MCP session probe across the entire multi-airport sweep (halves HTTP round-trips):
+    # - HTTP 200 + non-empty mcp-session-id -> "shared" (reuse session_id on every tools/call)
+    # - HTTP 200 + empty mcp-session-id     -> "stateless" (skip per-call initialize; fallback re-init only on 400/404)
+    # - non-200 or probe failure            -> "per_call" (each call initializes normally; 403/429 counts toward circuit breaker)
+    shared_kiwi_sid = ""
+    kiwi_session_mode = "per_call"
+    if "kiwi" in prov_list:
+        try:
+            st_k, sid_k = _init_kiwi_session(timeout=min(timeout, 12.0))
+            sid_k = str(sid_k or "").strip()
+            if st_k == 200:
+                if sid_k:
+                    shared_kiwi_sid = sid_k
+                    kiwi_session_mode = "shared"
+                else:
+                    kiwi_session_mode = "stateless"
+            elif st_k in (403, 429):
+                kiwi_trip_state["consec_blocked"] = 1
+                kiwi_trip_state["msg"] = f"Kiwi MCP init HTTP {st_k}"
+        except Exception:
+            shared_kiwi_sid = ""
+            kiwi_session_mode = "per_call"
 
     # Adaptive Kiwi token-bucket limiter (empirically calibrated from 39-hub live stress test 2026-12-22):
     # Kiwi MCP grants a ~32-40 request burst at full concurrency, then refills ~1 token per ~2.05s;
@@ -4918,6 +5150,7 @@ def search_multi_airport(
                     max_stops=max_stops, airlines=airlines, checked_bags=checked_bags,
                     timeout=timeout, max_results=max_results_per_pair,
                     session_id=shared_kiwi_sid or None,
+                    skip_init=(kiwi_session_mode == "stateless"),
                 )
                 dt_kw = time.perf_counter() - t_kw
                 with kiwi_pace_lock:
@@ -5391,17 +5624,44 @@ def search_multi_airport(
         nonlocal price_insights
         if not batch:
             return
+        import sys
+
         multi_dep_slice = len(dep_slices) > 1
         multi_ret_slice = len(ret_slices) > 1
+        batch_total = len(batch)
+        batch_done = 0
+        batch_t0 = time.monotonic()
+
+        def _maybe_emit_batch_progress() -> None:
+            if batch_total < 20 or (batch_done % 25 != 0 and batch_done != batch_total):
+                return
+            el_b = time.monotonic() - batch_t0
+            if el_b < 2.0:
+                return
+            try:
+                tot_pr = sum(int(v.get("priced", 0)) for v in prov_tallies.values())
+                tot_blk = sum(int(v.get("blocked", 0)) for v in prov_tallies.values())
+                tot_fl = sum(int(v.get("failed", 0)) for v in prov_tallies.values())
+                sys.stderr.write(
+                    f"[flight-monitor] sweep progress {batch_done}/{batch_total} "
+                    f"({el_b:.1f}s, kiwi_mode={kiwi_session_mode if 'kiwi' in prov_list else 'unused'}, "
+                    f"priced={tot_pr}, blocked={tot_blk}, failed={tot_fl})\n"
+                )
+                sys.stderr.flush()
+            except Exception:
+                pass
+
         with ThreadPoolExecutor(max_workers=eff_workers) as pool:
             futs = {pool.submit(_query_pair_provider, *j): j for j in batch}
             for fut in as_completed(futs):
+                batch_done += 1
                 j_meta = futs[fut]
                 j_dep_d, j_ret_d, j_dep_fl, j_ret_fl = j_meta[3], j_meta[4], j_meta[6], j_meta[7]
                 try:
                     direction, orig, dest, prov, res, allowed_o, allowed_d = fut.result()
                 except Exception:
                     prov_tallies.setdefault("error", {"priced": 0, "no_fare": 0, "blocked": 0, "failed": 0})["failed"] += 1
+                    _maybe_emit_batch_progress()
                     continue
                 plbl = str(res.get("provider") or prov)
                 st = str(res.get("status") or "FAILED").upper()
@@ -5414,6 +5674,7 @@ def search_multi_airport(
                     tally["blocked"] += 1
                 else:
                     tally["failed"] += 1
+                _maybe_emit_batch_progress()
                 if res.get("price_insights") and price_insights is None:
                     price_insights = res["price_insights"]
                 if isinstance(res.get("upstream_drift_signal"), dict):
@@ -6316,6 +6577,7 @@ def search_multi_airport(
             "kiwi_circuit_broken": kiwi_tripped.is_set(),
             "pruned_out_of_network_jobs": pruned_out_of_network_jobs,
             "shared_kiwi_session": bool(shared_kiwi_sid),
+            "kiwi_session_mode": kiwi_session_mode if "kiwi" in prov_list else None,
         },
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
         "provider_summary": prov_tallies,

@@ -7594,6 +7594,473 @@ class TestCLISmoke(unittest.TestCase):
             self.assertIn("HSR", ov24_en)
             self.assertFalse(re.search(r"[\u4e00-\u9fff]", ov24_en), "EN Excel leaked CJK!")
 
+    def test_v1_rev25_kiwi_stateless_transport_retry_longest_trunk_and_l3_waf_guards(self) -> None:
+        """Verify Rev 25 (P0-1, P0-3, P1-6):
+        - P0-1a: Kiwi stateless MCP session skips repeated per-call initialize (with 400/404 fallback) & reports kiwi_session_mode;
+        - P0-1b: Kiwi retries at most once on pure transport-layer transient errors (SSLEOFError / WinError 10054 / TimeoutError / URLError), NEVER on 403/429/CAPTCHA;
+        - P0-3: _extract_hub_trunk_map identifies the longest/intercontinental trunk segment (e.g. CX297 890m instead of short CX369/CX327 160m feeders) symmetrically;
+        - P1-6: Airline Direct L3 anti-WAF interleaving/cooldown (>=10s) & CN login-wall -> Global POS fallback across BVP, Rule A, and sidecar-template."""
+        import http.client
+        import ssl
+        import urllib.error
+        from unittest import mock
+        import search_engine as se
+
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+        sample_kiwi_body = json.dumps({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": json.dumps({
+                        "currency": "CNY",
+                        "itineraries": [{
+                            "price": 2478,
+                            "bookingUrl": "https://kiwi.com/u/rev25",
+                            "outbound": {
+                                "segments": [
+                                    {"from": "PVG", "to": "HKG", "carrier": "CX", "flightNumber": "369",
+                                     "departureTime": "2027-02-07T17:30:00", "arrivalTime": "2027-02-07T20:35:00", "durationSeconds": 11100},
+                                    {"from": "HKG", "to": "MAD", "carrier": "CX", "flightNumber": "297",
+                                     "departureTime": "2027-02-08T12:40:00", "arrivalTime": "2027-02-08T20:30:00", "durationSeconds": 53400},
+                                ],
+                            },
+                        }],
+                    }),
+                }],
+            },
+        }).encode("utf-8")
+
+        # --- P0-1a: Stateless Kiwi MCP sweep calls initialize ONCE (not 5x!) and reports kiwi_session_mode='stateless' ---
+        http_methods: list[tuple[str, str]] = []
+
+        def _fake_stateless_http(url: str, *, method: str = "GET", headers: dict[str, str] | None = None,
+                                 data: bytes | None = None, timeout: float = 15.0,
+                                 want_response_headers: bool = False, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            rpc = json.loads((data or b"{}").decode("utf-8"))
+            m_name = str(rpc.get("method") or "")
+            sid_hdr = str((headers or {}).get("Mcp-Session-Id") or "")
+            http_methods.append((m_name, sid_hdr))
+            if m_name == "initialize":
+                return 200, b'{"jsonrpc":"2.0","id":1,"result":{}}', {}  # HTTP 200 with NO mcp-session-id!
+            return 200, sample_kiwi_body, {}
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_stateless_http):
+            res_sl = se.search_multi_airport("PVG,SHA", "MAD,BCN", "2027-02-07", providers="kiwi", max_concurrency=2)
+        init_calls = [m for m in http_methods if m[0] == "initialize"]
+        tool_calls = [m for m in http_methods if m[0] == "tools/call"]
+        self.assertEqual(len(init_calls), 1, f"Stateless Kiwi sweep MUST call initialize only ONCE, got {len(init_calls)}!")
+        self.assertEqual(len(tool_calls), 4)
+        self.assertTrue(all(sid == "" for _, sid in tool_calls))
+        self.assertEqual(res_sl["concurrency"].get("kiwi_session_mode"), "stateless")
+        self.assertFalse(res_sl["concurrency"].get("shared_kiwi_session"))
+
+        # Verify shared & per_call session modes too
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "sid-shared-25")), \
+             mock.patch.object(se, "search_kiwi_direct", return_value={"provider": "Kiwi", "status": "NO_FARE", "itineraries": [], "manual_url": "https://kiwi.com/t"}):
+            res_sh = se.search_multi_airport("PVG", "MAD", "2027-02-07", providers="kiwi")
+        self.assertEqual(res_sh["concurrency"].get("kiwi_session_mode"), "shared")
+        self.assertTrue(res_sh["concurrency"].get("shared_kiwi_session"))
+
+        with mock.patch.object(se, "_init_kiwi_session", side_effect=RuntimeError("init down")), \
+             mock.patch.object(se, "search_kiwi_direct", return_value={"provider": "Kiwi", "status": "NO_FARE", "itineraries": [], "manual_url": "https://kiwi.com/t"}):
+            res_pc = se.search_multi_airport("PVG", "MAD", "2027-02-07", providers="kiwi")
+        self.assertEqual(res_pc["concurrency"].get("kiwi_session_mode"), "per_call")
+        self.assertFalse(res_pc["concurrency"].get("shared_kiwi_session"))
+
+        # Stateless fallback when tools/call unexpectedly returns 400 (missing session) -> re-init & retry once with new sid!
+        fb_seq: list[tuple[str, str]] = []
+
+        def _fake_fb_recover(url: str, *, headers: dict[str, str] | None = None, data: bytes | None = None, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            rpc = json.loads((data or b"{}").decode("utf-8"))
+            m_name = str(rpc.get("method") or "")
+            sid_hdr = str((headers or {}).get("Mcp-Session-Id") or "")
+            fb_seq.append((m_name, sid_hdr))
+            if m_name == "tools/call" and not sid_hdr:
+                return 400, b'{"error":"missing session"}', {}
+            if m_name == "initialize":
+                return 200, b"{}", {"mcp-session-id": "sid-fallback-25"}
+            return 200, sample_kiwi_body, {}
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_fb_recover):
+            r_fb = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", skip_init=True)
+        self.assertEqual(r_fb["status"], "PRICED")
+        self.assertEqual(fb_seq, [("tools/call", ""), ("initialize", ""), ("tools/call", "sid-fallback-25")])
+
+        # Stateless 400 when fallback initialize STILL returns no sid (genuine schema error) -> NO duplicate tools/call, emit drift!
+        fb_schema_seq: list[str] = []
+
+        def _fake_fb_schema(url: str, *, data: bytes | None = None, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            m_name = str(json.loads((data or b"{}").decode("utf-8")).get("method") or "")
+            fb_schema_seq.append(m_name)
+            if m_name == "initialize":
+                return 200, b"{}", {}
+            return 400, b'{"error":"bad arg"}', {}
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_fb_schema):
+            r_fbs = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", skip_init=True)
+        self.assertEqual(r_fbs["status"], "FAILED")
+        self.assertIn("upstream_drift_signal", r_fbs)
+        self.assertEqual(fb_schema_seq, ["tools/call", "initialize"])
+
+        # Fallback re-init returning 429 immediately returns BLOCKED_BY_CAPTCHA without retrying tools/call
+        fb_429_seq: list[str] = []
+
+        def _fake_fb_429(url: str, *, data: bytes | None = None, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            m_name = str(json.loads((data or b"{}").decode("utf-8")).get("method") or "")
+            fb_429_seq.append(m_name)
+            if m_name == "initialize":
+                return 429, b"rate limited", {}
+            return 400, b'{"error":"missing session"}', {}
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_fb_429):
+            r_fb429 = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", skip_init=True)
+        self.assertEqual(r_fb429["status"], "BLOCKED_BY_CAPTCHA")
+        self.assertEqual(fb_429_seq, ["tools/call", "initialize"])
+
+        # Shared expired session returning 404 -> re-init -> retry ONCE with refreshed session id
+        exp_seq: list[tuple[str, str]] = []
+
+        def _fake_shared_404(url: str, *, headers: dict[str, str] | None = None, data: bytes | None = None, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            m_name = str(json.loads((data or b"{}").decode("utf-8")).get("method") or "")
+            sid_h = str((headers or {}).get("Mcp-Session-Id") or "")
+            exp_seq.append((m_name, sid_h))
+            if m_name == "tools/call" and sid_h == "sid-expired":
+                return 404, b'{"error":"session expired"}', {}
+            if m_name == "initialize":
+                return 200, b"{}", {"mcp-session-id": "sid-refreshed"}
+            return 200, sample_kiwi_body, {}
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_shared_404):
+            r_exp = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", session_id="sid-expired")
+        self.assertEqual(r_exp["status"], "PRICED")
+        self.assertEqual(exp_seq, [("tools/call", "sid-expired"), ("initialize", ""), ("tools/call", "sid-refreshed")])
+
+        # Whitespace-only mcp-session-id header MUST strip cleanly to stateless (only 1 initialize, never sends blank header!)
+        ws_seq: list[tuple[str, str]] = []
+
+        def _fake_ws_sid_http(url: str, *, headers: dict[str, str] | None = None, data: bytes | None = None, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            m_name = str(json.loads((data or b"{}").decode("utf-8")).get("method") or "")
+            sid_h = str((headers or {}).get("Mcp-Session-Id") or "")
+            ws_seq.append((m_name, sid_h))
+            if m_name == "initialize":
+                return 200, b"{}", {"mcp-session-id": "   "}
+            return 200, sample_kiwi_body, {}
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_ws_sid_http):
+            res_ws = se.search_multi_airport("PVG", "MAD,BCN", "2027-02-07", providers="kiwi", max_concurrency=2)
+        self.assertEqual(res_ws["concurrency"].get("kiwi_session_mode"), "stateless")
+        self.assertFalse(res_ws["concurrency"].get("shared_kiwi_session"))
+        self.assertEqual([m for m, _ in ws_seq if m == "initialize"], ["initialize"])
+        self.assertTrue(all(s == "" for m, s in ws_seq if m == "tools/call"))
+
+        # Stateful -> stateless mid-sweep transition: used_pre_sid + 404 + fallback init(200, "") drops stale header & recovers!
+        s2sl_seq: list[tuple[str, bool]] = []
+
+        def _fake_s2sl(url: str, *, headers: dict[str, str] | None = None, data: bytes | None = None, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            m_name = str(json.loads((data or b"{}").decode("utf-8")).get("method") or "")
+            has_sid = "Mcp-Session-Id" in (headers or {})
+            s2sl_seq.append((m_name, has_sid))
+            if m_name == "tools/call" and has_sid:
+                return 404, b'{"error":"session gone"}', {}
+            if m_name == "initialize":
+                return 200, b"{}", {}
+            return 200, sample_kiwi_body, {}
+
+        with mock.patch.object(se, "_http_request", side_effect=_fake_s2sl):
+            r_s2sl = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", session_id="sid-old-stateful")
+        self.assertEqual(r_s2sl["status"], "PRICED")
+        self.assertEqual(s2sl_seq, [("tools/call", True), ("initialize", False), ("tools/call", False)])
+
+        # Probe HTTP 429 seeds circuit breaker (consec_blocked=1) so 2 subsequent blocked calls trip immediately!
+        cb_p25 = {"n": 0}
+
+        def _fake_k429_p25(*a: Any, **kw: Any) -> dict[str, Any]:
+            cb_p25["n"] += 1
+            return {"provider": "Kiwi", "status": "BLOCKED_BY_CAPTCHA", "itineraries": [], "manual_url": "https://kiwi.com/t", "error": "HTTP 429"}
+
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(429, "")), \
+             mock.patch.object(se, "search_kiwi_direct", side_effect=_fake_k429_p25):
+            res_cb25 = se.search_multi_airport("PVG", "MAD,BCN,MXP,FCO,CDG", "2027-02-07", providers="kiwi", max_concurrency=1)
+        self.assertTrue(res_cb25["concurrency"]["kiwi_circuit_broken"])
+        self.assertEqual(cb_p25["n"], 2, f"Probe 429 seeded consec_blocked=1 -> should trip after 2 calls, got {cb_p25['n']}")
+
+        # Non-Kiwi provider sweep reports kiwi_session_mode=None
+        with mock.patch.object(se, "search_ryanair_direct", return_value={"provider": "Ryanair", "status": "NO_FARE", "itineraries": [], "calendar": []}):
+            res_nokw = se.search_multi_airport("STN", "MAD", "2027-02-07", providers="ryanair")
+        self.assertIsNone(res_nokw["concurrency"].get("kiwi_session_mode"))
+
+        # --- P0-1b: Single backoff retry on pure transport-layer transient errors, ZERO retry on 403/429 ---
+        for exc_label, exc_obj in [
+            ("SSLEOFError", ssl.SSLEOFError(8, "EOF occurred in violation of protocol")),
+            ("SSLEOFError(_ssl.c:2403)", ssl.SSLEOFError(8, "EOF occurred in violation of protocol (_ssl.c:2403)")),
+            ("SSLEOFError(_ssl.c:403)", ssl.SSLEOFError(8, "EOF occurred in violation of protocol (_ssl.c:403)")),
+            ("ConnectionResetError", ConnectionResetError(10054, "WinError 10054")),
+            ("ConnectionResetError(:40301)", ConnectionResetError(10054, "Connection reset by peer on :40301")),
+            ("ConnectionAbortedError", ConnectionAbortedError(10053, "WinError 10053")),
+            ("BrokenPipeError", BrokenPipeError(32, "Broken pipe")),
+            ("TimeoutError", TimeoutError("The read operation timed out")),
+            ("RemoteDisconnected", http.client.RemoteDisconnected("Remote end closed connection without response")),
+            ("IncompleteRead(403B)", http.client.IncompleteRead(b"x", 403)),
+            ("URLError(IncompleteRead(403B))", urllib.error.URLError(http.client.IncompleteRead(b"x", 403))),
+            ("URLError(SSLEOF)", urllib.error.URLError(ssl.SSLEOFError(8, "UNEXPECTED_EOF_WHILE_READING"))),
+            ("ZH-Win-SSLError(10054)", ssl.SSLError(10054, "远程主机强迫关闭了一个现有的连接")),
+            ("URLError(ZH-Win-SSLError(10054))", urllib.error.URLError(ssl.SSLError(10054, "远程主机强迫关闭了一个现有的连接"))),
+        ]:
+            att = {"n": 0}
+
+            def _flaky_once(url: str, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+                att["n"] += 1
+                if att["n"] == 1:
+                    raise exc_obj
+                return 200, sample_kiwi_body, {}
+
+            with mock.patch.object(se, "_http_request", side_effect=_flaky_once), \
+                 mock.patch.object(se.time, "sleep") as m_slp:
+                r_ok = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", skip_init=True)
+            self.assertEqual(r_ok["status"], "PRICED", f"{exc_label} must recover on single retry!")
+            self.assertEqual(att["n"], 2, f"{exc_label} should attempt exactly 2 times")
+            m_slp.assert_called_once()
+
+        # Init also retries once on SSLEOFError
+        init_att = {"n": 0}
+
+        def _flaky_init(url: str, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            init_att["n"] += 1
+            if init_att["n"] == 1:
+                raise ssl.SSLEOFError(8, "EOF")
+            return 200, b"{}", {}
+
+        with mock.patch.object(se, "_http_request", side_effect=_flaky_init), \
+             mock.patch.object(se.time, "sleep") as m_slp_i:
+            st_i25, sid_i25 = se._init_kiwi_session(timeout=5.0)
+        self.assertEqual((st_i25, sid_i25), (200, ""))
+        self.assertEqual(init_att["n"], 2)
+        m_slp_i.assert_called_once()
+
+        # Persistent TimeoutError stops after 1 retry (total 2 attempts, never loops!)
+        pers_att = {"n": 0}
+
+        def _always_timeout(url: str, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            pers_att["n"] += 1
+            raise TimeoutError("timed out")
+
+        with mock.patch.object(se, "_http_request", side_effect=_always_timeout), \
+             mock.patch.object(se.time, "sleep") as m_slp_p:
+            r_to = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", skip_init=True)
+        self.assertEqual(r_to["status"], "FAILED")
+        self.assertEqual(pers_att["n"], 2)
+        m_slp_p.assert_called_once()
+
+        # NEVER retry HTTP 403/429, SSL cert verification errors, or CAPTCHA URLError!
+        for blk_exc, expect_status in (
+            (urllib.error.HTTPError("https://mcp.kiwi.com", 429, "Too Many Requests", {}, None), "BLOCKED_BY_CAPTCHA"),
+            (urllib.error.HTTPError("https://mcp.kiwi.com", 403, "Forbidden", {}, None), "BLOCKED_BY_CAPTCHA"),
+            (urllib.error.URLError("HTTP 429 Too Many Requests"), "FAILED"),
+            (urllib.error.URLError("HTTP 403"), "FAILED"),
+            (urllib.error.URLError("Cloudflare Turnstile CAPTCHA"), "FAILED"),
+            (ssl.SSLCertVerificationError(1, "certificate verify failed"), "FAILED"),
+            (ssl.SSLError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed"), "FAILED"),
+            (urllib.error.URLError(ssl.SSLError(1, "[SSL: CERTIFICATE_VERIFY_FAILED]")), "FAILED"),
+        ):
+            blk_att = {"n": 0}
+
+            def _raise_blk(url: str, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+                blk_att["n"] += 1
+                raise blk_exc
+
+            with mock.patch.object(se, "_http_request", side_effect=_raise_blk), \
+                 mock.patch.object(se.time, "sleep") as m_slp_b:
+                r_blk = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", skip_init=True)
+            self.assertEqual(blk_att["n"], 1, f"{blk_exc!r} MUST NEVER retry!")
+            self.assertEqual(r_blk["status"], expect_status, f"Unexpected status for {blk_exc!r}: {r_blk}")
+            m_slp_b.assert_not_called()
+
+        # --- P0-3: Longest/intercontinental segment trunk detection (CX369+CX297 and CX327+CX297 share ONE trunk CX297!) ---
+        def _mk_seg25(it_id: str, segs: list[dict[str, Any]], price: str) -> dict[str, Any]:
+            return {
+                "itinerary_id": it_id,
+                "purchase_structure": "DIY2",
+                "legs": [{"leg_id": "out", "segments": segs}],
+                "tickets": [{"seller": "Kiwi.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": price}],
+            }
+
+        cx369_dests = ["STN", "EDI", "MAN", "DUB", "OPO"]
+        cx327_dests = ["LTN", "OSL", "OTP", "SOF", "VCE"]
+        fwd_cx_flood: list[dict[str, Any]] = []
+        for idx_c, d_c in enumerate(cx369_dests):
+            fwd_cx_flood.append(_mk_seg25(f"cx369-{d_c}", [
+                {"operating_flight_no": "CX369", "dep_iata": "PVG", "arr_iata": "HKG", "dep_local": "2027-02-07T17:30:00", "arr_local": "2027-02-07T20:35:00", "duration_min": 185},
+                {"operating_flight_no": "CX297", "dep_iata": "HKG", "arr_iata": "MAD", "dep_local": "2027-02-08T12:40:00", "arr_local": "2027-02-08T20:30:00", "duration_min": 890},
+                {"operating_flight_no": f"FR{400+idx_c}", "dep_iata": "MAD", "arr_iata": d_c, "dep_local": "2027-02-09T06:25:00", "arr_local": "2027-02-09T08:00:00", "duration_min": 155},
+            ], str(2600 + idx_c * 10)))
+        for idx_c, d_c in enumerate(cx327_dests):
+            # Omit duration_min on CX327 group to also verify exact timestamp+IANA fallback duration calculation!
+            fwd_cx_flood.append(_mk_seg25(f"cx327-{d_c}", [
+                {"operating_flight_no": "CX327", "dep_iata": "SHA", "arr_iata": "HKG", "dep_local": "2027-02-07T22:30:00", "arr_local": "2027-02-08T01:10:00"},
+                {"operating_flight_no": "CX297", "dep_iata": "HKG", "arr_iata": "MAD", "dep_local": "2027-02-08T12:40:00", "arr_local": "2027-02-08T20:30:00"},
+                {"operating_flight_no": f"W9{500+idx_c}", "dep_iata": "MAD", "arr_iata": d_c, "dep_local": "2027-02-09T12:40:00", "arr_local": "2027-02-09T14:20:00"},
+            ], str(2605 + idx_c * 10)))
+        # 5 diverse-trunk non-core hubs ranked BELOW all 10 CX297 feeders -> ALL 5 MUST beat the 4th+ CX297 feeder!
+        div5 = [
+            ("BER", "HU490", "PEK"), ("ZRH", "CX383", "HKG"), ("BRU", "CX291", "HKG"),
+            ("CPH", "SK997", "PEK"), ("HEL", "AY087", "PVG"),
+        ]
+        for idx_d, (d_h, trk_f, via_h) in enumerate(div5):
+            fwd_cx_flood.append(_mk_seg25(f"div-{d_h}", [
+                {"operating_flight_no": f"CA{1500+idx_d}", "dep_iata": "SHA", "arr_iata": via_h, "dep_local": "2027-02-07T10:00:00", "arr_local": "2027-02-07T12:30:00", "duration_min": 150},
+                {"operating_flight_no": trk_f, "dep_iata": via_h, "arr_iata": d_h, "dep_local": "2027-02-07T15:00:00", "arr_local": "2027-02-07T21:00:00", "duration_min": 660},
+            ], str(2950 + idx_d * 10)))
+
+        bvp_p03 = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"], destinations=list(se.REGION_PRESETS["EUROPE"]),
+            departure_date="2027-02-05", departure_date_end="2027-02-07", return_date=None,
+            cabin="ECONOMY", adults=1, currency="CNY",
+            top_itineraries=fwd_cx_flood, outbound_oneways=[], inbound_oneways=[],
+        )
+        trip_p03 = [x["hub"] for x in bvp_p03["trip_com_interleaved_schedule"]]
+        self.assertEqual(len(trip_p03), 24)
+        self.assertEqual(set(se.REGION_PRESETS["EUROPE_CORE"]) - set(trip_p03), set())
+        cx297_all_noncore = set(cx369_dests + cx327_dests)
+        cx297_picked = [h for h in trip_p03 if h in cx297_all_noncore]
+        self.assertEqual(
+            len(cx297_picked), 3,
+            f"CX369+CX297 and CX327+CX297 share ONE intercontinental trunk CX297 -> combined cap MUST be 3, got {cx297_picked}!",
+        )
+        for d_h, _, _ in div5:
+            self.assertIn(d_h, trip_p03, f"Diverse non-core hub {d_h} must win remaining slot over 4th+ CX297 feeder!")
+
+        # Reverse-direction symmetric P0-3 check: EUROPE->PVG/SHA 3-leg (hub->MAD->HKG[CX296 780m]->PVG/SHA[CX368/CX360 160m])
+        rev_cx_flood: list[dict[str, Any]] = []
+        for idx_r, o_r in enumerate(cx369_dests):
+            rev_cx_flood.append(_mk_seg25(f"rev-cx368-{o_r}", [
+                {"operating_flight_no": f"FR{600+idx_r}", "dep_iata": o_r, "arr_iata": "MAD", "duration_min": 155},
+                {"operating_flight_no": "CX296", "dep_iata": "MAD", "arr_iata": "HKG", "duration_min": 780},
+                {"operating_flight_no": "CX368", "dep_iata": "HKG", "arr_iata": "PVG", "duration_min": 165},
+            ], str(2550 + idx_r * 10)))
+        for idx_r, o_r in enumerate(cx327_dests):
+            rev_cx_flood.append(_mk_seg25(f"rev-cx360-{o_r}", [
+                {"operating_flight_no": f"W9{700+idx_r}", "dep_iata": o_r, "arr_iata": "MAD", "duration_min": 150},
+                {"operating_flight_no": "CX296", "dep_iata": "MAD", "arr_iata": "HKG", "duration_min": 780},
+                {"operating_flight_no": "CX360", "dep_iata": "HKG", "arr_iata": "SHA", "duration_min": 160},
+            ], str(2555 + idx_r * 10)))
+        for idx_d, (o_h, trk_f, via_h) in enumerate(div5):
+            rev_cx_flood.append(_mk_seg25(f"rev-div-{o_h}", [
+                {"operating_flight_no": trk_f, "dep_iata": o_h, "arr_iata": via_h, "duration_min": 650},
+                {"operating_flight_no": f"CA{1600+idx_d}", "dep_iata": via_h, "arr_iata": "PVG", "duration_min": 150},
+            ], str(2950 + idx_d * 10)))
+        bvp_rev_p03 = se.build_browser_verification_plan(
+            origins=list(se.REGION_PRESETS["EUROPE"]), destinations=["PVG", "SHA"],
+            departure_date="2027-02-11", departure_date_end="2027-02-13", return_date=None,
+            cabin="ECONOMY", adults=1, currency="CNY",
+            top_itineraries=rev_cx_flood, outbound_oneways=[], inbound_oneways=[],
+        )
+        trip_rev_p03 = [x["hub"] for x in bvp_rev_p03["trip_com_interleaved_schedule"]]
+        rev_cx296_picked = [h for h in trip_rev_p03 if h in cx297_all_noncore]
+        self.assertEqual(
+            len(rev_cx296_picked), 3,
+            f"Reverse CX296+CX368 and CX296+CX360 share ONE trunk CX296 -> combined cap MUST be 3, got {rev_cx296_picked}!",
+        )
+        for o_h, _, _ in div5:
+            self.assertIn(o_h, trip_rev_p03, f"Reverse diverse hub {o_h} must win slot over 4th+ CX296 feeder!")
+
+        # P0-3 edge cases: bool duration_min=True MUST NOT score as 1.0 min, and partial short-feeder-only duration
+        # MUST fall back safely instead of picking a 155m feeder over an unknown-duration long-haul leg!
+        edge_p03: list[dict[str, Any]] = []
+        bool_dests = ["STN", "EDI", "MAN", "DUB", "LTN"]
+        partial_dests = ["SOF", "VCE", "NAP", "OPO", "OTP"]
+        for idx_e, d_e in enumerate(bool_dests):
+            # duration_min=True on long-haul CX297 + valid timestamps -> MUST fall through to 890m UTC diff, NOT 1.0m!
+            edge_p03.append(_mk_seg25(f"bool-dur-{d_e}", [
+                {"operating_flight_no": "CX369", "dep_iata": "PVG", "arr_iata": "HKG", "duration_min": 185},
+                {"operating_flight_no": "CX297", "dep_iata": "HKG", "arr_iata": "MAD", "duration_min": True,
+                 "dep_local": "2027-02-08T12:40:00", "arr_local": "2027-02-08T20:30:00"},
+                {"operating_flight_no": f"FR{800+idx_e}", "dep_iata": "MAD", "arr_iata": d_e, "duration_min": 155},
+            ], str(2500 + idx_e * 10)))
+        # Partial duration: known 155m feeder + unknown long-haul on 2-leg forward (PVG->MAD[CA907, no dur/tz] -> dest[FR9xx, 155m])
+        # MUST fall back to segs_x[0] (CA907) instead of picking unique FR9xx feeders!
+        for idx_p, d_p in enumerate(partial_dests):
+            edge_p03.append(_mk_seg25(f"part-dur-{d_p}", [
+                {"operating_flight_no": "CA907", "dep_iata": "PVG", "arr_iata": "MAD"},
+                {"operating_flight_no": f"FR{900+idx_p}", "dep_iata": "MAD", "arr_iata": d_p, "duration_min": 155},
+            ], str(2700 + idx_p * 10)))
+        # 2 diverse non-core hubs below both 5-hub groups -> 16 core + 3 bool + 3 partial + 2 diverse = 24 exact!
+        edge_p03.append(_mk_seg25("edge-ber", [
+            {"operating_flight_no": "HU490", "dep_iata": "PEK", "arr_iata": "BER", "duration_min": 640},
+        ], "2950"))
+        edge_p03.append(_mk_seg25("edge-zrh", [
+            {"operating_flight_no": "LX189", "dep_iata": "PVG", "arr_iata": "ZRH", "duration_min": 760},
+        ], "2960"))
+        bvp_edge_p03 = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"], destinations=list(se.REGION_PRESETS["EUROPE"]),
+            departure_date="2027-02-05", departure_date_end="2027-02-07", return_date=None,
+            cabin="ECONOMY", adults=1, currency="CNY",
+            top_itineraries=edge_p03, outbound_oneways=[], inbound_oneways=[],
+        )
+        trip_edge_p03 = [x["hub"] for x in bvp_edge_p03["trip_com_interleaved_schedule"]]
+        self.assertEqual(len([h for h in trip_edge_p03 if h in set(bool_dests)]), 3)
+        self.assertEqual(len([h for h in trip_edge_p03 if h in set(partial_dests)]), 3)
+        self.assertIn("BER", trip_edge_p03, "BER must win remaining slot once bool-duration & partial-duration trunks are capped at 3!")
+        self.assertIn("ZRH", trip_edge_p03, "ZRH must win remaining slot once bool-duration & partial-duration trunks are capped at 3!")
+
+        # P0-1c: Lightweight stderr progress emits on >=20-job batches when elapsed >=2.0s (never pollutes stdout!)
+        import io
+        mono_ticks = iter([100.0] + [105.5] * 60)
+        buf_err = io.StringIO()
+        buf_out = io.StringIO()
+        with mock.patch.object(se, "_init_kiwi_session", return_value=(200, "")), \
+             mock.patch.object(se, "search_kiwi_direct", return_value={"provider": "Kiwi", "status": "NO_FARE", "itineraries": [], "manual_url": "https://kiwi.com/t"}), \
+             mock.patch.object(se.time, "monotonic", side_effect=lambda: next(mono_ticks, 106.0)), \
+             mock.patch.object(sys, "stderr", buf_err), \
+             mock.patch.object(sys, "stdout", buf_out):
+            se.search_multi_airport("PVG", ",".join(list(se.REGION_PRESETS["EUROPE"])[:26]), "2027-02-07", providers="kiwi", max_concurrency=2, region_radar=False)
+        self.assertEqual(buf_out.getvalue(), "", "Sweep progress MUST NEVER write to stdout!")
+        err_txt = buf_err.getvalue()
+        self.assertIn("[flight-monitor] sweep progress 25/26", err_txt)
+        self.assertIn("[flight-monitor] sweep progress 26/26", err_txt)
+        self.assertIn("kiwi_mode=stateless", err_txt)
+        self.assertIn("blocked=0", err_txt)
+
+        # --- P1-6: Airline Direct L3 anti-WAF interleaving/cooldown + CN login-wall -> Global POS fallback ---
+        rules_25 = bvp_p03["browser_execution_rules"]
+        self.assertEqual(rules_25.get("l3_airline_same_domain_cooldown_seconds"), 10)
+        self.assertTrue(rules_25.get("l3_interleave_different_airlines"))
+        self.assertTrue(rules_25.get("l3_cn_login_wall_fallback_global_pos"))
+        self.assertIn("akamai", rules_25["note"].lower())
+        self.assertIn("global", rules_25["note"].lower())
+        bo_25 = se.build_browser_only_plan(
+            origins="PVG,SHA", destinations="EUROPE", departure_date="2027-02-05", departure_date_end="2027-02-07",
+        )
+        s3_25 = bo_25["stage3_l3_verification"]
+        self.assertEqual(s3_25.get("l3_airline_same_domain_cooldown_seconds"), 10)
+        self.assertTrue(s3_25.get("l3_interleave_different_airlines"))
+        self.assertTrue(s3_25.get("l3_cn_login_wall_fallback_global_pos"))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws25 = root / "ws25"
+            cfg25 = root / "cfg25.yaml"
+            cfg25.write_text(
+                "task_key: rev25-sc\nroute_label: Shanghai-Europe-25\nmode: MONITOR\ntrip_type: ONE_WAY\n"
+                "rank_mode: ITINERARY_TOP5\nbaggage: NONE\nvisa_policy: ANNOTATE_ONLY\ncurrency: CNY\n"
+                "legs:\n  - origin: PVG,SHA\n    destination: EUROPE\n"
+                "    departure_windows:\n      - start: '2027-02-05T00:00:00'\n        end: '2027-02-08T00:00:00'\n        tz: Asia/Shanghai\n",
+                encoding="utf-8",
+            )
+            env25 = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(ws25))
+            subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "init", "rev25-sc", "--config", str(cfg25)],
+                text=True, encoding="utf-8", env=env25,
+            )
+            sc25 = json.loads(subprocess.check_output(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "sidecar-template", "rev25-sc"],
+                text=True, encoding="utf-8", env=env25,
+            ))
+            sc25_prompt = str((sc25.get("args") or [""])[-1])
+            self.assertIn("Akamai", sc25_prompt)
+            self.assertIn("国际站", sc25_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()
