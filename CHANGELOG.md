@@ -1,5 +1,12 @@
 # 更新记录 · What’s new
 
+## [Unreleased]
+
+- **离线 HTML 看板升级为分栏比价工作台**：左侧航班列表 + 右侧深青登机牌详情（点阵地图航线、飞行/中转占比条、纵向航程时间轴、行李/签证/抵达余量元数据），新增出发日最低价横条、「全部检索」底表榜单、多条件筛选与排序（含 `预估含托运` / `抵达余量`）、最多 3 方案并排对比、价格走势弹窗与手机端底部抽屉；继续保持严格离线 CSP、零外部 CDN 与 `--lang en` 零中文字符。
+- **全量检索底表解析与时刻修复**：正确解析 `EVAL|*` 行程明细（`【...】` 前缀、`→`、`航程`、`↳` 中转）、跨年月份滚动与 3 段以上航程；抵达截止余量按所属航段计算，超过截止时间明确显示「超截止」。
+- **在线演示与样例同步**：在线演示页、`docs/examples` 中英样例 HTML 与 README 截图已按新工作台重新生成（同一份合成演示数据，与样例 Excel 完全一致）。
+- **Split-pane flight workbench (EN)**: The offline HTML dashboard is now a master-detail workbench with a departure-date price strip, an All Searched board, richer filters and sorting (incl. Est. +20kg Bag and Cutoff Buffer), a boarding-pass inspector with flight/layover bars and segment timeline, 3-way compare, trend modal, and a mobile bottom sheet. Archive parsing, cross-year dates, and per-leg cutoff buffers were fixed; the live demo, sample HTML files, and README screenshots were regenerated.
+
 ## [1.2.2] · 2026-12-23
 
 - **更快的 Kiwi 无状态海选（TLS 握手近乎减半）**：入口探测一次 `initialize` 确认无状态模式后自动跳过 237+ 路重复握手，仅在偶遇 `400`/`404` 时回退重初始化一次，并在结果中透明标注 `kiwi_session_mode`（`shared` / `stateless` / `per_call`）。

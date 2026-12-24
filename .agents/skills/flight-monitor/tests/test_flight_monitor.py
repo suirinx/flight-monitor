@@ -8061,6 +8061,268 @@ class TestCLISmoke(unittest.TestCase):
             self.assertIn("Akamai", sc25_prompt)
             self.assertIn("国际站", sc25_prompt)
 
+    def test_v1_rev26_split_pane_html_workbench(self) -> None:
+        """Verify Rev 26 Master-Detail Split-Pane HTML Workbench:
+        - Strict offline CSP & zero external CDN;
+        - Hero arrival cutoff, dynamic departure-date strip, multi-board tabs incl. All Searched (search_archive);
+        - Exact cutoff buffer minutes, cross-month day offset (+1 across Jan 31 -> Feb 1), round-trip/open-jaw 2-leg timeline;
+        - Deep-teal boarding pass + flight/layover meter + 3-way compare + filter/trend/mobile dialogs;
+        - Strict EN zero-CJK purity & ZH localization + XSS JSON escaping."""
+        import re
+        import yaml
+        from html_exporter import _day_offset, _parse_archive_schedule
+
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+        # Cross-month & cross-year day offset must NEVER go negative (Jan 31 -> Feb 1 = +1, Dec 31 -> Jan 2 = +2)
+        self.assertEqual(_day_offset("2027-01-31 22:15", "2027-02-01 09:30"), 1)
+        self.assertEqual(_day_offset("2026-12-31 23:00", "2027-01-02 06:10"), 2)
+        # Archive schedule parser handles BOTH raw search format AND real EVAL|* format (【...】, →, 航程, ↳, [L3+], Oct->Jan rollover)
+        parsed_segs = _parse_archive_schedule(
+            "EY188 ATH 12-31 22:00 -> AUH 01-01 04:25 (4h25m) | [Layover AUH 2h15m] | EY866 AUH 01-01 06:40 -> PVG 01-01 18:40 (8h00m)",
+            "2026-12-31T22:00:00", "2027-01-01T18:40:00", is_en=True,
+        )
+        self.assertEqual(len(parsed_segs), 2)
+        self.assertEqual(parsed_segs[0]["dep_local"], "2026-12-31 22:00")
+        self.assertEqual(parsed_segs[0]["arr_local"], "2027-01-01 04:25")
+        self.assertEqual(parsed_segs[0]["dur_min"], 265)
+        self.assertEqual(parsed_segs[0]["layover_min"], 135)
+        self.assertEqual(parsed_segs[1]["arr_local"], "2027-01-01 18:40")
+
+        eval_segs_en = _parse_archive_schedule(
+            "[L1] 【单一联程票(1张票·含2段)】EY188 ATH 10-25 06:40 → AUH 10-25 13:05 (航程5h25m) |   ↳ AUH同票中转等待 8h10m | 【单一联程票(1张票·含2段)】EY866 AUH 10-25 21:15 → PVG 10-26 09:15 (航程8h00m) // [L2] 【单一联程票】MU553 PVG 01-05 00:35 → CDG 01-05 06:25 (航程12h50m)",
+            "2026-10-25T06:40:00", "2027-01-05T06:25:00", is_en=True,
+        )
+        self.assertEqual(len(eval_segs_en), 3)
+        self.assertEqual(eval_segs_en[0]["dur_min"], 325)
+        self.assertEqual(eval_segs_en[0]["layover_min"], 490)
+        self.assertEqual(eval_segs_en[2]["leg_idx"], 1)
+        self.assertEqual(eval_segs_en[2]["dep_local"], "2027-01-05 00:35")
+        self.assertFalse(bool(re.search(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]", json.dumps(eval_segs_en, ensure_ascii=False))))
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws = root / "monitors"
+            env = dict(os.environ, FLIGHT_MONITOR_DATA_DIR=str(ws))
+            tk = "rev26-split-ui"
+            cfg = {
+                "task_key": tk,
+                "route_label": "Europe -> Shanghai",
+                "mode": "MONITOR",
+                "trip_type": "ONE_WAY",
+                "rank_mode": "ITINERARY_TOP10",
+                "baggage": "NONE",
+                "visa_policy": "ANNOTATE_ONLY",
+                "currency": "CNY",
+                "user_visas": {"passport": "CN", "held": ["SCHENGEN"]},
+                "exclude_airports": ["ALG"],
+                "exclude_countries": ["RU"],
+                "legs": [{
+                    "origin": "EUROPE",
+                    "destination": "PVG,SHA",
+                    "departure_windows": [{"start": "2027-02-11T00:00:00", "end": "2027-02-14T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}],
+                    "arrival_window": {"start": None, "end": "2027-02-14T10:00:00", "tz": "Asia/Shanghai", "include_start": True, "include_end": False},
+                }],
+                "schedule": {"anchor_date": "2027-02-11", "tz": "Asia/Shanghai"},
+            }
+            cfg_p = root / "cfg.yaml"
+            cfg_p.write_text(yaml.safe_dump(cfg, allow_unicode=True), encoding="utf-8")
+
+            def _cli(*a: str) -> str:
+                return subprocess.check_output(
+                    [sys.executable, "-B", "-X", "utf8", str(cli_path), *a],
+                    text=True, encoding="utf-8", env=env,
+                )
+
+            _cli("init", tk, "--config", str(cfg_p))
+
+            # Ingest 2 runs so has_trend_chart == True and trend modal button renders!
+            for r_idx, (rid_ts, p1, p2) in enumerate([("20261222T0000Z", "2890", "2950"), ("20261223T0000Z", "2650", "2725")]):
+                in_p = root / f"in_{r_idx}.json"
+                in_p.write_text(json.dumps({
+                    "run_utc": f"2026-12-2{2+r_idx}T00:00:00Z",
+                    "search_mode": "hybrid",
+                    "itineraries": [
+                        {
+                            "itinerary_id": "ath-ey-11", "purchase_structure": "SINGLE",
+                            "legs": [{"segments": [
+                                {"operating_flight_no": "EY188", "dep_iata": "ATH", "arr_iata": "AUH", "dep_local": "2027-02-11T06:40:00", "arr_local": "2027-02-11T13:05:00"},
+                                {"operating_flight_no": "EY866", "dep_iata": "AUH", "arr_iata": "PVG", "dep_local": "2027-02-11T21:15:00", "arr_local": "2027-02-12T09:15:00"},
+                            ]}],
+                            "tickets": [{"seller": "Etihad Direct", "seller_type": "DIRECT_AIRLINE", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": p1, "baggage_summary": "1x23kg checked bag", "booking_url": "https://www.etihad.com/"}],
+                        },
+                        {
+                            "itinerary_id": "ath-ey-13-tight", "purchase_structure": "SINGLE",
+                            "legs": [{"segments": [
+                                {"operating_flight_no": "EY188", "dep_iata": "ATH", "arr_iata": "AUH", "dep_local": "2027-02-13T06:40:00", "arr_local": "2027-02-13T13:05:00"},
+                                {"operating_flight_no": "EY866", "dep_iata": "AUH", "arr_iata": "PVG", "dep_local": "2027-02-13T21:15:00", "arr_local": "2027-02-14T09:15:00"},
+                            ]}],
+                            "tickets": [{"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": p2, "baggage_summary": "Carry-on only", "booking_url": "https://www.trip.com/"}],
+                        },
+                    ],
+                    "raw_search_records": [
+                        {
+                            "record_key": f"arch-bud-{r_idx}", "record_type": "OUTBOUND", "search_mode": "hybrid", "direction": "OUTBOUND",
+                            "origin_iata": "BUD", "dest_iata": "PVG", "route_overview": "BUD->PVG", "airlines": "FM",
+                            "flight_nos": "FM870", "stops": 0, "dep_local": "2027-02-12T12:30:00", "arr_local": "2027-02-13T05:50:00",
+                            "schedule_detail": "FM870 BUD 02-12 12:30 -> PVG 02-13 05:50 (10h20m)",
+                            "total_duration_text": "10h20m", "layover_summary": "Direct", "currency": "CNY", "price_orig": "3334", "approx_cny": "3334",
+                            "seller": "China Eastern", "source": "Airline_Direct", "verification_tier": "DISCOVERED", "status_note": "DIRECT",
+                            "baggage_summary": "2x23kg checked bag", "visa_note": "", "booking_url": "https://www.ceair.com/",
+                        },
+                        {
+                            "record_key": f"arch-late-{r_idx}", "record_type": "OUTBOUND", "search_mode": "hybrid", "direction": "OUTBOUND",
+                            "origin_iata": "MAD", "dest_iata": "PVG", "route_overview": "MAD->PVG", "airlines": "MU",
+                            "flight_nos": "MU710", "stops": 0, "dep_local": "2027-02-13T16:00:00", "arr_local": "2027-02-14T11:30:00",
+                            "schedule_detail": "MU710 MAD 02-13 16:00 -> PVG 02-14 11:30 (12h30m)",
+                            "total_duration_text": "12h30m", "layover_summary": "Direct", "currency": "CNY", "price_orig": "3100", "approx_cny": "3100",
+                            "seller": "Evil<script>", "source": "OTA", "verification_tier": "DISCOVERED", "status_note": "CUTOFF_PRUNED",
+                            "baggage_summary": "Carry-on only", "visa_note": "", "booking_url": "javascript:alert(1)",
+                        },
+                    ],
+                    "coverage": [{"unit_key": "Kiwi|MULTI|ATH|PVG|2027-02-11", "source": "Kiwi", "dep_iata": "ATH", "status": "PRICED"}],
+                }), encoding="utf-8")
+                ing = json.loads(_cli(
+                    "ingest", tk, "--run-id", f"{tk}_{rid_ts}", "--input", str(in_p),
+                    "--export-html", "--lang", "zh",
+                ))
+
+            # Verify ZH split-pane HTML workbench
+            zh_meta = ing["html"]
+            self.assertTrue(zh_meta["has_trend_chart"])
+            self.assertGreaterEqual(zh_meta["archive_count"], 4)
+            zh_txt = Path(zh_meta["html_path"]).read_text(encoding="utf-8")
+            self.assertIn("Content-Security-Policy", zh_txt)
+            self.assertIn("default-src 'none'", zh_txt)
+            self.assertIn('id="dates"', zh_txt)
+            self.assertIn('class="deck"', zh_txt)
+            self.assertIn('class="panel inspector"', zh_txt)
+            self.assertIn('data-board="archive"', zh_txt)
+            self.assertIn('data-go="trend"', zh_txt)
+            self.assertIn('id="compare"', zh_txt)
+            self.assertIn('id="tools"', zh_txt)
+            self.assertIn('id="mobile"', zh_txt)
+            self.assertIn("02 月 14 日 10:00", zh_txt)
+            self.assertIn("中国护照 · 申根签", zh_txt)
+            self.assertIn("已排除 ALG, RU", zh_txt)
+            self.assertIn("阿提哈德航空", zh_txt)
+            self.assertIn("雅典", zh_txt)
+            self.assertNotIn('<script src="http', zh_txt)
+            self.assertNotIn("javascript:alert(1)", zh_txt)
+
+            # Parse embedded airdata JSON and verify exact buffer minutes + EVAL|* archive parsing + negative buffer
+            m_json = re.search(r'<script type="application/json" id="airdata">(.*?)</script>', zh_txt, re.S)
+            self.assertIsNotNone(m_json)
+            airdata = json.loads(m_json.group(1))
+            main_by_id = {it["itinerary_id"]: it for it in airdata["items"] if it["board"] == "main"}
+            self.assertEqual(main_by_id["ath-ey-13-tight"]["buff_min"], 45)
+            self.assertEqual(main_by_id["ath-ey-11"]["buff_min"], 2925)
+            self.assertEqual(main_by_id["ath-ey-11"]["fly_min"], 745)
+            self.assertEqual(main_by_id["ath-ey-11"]["wait_min"], 490)
+            self.assertEqual(airdata["i18n"]["focusCol"], "start")
+            # EVAL|* rows in archive MUST parse segments, via, fly_min, and wait_min cleanly (never blank/undefined)
+            eval_arch = [a for a in airdata["archive"] if a["start"] == "ATH" and a["end"] == "PVG"]
+            self.assertGreaterEqual(len(eval_arch), 2)
+            self.assertEqual(len(eval_arch[0]["segments"]), 2)
+            self.assertEqual(eval_arch[0]["via"], ["AUH"])
+            self.assertEqual(eval_arch[0]["fly_min"], 745)
+            self.assertEqual(eval_arch[0]["wait_min"], 490)
+            # source='Airline_Direct' recognized as direct; CUTOFF_PRUNED has exact negative buff_min (-90) & stripped JS URL
+            bud_arch = next(a for a in airdata["archive"] if a["start"] == "BUD")
+            self.assertTrue(bud_arch["is_direct"])
+            late_arch = next(a for a in airdata["archive"] if a["start"] == "MAD")
+            self.assertEqual(late_arch["buff_min"], -90)
+            self.assertEqual(late_arch["ticket_links"], [])
+
+            # Verify EN export has ZERO CJK / fullwidth / U+3000 characters and renders English cutoff, pills & archive cleanly
+            en_meta = json.loads(_cli("export-html", tk, "--lang", "en"))
+            en_txt = Path(en_meta["html_path"]).read_text(encoding="utf-8")
+            self.assertFalse(
+                bool(re.search(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]", en_txt)),
+                "CJK/fullwidth/U+3000 leaked into Rev 26 EN split-pane HTML!",
+            )
+            self.assertIn("Feb 14 10:00", en_txt)
+            self.assertIn("CN Passport · Schengen", en_txt)
+            self.assertIn("Excl. ALG, RU", en_txt)
+            self.assertIn("All Searched", en_txt)
+            self.assertIn('data-go="trend"', en_txt)
+            self.assertIn("Side-by-Side Compare", en_txt)
+            self.assertNotIn("Flex-Date Savings</b><span>None</span>", en_txt)
+
+            # Verify 2-leg Open-Jaw Round-Trip: Leg-0-only cutoff binds to Leg 0 (not Leg 1), stops_max_leg/stops_total reflect return stops, USD display has zero CJK
+            tk_oj = "rev26-openjaw-usd"
+            cfg_oj = {
+                "task_key": tk_oj,
+                "route_label": "Shanghai <-> Europe",
+                "mode": "ONE_SHOT",
+                "trip_type": "OPEN_JAW",
+                "rank_mode": "ITINERARY_TOP10",
+                "baggage": "NONE",
+                "visa_policy": "ANNOTATE_ONLY",
+                "currency": "CNY",
+                "legs": [
+                    {
+                        "origin": "PVG,SHA",
+                        "destination": "MAD,BCN",
+                        "departure_windows": [{"start": "2027-02-05T00:00:00", "end": "2027-02-08T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}],
+                        "arrival_window": {"start": None, "end": "2027-02-06T12:00:00", "tz": "Europe/Madrid", "include_start": True, "include_end": False},
+                    },
+                    {
+                        "origin": "BCN,MAD",
+                        "destination": "PVG,SHA",
+                        "departure_windows": [{"start": "2027-02-15T00:00:00", "end": "2027-02-18T00:00:00", "tz": "LOCAL", "include_start": True, "include_end": False}],
+                    },
+                ],
+                "schedule": {"anchor_date": "2027-02-05", "tz": "Asia/Shanghai"},
+            }
+            cfg_oj_p = root / "cfg_oj.yaml"
+            cfg_oj_p.write_text(yaml.safe_dump(cfg_oj, allow_unicode=True), encoding="utf-8")
+            fx_p = root / "fx.json"
+            fx_p.write_text(json.dumps({
+                "USD": {"currency": "USD", "rate_to_cny": "7.20", "source_name": "CFETS", "source_url": "https://example.test",
+                        "quote_unit": "1", "quote_direction": "DIRECT", "data_date": "2026-12-23", "published_at": "2026-12-23",
+                        "fetched_at_utc": "2026-12-23T01:00:00Z", "conversion_path": "DIRECT", "raw_value": "7.20"},
+            }), encoding="utf-8")
+            rid_oj = f"{tk_oj}_20261223T0100Z"
+            _cli("init", tk_oj, "--config", str(cfg_oj_p))
+            _cli("fx", tk_oj, "--run-id", rid_oj, "--offline-json", str(fx_p))
+            in_oj = root / "in_oj.json"
+            in_oj.write_text(json.dumps({
+                "run_utc": "2026-12-23T01:00:00Z",
+                "search_mode": "hybrid",
+                "itineraries": [{
+                    "itinerary_id": "oj-pvg-mad-bcn-sha", "purchase_structure": "OPEN_JAW",
+                    "legs": [
+                        {"segments": [{"operating_flight_no": "MU709", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T12:30:00", "arr_local": "2027-02-05T20:00:00"}]},
+                        {"segments": [
+                            {"operating_flight_no": "EY78", "dep_iata": "BCN", "arr_iata": "AUH", "dep_local": "2027-02-16T09:30:00", "arr_local": "2027-02-16T18:55:00"},
+                            {"operating_flight_no": "EY866", "dep_iata": "AUH", "arr_iata": "SHA", "dep_local": "2027-02-16T21:15:00", "arr_local": "2027-02-17T09:15:00"},
+                        ]},
+                    ],
+                    "tickets": [{"seller": "Multi-Airline", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "5040", "baggage_summary": "1x23kg checked bag", "booking_url": "https://www.trip.com/"}],
+                }],
+                "coverage": [{"unit_key": "Kiwi|OJ|PVG|MAD|2027-02-05", "source": "Kiwi", "dep_iata": "PVG", "status": "PRICED"}],
+            }), encoding="utf-8")
+            ing_oj = json.loads(_cli(
+                "ingest", tk_oj, "--run-id", rid_oj, "--input", str(in_oj),
+                "--export-html", "--lang", "en", "--display-currency", "USD",
+            ))
+            oj_txt = Path(ing_oj["html"]["html_path"]).read_text(encoding="utf-8")
+            self.assertFalse(bool(re.search(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]", oj_txt)))
+            m_oj = re.search(r'<script type="application/json" id="airdata">(.*?)</script>', oj_txt, re.S)
+            self.assertIsNotNone(m_oj)
+            oj_data = json.loads(m_oj.group(1))
+            oj_it = next(x for x in oj_data["items"] if x["board"] == "main")
+            self.assertTrue(oj_it["is_rt"])
+            self.assertEqual(oj_it["stops"], 0)
+            self.assertEqual(oj_it["stops_max_leg"], 1)
+            self.assertEqual(oj_it["stops_total"], 1)
+            self.assertEqual(oj_it["ret_start"], "BCN")
+            self.assertEqual(oj_it["ret_end"], "SHA")
+            # Leg-0 arrival 20:00 vs Leg-0 cutoff next day 12:00 = +960m (NEVER compared against Feb 17 Leg-1 arrival!)
+            self.assertEqual(oj_it["buff_min"], 960)
+            self.assertEqual(oj_data["i18n"]["ccy"], "USD")
+            self.assertEqual(oj_data["i18n"]["sym"], "$")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -204,7 +204,8 @@
     <div class="badges">
       <span class="badge">Zero API Keys</span>
       <span class="badge">Zero CDN / Works 100% Offline</span>
-      <span class="badge">Main TOP10 + Specialty TOP5</span>
+      <span class="badge">Split-Pane Flight Workbench</span>
+      <span class="badge">Main TOP10 + Specialty TOP5 + All Searched</span>
       <span class="badge">Strictly Read-Only · Never Books or Pays</span>
     </div>
     <code class="quick-cmd">uvx --from git+https://github.com/suirinx/flight-monitor flight-monitor doctor</code>
@@ -238,6 +239,7 @@
       document.getElementById("brand-sub").textContent = isZh
         ? "整片区域并发扫价 · 付款前实核总价 · 54 家航司托运估算 · 199 国护照签证排坑"
         : "Whole-region sweeps · Live pre-payment checks · 54-airline baggage math · 199-country passport visa alerts";
+      document.documentElement.lang = isZh ? "zh-CN" : "en";
       document.getElementById("open-full").href = htmlUrl;
       document.getElementById("open-full").textContent = isZh ? "新窗口全屏打开 ↗" : "Open Fullscreen ↗";
       document.getElementById("dl-xlsx").href = xlsxUrl;

@@ -26,7 +26,7 @@
 
 ### 说一句“我想去旅游”，或者先打开在线演示看看
 
-1. **[直接打开在线交互看板](https://suirinx.github.io/flight-monitor/?lang=zh)**（免安装），体验 **主榜 TOP10 / 零待核过境签 TOP5 / 含托运行李 TOP5 / 分机场最优速览 TOP10** 四榜切换、按**预估含 20kg 托运**重排，或下载查看 [中文多表 Excel 样例](./docs/examples/sample-flight-deals-zh.xlsx)。
+1. **[直接打开在线交互看板](https://suirinx.github.io/flight-monitor/?lang=zh)**（免安装）：左侧航班列表、右侧登机牌式行程详情，支持 **主榜 TOP10 / 零待核过境签 TOP5 / 含托运行李 TOP5 / 分机场最优 TOP10 / 全部检索** 五榜切换，点任意航班看纵向时间轴，最多 3 条并排对比，或下载查看 [中文多表 Excel 样例](./docs/examples/sample-flight-deals-zh.xlsx)。
 2. **像聊天一样告诉 AI 你想去哪**——在 **Antigravity** 打开本仓库（或把 `flight-monitor-mcp` 接入任意 MCP 客户端），随口说一句*“我明年 2 月想去欧洲玩一周，帮我找最便宜的飞法”*。AI 只会顺口确认几件小事（跳过不答就用最省心的默认值），随后对窗口内每一天并发扫完最多 **39 座欧洲枢纽**（同时内置日、英、东南亚、美西/美东、澳新与中东区域池），用真实浏览器在 **Google Flights** 与 **Trip.com** 交叉核价，并把入围方案一路核到付款前一步。
 3. **30 秒离线拍板**：拿到一份断网也能秒开的零依赖交互 HTML 看板、一份多币种自动核验 Excel（附全量检索底表与历史走势图）、一份标准 `.ics` 航班日历，以及冷静的 **`BUY_NOW` / `BOOK_SOON` / `WATCH_WAIT`** 购票时机建议。
 
@@ -43,7 +43,7 @@
 
 | 交到你手上的成品 | 为什么 30 秒就能拍板 | 样例 |
 | :--- | :--- | :--- |
-| **单文件离线 HTML 看板** | 零外部 CDN，断网秒开。支持四榜单切换、筛选 **仅看 L3 实核** 或 **仅看航司直出**、按 **预估含托运** 重排、关键词秒搜与走势图浏览。 | [在线体验 ↗](https://suirinx.github.io/flight-monitor/?lang=zh) · [本地中文 HTML](./docs/examples/sample-flight-deals-zh.html) |
+| **单文件离线比价工作台** | 零外部 CDN，断网秒开。左列表右详情：出发日最低价横条、含 **全部检索** 在内的五榜切换、筛选（**L3 实核** / **航司直出** / 中转次数 / 含托运）、按 **预估含托运** 或 **抵达余量** 排序、飞行与中转占比条、3 方案并排对比、价格走势与手机端底部抽屉。 | [在线体验 ↗](https://suirinx.github.io/flight-monitor/?lang=zh) · [本地中文 HTML](./docs/examples/sample-flight-deals-zh.html) |
 | **多币种自动核验 Excel** | 分色排版 **`精选方案速览`**（支持 `CNY / USD / EUR / GBP / JPY` 切换）、按名次展开 **`分票明细`**、永不截断的 **`全量检索底表`**，跑满 2 轮自动内嵌 **价格走势折线图**。 | [中文 `.xlsx` 样例](./docs/examples/sample-flight-deals-zh.xlsx) |
 | **`.ics` 航班日历与长期盯价** | 精准换算机场时区并带 24h / 3h 值机提醒的 `.ics` 日历、本地 SQLite 价格曲线、±3 天错峰扫描，以及可选的 **飞书 / Telegram / Discord / Bark** 脱敏降价提醒。 | 每次 `query` 与 `ingest` 一键生成 |
 

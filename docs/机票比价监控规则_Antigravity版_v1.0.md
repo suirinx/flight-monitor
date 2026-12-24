@@ -302,7 +302,7 @@
 2. **自动化回读、单进程流式自检与 Excel 导出**：
    - 定时监控轮次优先通过单进程 `.\fcli.ps1 ingest <task_key> --run-id <run_id> --input <payload.json> --export-excel --render-brief`（可选 `--keep-latest N`）在同一次 Python 进程中完成入库、Excel 导出自检与简报渲染，省去 2 次冷启动开销；独立 `export-excel` / `render-brief` 子命令保持完全兼容；
    - 本地脚本回读 SQLite，断言校验本轮 `run_id`、新增航班数、新增报价行数、榜单排序、金额一致性与覆盖分母；
-   - 通过后由 `openpyxl` 从 SQLite 导出全部人类可读工作表（首表 `精选方案速览` + `分票明细` + `全量检索底表` + 其余核心表及按需历史表）及累计历史，按北京时间命名为 `exports\航线_机票比价_YYYYMMDD_HHmm.xlsx`；
+   - 通过后由 `openpyxl` 从 SQLite 导出全部人类可读工作表（首表 `精选方案速览` + `分票明细` + `全量检索底表` + 其余核心表及按需历史表）及累计历史，按北京时间命名为 `exports\航线_机票比价_YYYYMMDD_HHmm.xlsx`；同步支持通过 `export-html` / `--export-html` 生成**零依赖单文件离线分栏比价 HTML 工作台**（严格离线 CSP，无外链 CDN；采用左栏多榜单含 `全部检索` 底表 + 按出发日最低价横条 + 搜索/筛选弹窗/多维排序，右栏深青登机牌点阵地图 + 飞行/中转时长占比条 + 纵向航程节点时间轴 + 票制/托运估算/签证风险元数据 + 直链与最多 3 方案并排对比弹窗，支持 `zh/en` 双语与 `--display-currency` 多币种、移动端底部抽屉及打印视图）；
    - 自动以只读流式模式（`read_only=True`）重开生成的 `.xlsx` 并直读压缩包 `_rels` 跑完整性验收（低内存核对全部工作表名、行数非降、本轮关键数值、全部超链接合法性、无 `#REF!/#VALUE!` 公式错）；
    - 在本轮回复中提供本地可点击路径，并主动附带 **`[File Preview](sidecar://file-preview/viewer/?auto_open=false)`** 方便用户在右侧边栏直接预览。
 3. **可选云端同步（Google Sheets）**：

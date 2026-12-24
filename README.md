@@ -26,7 +26,7 @@ A teaser fare can double the moment you add a checked bag, turn out to be a stal
 
 ### Start with one sentence — or explore the live demo first
 
-1. **[Open the live interactive demo](https://suirinx.github.io/flight-monitor/)** in your browser (nothing to install) to switch between **Main TOP10**, **Zero Transit-Visa TOP5**, **Checked-Bag TOP5**, and **Best by Airport TOP10**, toggle **Est. +20kg Bag** sorting, or inspect the [sample Excel workbook](./docs/examples/sample-flight-deals-en.xlsx).
+1. **[Open the live interactive demo](https://suirinx.github.io/flight-monitor/)** in your browser (nothing to install): browse a split-pane flight workbench with **Main TOP10**, **Zero Transit-Visa TOP5**, **Checked-Bag TOP5**, **Best by Airport TOP10**, and **All Searched** boards, click any flight for its boarding-pass timeline, compare up to 3 side by side, or inspect the [sample Excel workbook](./docs/examples/sample-flight-deals-en.xlsx).
 2. **Talk naturally in your AI agent** — open this workspace in **Antigravity** (or connect `flight-monitor-mcp` to any MCP client) and simply say *"I want to travel to Europe next February — find me the cheapest way to go."* It asks a few short, optional questions (skip anything to use smart defaults), sweeps up to **39 European hubs** (plus built-in presets for Japan, UK, SE Asia, US, Australia/NZ, and the Gulf) across every date in your window, cross-checks **Google Flights** and **Trip.com** in a real browser, and walks top picks right up to the step before payment.
 3. **Decide cleanly offline** with a zero-CDN interactive HTML dashboard, a multi-currency Excel workbook (preserving every searched flight plus an automatic price-trend chart), an `.ics` calendar file, and calm **`BUY_NOW` / `BOOK_SOON` / `WATCH_WAIT`** timing guidance.
 
@@ -43,7 +43,7 @@ Every search supports **open-jaw routes** (*fly into Madrid, home from Barcelona
 
 | Output | What it gives you | Sample |
 | :--- | :--- | :--- |
-| **Offline HTML Dashboard** | Single file, zero CDN, works offline. Switch between 4 boards, filter **L3 Verified** or **Direct Airline**, sort by **Est. +20kg Bag**, inspect every segment, and view price trends. | [Live Demo ↗](https://suirinx.github.io/flight-monitor/) · [Local HTML](./docs/examples/sample-flight-deals-en.html) |
+| **Offline HTML Workbench** | Single file, zero CDN, works offline. A flight list on the left and a boarding-pass detail panel on the right: departure-date price strip, 5 boards including **All Searched**, filters (**L3 Verified**, **Direct Airline**, stops, checked bag), sorting by **Est. +20kg Bag** or **Cutoff Buffer**, flight-vs-layover time bars, 3-way compare, price trends, and a phone-friendly bottom sheet. | [Live Demo ↗](https://suirinx.github.io/flight-monitor/) · [Local HTML](./docs/examples/sample-flight-deals-en.html) |
 | **Verified Multi-Currency Excel** | Color-coded **Top Picks Overview** in `CNY`, `USD`, `EUR`, `GBP`, `JPY`, etc., rank-ordered **Ticket Details**, an untruncated **Full Search Archive**, and an embedded **Price History Chart** (`≥ 2` runs). | [Sample `.xlsx`](./docs/examples/sample-flight-deals-en.xlsx) |
 | **Calendar `.ics` & Price Watch** | Accurate airport-timezone `.ics` events with 24h & 3h check-in reminders, SQLite price-drop history, ±3-day flex scans, and optional sanitized **Telegram / Feishu / Discord / Bark** alerts. | Built into every `query` & `ingest` run |
 
