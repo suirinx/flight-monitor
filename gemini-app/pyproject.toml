@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flight-monitor"
-version = "1.2.2"
+version = "1.0.0"
 description = "Gemini App Edition — Zero-API-key multi-airport flight search, local Chrome CDP verifier (verify-cdp), Hidden-City audit, 54-airline baggage estimates, 199-country visa alerts, Fare Viewer v2 HTML, bilingual Excel/ICS & local MCP server."
 readme = "README.md"
 license = { file = "LICENSE" }

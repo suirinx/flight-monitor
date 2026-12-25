@@ -171,7 +171,7 @@ cd gemini-app; uv run python -B -X utf8 -m unittest discover -s .agents/skills/f
 ```
 
 ```text
-flight-monitor/                               # Google Antigravity 适用版（v1.2.3，默认根目录）
+flight-monitor/                               # Google Antigravity 适用版（v1.0.0，默认根目录）
 ├── README.md                                 # 英文首页
 ├── README.zh-CN.md                           # 简体中文首页（本文件）
 ├── CHANGELOG.md                              # 双语版本更新记录

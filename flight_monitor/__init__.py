@@ -4,7 +4,7 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-__version__ = "1.3.0"
+__version__ = "1.0.0"
 
 
 def ensure_scripts_on_path() -> Path:

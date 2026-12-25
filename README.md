@@ -171,7 +171,7 @@ cd gemini-app && uv run python -B -X utf8 -m unittest discover -s .agents/skills
 ```
 
 ```text
-flight-monitor/                               # Antigravity Edition (v1.2.3, default root)
+flight-monitor/                               # Antigravity Edition (v1.0.0, default root)
 ├── README.md                                 # English homepage (this file)
 ├── README.zh-CN.md                           # Simplified Chinese homepage
 ├── CHANGELOG.md                              # Bilingual release history
