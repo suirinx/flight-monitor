@@ -394,7 +394,16 @@ def launch_isolated_chrome(
             pr["profile_dir"] = str(prof_dir)
             return pr
         time.sleep(0.5)
-    return {"ok": False, "error": f"Chrome launched (pid={proc.pid}) but CDP {cdp_url} did not respond within {wait_seconds}s"}
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3.0)
+            except Exception:
+                proc.kill()
+    except Exception:
+        pass
+    return {"ok": False, "error": f"Chrome launched (pid={proc.pid}) but CDP {cdp_url} did not respond within {wait_seconds}s (process terminated)"}
 
 
 def detect_page_status(title: str, body_text: str, url: str = "") -> tuple[str, str]:
@@ -1059,6 +1068,18 @@ def propagate_hidden_city_to_siblings(
     return updated_siblings
 
 
+def _validate_navigation_url(url: str) -> str:
+    """Strictly allow only http:// and https:// URLs with a non-empty host before CDP navigation."""
+    raw = str(url or "").strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Blocked malformed navigation URL: {url!r}")
+    parsed = urllib.parse.urlparse(raw)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Blocked non-HTTP(S) navigation URL scheme {scheme!r}: {url!r}")
+    return raw
+
+
 def collect_plan_tasks(
     plan: dict[str, Any],
     *,
@@ -1075,7 +1096,19 @@ def collect_plan_tasks(
 
     def _push(bucket: list[dict[str, Any]], item: dict[str, Any]) -> None:
         u = str(item.get("url") or "").strip()
-        if u and u not in seen_urls:
+        try:
+            u = _validate_navigation_url(u)
+        except ValueError:
+            return
+        fb_raw = str(item.get("url_fallback") or "").strip()
+        if fb_raw:
+            try:
+                item = {**item, "url": u, "url_fallback": _validate_navigation_url(fb_raw)}
+            except ValueError:
+                item = {**item, "url": u, "url_fallback": None}
+        else:
+            item = {**item, "url": u}
+        if u not in seen_urls:
             seen_urls.add(u)
             bucket.append(item)
 
@@ -1172,7 +1205,8 @@ def _navigate_and_inspect(
     settle_seconds: float = 4.0,
 ) -> dict[str, Any]:
     """Navigate the isolated tab, wait for document.readyState=='complete', and extract title/body text."""
-    ws.call("Page.navigate", {"url": url}, timeout=page_timeout)
+    safe_url = _validate_navigation_url(url)
+    ws.call("Page.navigate", {"url": safe_url}, timeout=page_timeout)
     deadline = time.monotonic() + float(page_timeout)
     ready = False
     while time.monotonic() < deadline:
@@ -1306,6 +1340,11 @@ def run_cdp_verification(
         tasks = [t for t in tasks if str(t.get("source") or "").strip().lower().replace("-", "_").replace(".", "_").replace(" ", "_") in norm_srcs][:max_items]
     if evidence_dir is not None:
         evidence_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            from evidence_compressor import write_evidence_marker
+            write_evidence_marker(evidence_dir)
+        except Exception:
+            pass
 
     airports = load_airports()
     base_index = index_base_itineraries(base_itineraries, airports=airports)
@@ -1571,6 +1610,10 @@ def run_cdp_verification(
                     peer_cny = matched_peer_cny_by_base_id.get(iid_b)
                     b_cny = _base_est_cny(it_b)
                     u_b = str(((it_b.get("tickets") or [{}])[0]).get("booking_url") or "").strip()
+                    try:
+                        u_b = _validate_navigation_url(u_b) if u_b else ""
+                    except ValueError:
+                        u_b = ""
                     if u_b and u_b not in seen_l3_u and peer_cny and peer_cny > 0 and (peer_cny - b_cny) >= 1500.0 and ((peer_cny - b_cny) / peer_cny) > 0.45:
                         if "trip.com" in u_b.lower() and trip_queries_run >= max_trip_queries:
                             continue
@@ -1582,6 +1625,10 @@ def run_cdp_verification(
                     if len(l3_cands) >= int(max_l3):
                         break
                     u_b = str(((it_b.get("tickets") or [{}])[0]).get("booking_url") or "").strip()
+                    try:
+                        u_b = _validate_navigation_url(u_b) if u_b else ""
+                    except ValueError:
+                        u_b = ""
                     if u_b and u_b not in seen_l3_u and not ("trip.com" in u_b.lower() and trip_queries_run >= max_trip_queries):
                         seen_l3_u.add(u_b)
                         l3_cands.append((it_b, "TOP_LOWEST"))

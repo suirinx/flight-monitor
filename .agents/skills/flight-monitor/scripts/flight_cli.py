@@ -23,6 +23,42 @@ MONITORS_DIR = Path(os.environ["FLIGHT_MONITOR_DATA_DIR"]) if os.environ.get("FL
 _TASK_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
 _PROTECTED_CONFIG_KEYS = {"task_key", "workspace_dir", "sidecar_id"}
 _EVIDENCE_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
+EVIDENCE_OWNER_MARKER = ".flight_monitor_evidence"
+_UNSAFE_PRUNE_MARKERS: frozenset[str] = frozenset(
+    {".git", "pyproject.toml", "package.json", "config.yaml", "ledger.sqlite", "cargo.toml", "go.mod"}
+)
+_OWNED_RUN_DIR_RE = re.compile(
+    r"^(?:(?:evidence|run|cdp|l3|manual)[_-][A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*_(?:MANUAL_|MCP_)?\d{8}T\d{4,6}Z)$",
+    re.I,
+)
+_OWNED_IMG_FILE_RE = re.compile(r"^(?:\d{2}_|evidence_|l3_|cdp_|manual_)", re.I)
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or bool(hasattr(path, "is_junction") and path.is_junction())
+
+
+def _dir_has_unsafe_markers(path: Path) -> bool:
+    try:
+        for child in path.iterdir():
+            if child.name.lower() in _UNSAFE_PRUNE_MARKERS:
+                return True
+    except OSError:
+        return True
+    return False
+
+
+def _check_owned_evidence_dir(path: Path, owner_prefix: str | None = None) -> tuple[bool, str]:
+    if _is_link_or_junction(path):
+        return False, "SYMLINK_OR_JUNCTION"
+    if _dir_has_unsafe_markers(path):
+        return False, "CONTAINS_PROJECT_OR_VCS_MARKER"
+    prefix = str(owner_prefix or "").strip()
+    if prefix and not path.name.startswith(prefix):
+        return False, "OWNER_PREFIX_MISMATCH"
+    if (path / EVIDENCE_OWNER_MARKER).is_file() or _OWNED_RUN_DIR_RE.fullmatch(path.name):
+        return True, ""
+    return False, "UNOWNED_DIRECTORY"
 
 
 def _validate_task_key(task_key: str) -> str:
@@ -3104,36 +3140,69 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
     req_fmt = str(args.fmt or "webp").strip().lower()
     in_place = bool(getattr(args, "in_place", False))
     keep_latest = getattr(args, "keep_latest", None)
+    owner_prefix = str(getattr(args, "owner_prefix", None) or "").strip() or None
     if keep_latest is not None:
         keep_latest = int(keep_latest)
         if keep_latest < 1:
             raise ValueError("--keep-latest must be >= 1")
 
     pruned: list[dict[str, Any]] = []
+    skipped_unowned_dirs: list[dict[str, str]] = []
     pruned_bytes = 0
     if target.is_dir() and keep_latest is not None:
-        children = [p for p in target.iterdir() if not p.name.startswith(".")]
-        child_dirs = sorted(
-            [p for p in children if p.is_dir()],
-            key=lambda p: (p.stat().st_mtime_ns, p.name),
-            reverse=True,
-        )
-        for old_d in child_dirs[keep_latest:]:
-            sz = _dir_size_bytes(old_d)
-            shutil.rmtree(old_d)
-            pruned_bytes += sz
-            pruned.append({"path": str(old_d), "type": "dir", "reclaimed_bytes": sz})
+        if _is_link_or_junction(target):
+            skipped_unowned_dirs.append({"path": str(target), "reason": "TARGET_SYMLINK_OR_JUNCTION"})
+        elif _dir_has_unsafe_markers(target):
+            skipped_unowned_dirs.append({"path": str(target), "reason": "TARGET_CONTAINS_PROJECT_OR_VCS_MARKER"})
+        else:
+            children = [p for p in target.iterdir() if not p.name.startswith(".")]
+            owned_dirs: list[Path] = []
+            for p in children:
+                if p.is_dir() or _is_link_or_junction(p):
+                    if not p.is_dir() and not _is_link_or_junction(p):
+                        continue
+                    ok_dir, skip_reason = _check_owned_evidence_dir(p, owner_prefix=owner_prefix)
+                    if ok_dir:
+                        owned_dirs.append(p)
+                    else:
+                        skipped_unowned_dirs.append({"path": str(p), "reason": skip_reason})
 
-        child_imgs = sorted(
-            [p for p in children if p.is_file() and p.suffix.lower() in _EVIDENCE_IMAGE_EXTS],
-            key=lambda p: (p.stat().st_mtime_ns, p.name),
-            reverse=True,
-        )
-        for old_f in child_imgs[keep_latest:]:
-            sz = old_f.stat().st_size
-            old_f.unlink()
-            pruned_bytes += sz
-            pruned.append({"path": str(old_f), "type": "file", "reclaimed_bytes": sz})
+            child_dirs = sorted(
+                owned_dirs,
+                key=lambda p: (p.stat().st_mtime_ns, p.name),
+                reverse=True,
+            )
+            for old_d in child_dirs[keep_latest:]:
+                if _is_link_or_junction(old_d):
+                    skipped_unowned_dirs.append({"path": str(old_d), "reason": "SYMLINK_OR_JUNCTION"})
+                    continue
+                sz = _dir_size_bytes(old_d)
+                shutil.rmtree(old_d)
+                pruned_bytes += sz
+                pruned.append({"path": str(old_d), "type": "dir", "reclaimed_bytes": sz})
+
+            target_marked = (
+                (target / EVIDENCE_OWNER_MARKER).is_file()
+                or bool(_OWNED_RUN_DIR_RE.fullmatch(target.name))
+                or target.name.lower() in ("evidence", "ev_runs")
+            )
+            child_imgs = sorted(
+                [
+                    p for p in children
+                    if p.is_file()
+                    and not _is_link_or_junction(p)
+                    and p.suffix.lower() in _EVIDENCE_IMAGE_EXTS
+                    and (not owner_prefix or p.name.startswith(owner_prefix))
+                    and (target_marked or bool(owner_prefix) or bool(_OWNED_IMG_FILE_RE.match(p.name)))
+                ],
+                key=lambda p: (p.stat().st_mtime_ns, p.name),
+                reverse=True,
+            )
+            for old_f in child_imgs[keep_latest:]:
+                sz = old_f.stat().st_size
+                old_f.unlink()
+                pruned_bytes += sz
+                pruned.append({"path": str(old_f), "type": "file", "reclaimed_bytes": sz})
 
     ffmpeg_bin = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
     ps_bin = (shutil.which("powershell.exe") or shutil.which("powershell")) if os.name == "nt" else None
@@ -3164,6 +3233,8 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
                     "pruned_count": len(pruned),
                     "pruned_bytes": pruned_bytes,
                     "pruned": pruned,
+                    "skipped_unowned_count": len(skipped_unowned_dirs),
+                    "skipped_unowned_dirs": skipped_unowned_dirs,
                     "items": [],
                 },
                 ensure_ascii=False,
@@ -3177,7 +3248,7 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
     else:
         candidates = sorted(
             p for p in target.rglob("*")
-            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in _EVIDENCE_IMAGE_EXTS
+            if p.is_file() and not _is_link_or_junction(p) and not p.name.startswith(".") and p.suffix.lower() in _EVIDENCE_IMAGE_EXTS
         )
 
     items: list[dict[str, Any]] = []
@@ -3339,6 +3410,8 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
                 "pruned_count": len(pruned),
                 "pruned_bytes": pruned_bytes,
                 "pruned": pruned,
+                "skipped_unowned_count": len(skipped_unowned_dirs),
+                "skipped_unowned_dirs": skipped_unowned_dirs,
                 "items": items,
             },
             ensure_ascii=False,
@@ -4295,7 +4368,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ce.add_argument("--max-width", type=int, default=1440, help="Maximum pixel width (default: 1440; never upscales)")
     p_ce.add_argument("--quality", type=int, default=78, help="Compression quality 1-100 (default: 78)")
     p_ce.add_argument("--format", dest="fmt", choices=["webp", "jpg"], default="webp", help="Output format: webp (default) or jpg")
-    p_ce.add_argument("--keep-latest", type=int, default=None, help="Keep only the N newest run subdirectories/files under target directory")
+    p_ce.add_argument("--keep-latest", type=int, default=None, help="Keep only the N newest owned evidence run subdirectories/files under target directory")
+    p_ce.add_argument("--owner-prefix", default=None, help="Optional filename/dirname prefix restricting --keep-latest pruning strictly to one workflow/task")
     p_ce.add_argument("--in-place", action="store_true", help="Delete original only after verified non-empty smaller output is written")
     p_ce.set_defaults(func=cmd_compress_evidence)
 
@@ -4306,7 +4380,22 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _configure_utf8_stdio() -> None:
+    """Prevent Windows legacy GBK/cp936 consoles from crashing on Unicode symbols (✈️, →, ⇄, ⚠)."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+            if enc != "utf-8":
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))

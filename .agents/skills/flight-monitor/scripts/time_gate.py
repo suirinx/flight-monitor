@@ -94,7 +94,7 @@ def coerce_code_list(raw: Any) -> list[str]:
     return list(dict.fromkeys(c for c in (normalize_country_code(x) for x in items) if c))
 
 
-def parse_dt_to_utc(dt_str: str, tz_name: str | None = None) -> datetime:
+def parse_dt_to_utc(dt_str: str, tz_name: str | None = None, *, fold: int = 0) -> datetime:
     """Parse ISO-8601 datetime string (with optional tz_name) into UTC-aware datetime."""
     cleaned = dt_str.strip()
     if cleaned.endswith("Z"):
@@ -103,8 +103,34 @@ def parse_dt_to_utc(dt_str: str, tz_name: str | None = None) -> datetime:
     if dt.tzinfo is None:
         if not tz_name:
             raise ValueError(f"Naive datetime {dt_str!r} requires explicit IANA tz")
-        dt = dt.replace(tzinfo=_zone(tz_name))
+        dt = dt.replace(tzinfo=_zone(tz_name), fold=1 if fold else 0)
     return dt.astimezone(timezone.utc)
+
+
+def resolve_dt_candidates_utc(dt_str: str, tz_name: str | None = None) -> tuple[list[datetime], bool]:
+    """Return (unique_utc_candidates, is_nonexistent_dst_gap) handling autumn DST fold=0/1 and spring-forward gaps."""
+    cleaned = dt_str.strip()
+    if cleaned.endswith("Z"):
+        cleaned = cleaned[:-1] + "+00:00"
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is not None:
+        return [dt.astimezone(timezone.utc)], False
+    if not tz_name:
+        raise ValueError(f"Naive datetime {dt_str!r} requires explicit IANA tz")
+    zi = _zone(tz_name)
+    wall = (dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second, dt.microsecond)
+    cands: list[datetime] = []
+    for f in (0, 1):
+        cand_local = dt.replace(tzinfo=zi, fold=f)
+        cand_utc = cand_local.astimezone(timezone.utc)
+        rt = cand_utc.astimezone(zi)
+        if (rt.year, rt.month, rt.day, rt.hour, rt.minute, rt.second, rt.microsecond) == wall:
+            if cand_utc not in cands:
+                cands.append(cand_utc)
+    if not cands:
+        # Spring-forward nonexistent wall time (clock jumped over this local timestamp)
+        return [dt.replace(tzinfo=zi, fold=0).astimezone(timezone.utc)], True
+    return cands, False
 
 
 def check_time_window(
@@ -226,17 +252,40 @@ def validate_itinerary_windows(
             dep_tz = seg.get("dep_tz") or ((airports.get(dep_iata) or {}).get("tz") if dep_iata else None)
             arr_tz = seg.get("arr_tz") or ((airports.get(arr_iata) or {}).get("tz") if arr_iata else None)
             try:
-                dep_utc = parse_dt_to_utc(str(seg["dep_local"]), dep_tz)
+                dep_cands, dep_gap = resolve_dt_candidates_utc(str(seg["dep_local"]), dep_tz)
             except Exception:
                 errors.append(f"UNKNOWN_OR_INVALID_DEP_TIME_LEG{idx}_SEG{s_idx}:{dep_iata}")
                 leg_parse_failed = True
                 continue
             try:
-                arr_utc = parse_dt_to_utc(str(seg["arr_local"]), arr_tz)
+                arr_cands, arr_gap = resolve_dt_candidates_utc(str(seg["arr_local"]), arr_tz)
             except Exception:
                 errors.append(f"UNKNOWN_OR_INVALID_ARR_TIME_LEG{idx}_SEG{s_idx}:{arr_iata}")
                 leg_parse_failed = True
                 continue
+            if dep_gap:
+                errors.append(f"DST_NONEXISTENT_DEP_TIME_LEG{idx}_SEG{s_idx}:{dep_iata}")
+            if arr_gap:
+                errors.append(f"DST_NONEXISTENT_ARR_TIME_LEG{idx}_SEG{s_idx}:{arr_iata}")
+
+            # Resolve autumn DST repeated-hour ambiguity (fold=0/1) cleanly before rejecting segment duration/order
+            chosen_pair: tuple[datetime, datetime] | None = None
+            for d_c in dep_cands:
+                for a_c in arr_cands:
+                    if a_c > d_c and (prev_arr_utc is None or d_c > prev_arr_utc):
+                        chosen_pair = (d_c, a_c)
+                        break
+                if chosen_pair is not None:
+                    break
+            if chosen_pair is None:
+                for d_c in dep_cands:
+                    for a_c in arr_cands:
+                        if a_c > d_c:
+                            chosen_pair = (d_c, a_c)
+                            break
+                    if chosen_pair is not None:
+                        break
+            dep_utc, arr_utc = chosen_pair if chosen_pair is not None else (dep_cands[0], arr_cands[0])
             if arr_utc <= dep_utc:
                 errors.append(f"INVALID_SEGMENT_DURATION_LEG{idx}_SEG{s_idx}")
             if prev_arr_utc is not None and dep_utc <= prev_arr_utc:

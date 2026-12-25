@@ -2198,7 +2198,6 @@ def export_interactive_html(
         "boards": [bk for bk, _ in boards_present],
         "items": items_data,
         "archive": archive_items,
-        "rows": audit_rows,
         "hist": hist_pts,
         "i18n": i18n,
     }
@@ -2971,9 +2970,13 @@ initSort();render(true);
 
     pruned_files: list[str] = []
     if keep_latest is not None and int(keep_latest) > 0:
+        route_prefix = f"{safe_route}_{file_tag}_"
         existing_html = sorted(
-            [p for p in exports_dir.glob("*.html") if p.is_file()],
-            key=lambda p: p.stat().st_mtime,
+            [
+                p for p in exports_dir.glob("*.html")
+                if p.is_file() and not p.is_symlink() and p.name.startswith(route_prefix)
+            ],
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
             reverse=True,
         )
         for old_p in existing_html[int(keep_latest):]:

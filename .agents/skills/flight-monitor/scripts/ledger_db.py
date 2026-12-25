@@ -33,7 +33,6 @@ def _unit_dep_iata(unit_key: str) -> str:
 
 SCHEMA_SQL = """
 PRAGMA auto_vacuum = INCREMENTAL;
-PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA temp_store = MEMORY;
 PRAGMA cache_size = -4000;
@@ -287,8 +286,15 @@ CREATE INDEX IF NOT EXISTS idx_sa_run_type ON search_archive (run_id, record_typ
 
 def connect_db(db_path: Path) -> sqlite3.Connection:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path))
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000")
+    pc_row = conn.execute("PRAGMA page_count").fetchone()
+    if int((pc_row[0] if pc_row else 0) or 0) == 0:
+        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
+    jm_row = conn.execute("PRAGMA journal_mode").fetchone()
+    if str((jm_row[0] if jm_row else "") or "").lower() != "wal":
+        conn.execute("PRAGMA journal_mode = WAL")
     conn.executescript(SCHEMA_SQL)
     # Safe additive migrations for existing ledgers
     cq_cols = {r["name"] for r in conn.execute("PRAGMA table_info(candidate_quotes)").fetchall()}
@@ -1239,7 +1245,11 @@ def record_run_atomic(
             }
 
     lowest_cny = effective_basis_cny_display(ranked[0], price_basis) if ranked else None
-    l1_filter = {s.strip() for s in l1_sources} if l1_sources else None
+
+    def _norm_l1_src(val: str) -> str:
+        return str(val or "").strip().replace("_", " ").replace("-", " ").lower()
+
+    l1_filter = {_norm_l1_src(s) for s in l1_sources if str(s or "").strip()} if l1_sources else None
 
     with conn:
         # 1. Upsert coverage records FIRST so retries merge cleanly before computing coverage metrics
@@ -1296,11 +1306,11 @@ def record_run_atomic(
         by_scope: dict[str, set[str]] = {}
         for c in merged_cov:
             src_name = str(c["source"] or "")
-            if l1_filter is not None and src_name not in l1_filter:
+            if l1_filter is not None and _norm_l1_src(src_name) not in l1_filter:
                 continue
             if str(c["status"] or "").upper() in ("PRICED", "NO_FARE", "OK"):
                 scope_k = f"{c['purchase_structure'] or ''}|{c['dep_iata'] or ''}|{c['dest_scope'] or ''}|{c['date_cond'] or ''}"
-                by_scope.setdefault(scope_k, set()).add(src_name)
+                by_scope.setdefault(scope_k, set()).add(_norm_l1_src(src_name))
         dual_intersection = sum(1 for srcs in by_scope.values() if len(srcs) >= 2)
 
         if ranked:

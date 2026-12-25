@@ -110,16 +110,26 @@ _SHEET_MAP_EN = {
 }
 
 
-_FORMULA_INJECT_RE = re.compile(r"^[+-](?:\s*[A-Za-z_@(=]|\d[\d.,]*\s*[+\-*/])")
+_SAFE_SIGNED_DISPLAY_RE = re.compile(
+    r"^[+-]\s*(?:[¥￥€£$]\s*)?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*%|\s*[dDhHmM天日分])?$"
+)
 
 
 def _sanitize_cell(val: Any) -> Any:
-    """Strip illegal XML control chars and neutralize accidental formula injection (=, @, formula-like +/-)."""
+    """Strip illegal XML control chars and neutralize formula/DDE injection (=, @, non-numeric +/-, leading tab/CR/LF)."""
     if not isinstance(val, str):
         return val
     cleaned = _ILLEGAL_XML_RE.sub("", val)
     stripped = cleaned.lstrip()
-    if stripped.startswith(("=", "@")) or _FORMULA_INJECT_RE.match(stripped):
+    if not stripped:
+        return cleaned
+    if cleaned[0] in ("\t", "\r", "\n") and stripped[0] in ("=", "@", "+", "-"):
+        return "'" + cleaned
+    if stripped[0] in ("=", "@"):
+        return "'" + cleaned
+    if stripped[0] in ("+", "-"):
+        if stripped == "-" or _SAFE_SIGNED_DISPLAY_RE.fullmatch(stripped.rstrip()):
+            return cleaned
         return "'" + cleaned
     return cleaned
 
@@ -1602,9 +1612,13 @@ def export_and_verify_excel(
 
     pruned_files: list[str] = []
     if verified and keep_latest is not None and int(keep_latest) > 0:
+        route_prefix = f"{safe_route}_{file_tag}_"
         existing_xlsx = sorted(
-            [p for p in exports_dir.glob("*.xlsx") if p.is_file()],
-            key=lambda p: p.stat().st_mtime,
+            [
+                p for p in exports_dir.glob("*.xlsx")
+                if p.is_file() and not p.is_symlink() and p.name.startswith(route_prefix)
+            ],
+            key=lambda p: (p.stat().st_mtime_ns, p.name),
             reverse=True,
         )
         for old_p in existing_xlsx[int(keep_latest):]:

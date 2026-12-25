@@ -2613,15 +2613,19 @@ class TestCLISmoke(unittest.TestCase):
             finally:
                 c_fresh.close()
 
-            # Pre-seed 2 older dummy .xlsx files in exports/ so --keep-latest 2 prunes 1 old file
+            # Pre-seed 2 older route-prefixed .xlsx files + 1 unrelated route file in exports/ (N14 route-scoped retention)
             exp_dir = root / "monitors" / tk / "exports"
-            old1 = exp_dir / "old_1.xlsx"
-            old2 = exp_dir / "old_2.xlsx"
+            safe_r = "".join(ch if ch.isalnum() or ch in ("-", "_", "→", "⇄") else "_" for ch in str(cfg.get("route_label") or tk)).strip("_")[:40]
+            old1 = exp_dir / f"{safe_r}_机票比价_20260101_0001.xlsx"
+            old2 = exp_dir / f"{safe_r}_机票比价_20260101_0002.xlsx"
+            other_route = exp_dir / "Other_Route_机票比价_20260101_0000.xlsx"
             old1.write_bytes(b"old1")
             old2.write_bytes(b"old2")
+            other_route.write_bytes(b"other_route_must_survive")
             t_now = time.time()
             os.utime(old1, (t_now - 200, t_now - 200))
             os.utime(old2, (t_now - 100, t_now - 100))
+            os.utime(other_route, (t_now - 300, t_now - 300))
 
             rid = f"{tk}_20270201T0000Z"
             in_p = root / "in.json"
@@ -2652,9 +2656,10 @@ class TestCLISmoke(unittest.TestCase):
             self.assertIn("excel", comb_out)
             self.assertIn("brief", comb_out)
             self.assertTrue(comb_out["excel"]["verified"], comb_out["excel"]["verify_errors"])
-            self.assertEqual(comb_out["excel"]["pruned_old_exports"], ["old_1.xlsx"])
+            self.assertEqual(comb_out["excel"]["pruned_old_exports"], [old1.name])
             self.assertFalse(old1.exists())
             self.assertTrue(old2.exists())
+            self.assertTrue(other_route.exists(), "Route-scoped --keep-latest must NEVER delete unrelated route exports!")
             standalone_brief = _run_cli("render-brief", tk, "--run-id", rid).stdout.rstrip("\r\n")
             self.assertEqual(comb_out["brief"].rstrip("\r\n"), standalone_brief)
 
@@ -3607,9 +3612,10 @@ class TestCLISmoke(unittest.TestCase):
                     raw_in.extend(b + b"\n")
                 else:
                     raw_in.extend(f"Content-Type: application/json\r\nContent-Length: {len(b)}\r\n\r\n".encode("ascii") + b)
+            mcp_env = dict(env, FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS=str(root))
             p_mcp = subprocess.run(
                 [sys.executable, "-B", "-X", "utf8", str(mcp_path)],
-                input=bytes(raw_in), capture_output=True, env=env, check=True,
+                input=bytes(raw_in), capture_output=True, env=mcp_env, check=True,
             )
             # Parse mixed responses back out
             out_b = p_mcp.stdout
@@ -4400,17 +4406,18 @@ class TestCLISmoke(unittest.TestCase):
             self.assertTrue(Path(ics_cli["ics_path"]).is_file())
             self.assertEqual(ics_cli["events_count"], 3)
             self.assertEqual(len(mcp_server.TOOLS_SPEC), 4)
-            mcp_res = mcp_server.dispatch_tool_call(
-                "rank_and_export_excel",
-                {
-                    "config": cfg_m,
-                    "itineraries": [first_diy3],
-                    "fx_rates": {"USD": "7.20", "EUR": "7.80"},
-                    "lang": "en",
-                    "display_currency": "USD",
-                    "export_ics_dir": str(root / "mcp_ics"),
-                },
-            )
+            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS": str(root)}):
+                mcp_res = mcp_server.dispatch_tool_call(
+                    "rank_and_export_excel",
+                    {
+                        "config": cfg_m,
+                        "itineraries": [first_diy3],
+                        "fx_rates": {"USD": "7.20", "EUR": "7.80"},
+                        "lang": "en",
+                        "display_currency": "USD",
+                        "export_ics_dir": str(root / "mcp_ics"),
+                    },
+                )
             self.assertEqual(mcp_res["display_currency"], "USD")
             self.assertTrue(Path(mcp_res["ics"]["ics_path"]).is_file())
             # P1-7: Unknown display_currency missing FX MUST resolve back to CNY in top-level MCP JSON!
@@ -4459,7 +4466,8 @@ class TestCLISmoke(unittest.TestCase):
             # Also test MCP manage_flight_monitor action=export_ics
             import flight_cli as _fc_mod
             mcp_ics_out = root / "mcp_mgr.ics"
-            with mock.patch.object(_fc_mod, "MONITORS_DIR", root / "monitors"):
+            with mock.patch.object(_fc_mod, "MONITORS_DIR", root / "monitors"), \
+                 mock.patch.dict(os.environ, {"FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS": str(root)}):
                 mgr_ics = mcp_server.dispatch_tool_call(
                     "manage_flight_monitor",
                     {"action": "export_ics", "task_key": tk, "out_path": str(mcp_ics_out), "lang": "en"},
@@ -8587,7 +8595,8 @@ class TestCLISmoke(unittest.TestCase):
             q_html_files = list(out_h_dir.glob("*.html"))
             self.assertEqual(len(q_html_files), 1)
             q_ad = json.loads(re.search(r'<script type="application/json" id="airdata">(.*?)</script>', q_html_files[0].read_text(encoding="utf-8"), re.S).group(1))
-            self.assertEqual(len([r for r in q_ad["rows"] if not r["reasons"]]), 1)
+            self.assertNotIn("rows", q_ad)
+            self.assertEqual(len([x for x in q_ad["items"] if x["board"] == "main"]), 1)
 
         # --- Part 3: Unified v1.1 Offline HTML Workbench (Best of BOTH Antigravity & Gemini App) ---
         with tempfile.TemporaryDirectory() as td, contextlib.closing(ldb.connect_db(Path(td) / "unified.db")) as conn:
@@ -8823,14 +8832,14 @@ class TestCLISmoke(unittest.TestCase):
                 # Held row with missing price MUST have price=None (NEVER 0.0!)
                 nofx_item = next(x for x in ad["items"] if x["board"] == "held" and x["itinerary_id"] == "it-nofx")
                 self.assertIsNone(nofx_item["price"])
-                fm_row = next(r for r in ad["rows"] if r["itinerary_id"] in ("it-fm-kiwi", "it-fm-direct"))
-                self.assertEqual(len(fm_row["quotes"]), 2)
-                self.assertGreater(fm_row["buff"], 0)
-                held_row = next(r for r in ad["rows"] if r["itinerary_id"] == "it-late")
-                self.assertLess(held_row["buff"], 0)
-                hc_row = next(r for r in ad["rows"] if r["hidden_city"])
-                self.assertFalse(hc_row["has_bag"])
-                self.assertEqual(hc_row["bag_fee_status"], "FORBIDDEN_HIDDEN_CITY")
+                # Slimmed #airdata MUST NOT duplicate dead "rows" array while preserving all item invariants
+                self.assertNotIn("rows", ad)
+                self.assertGreater(fm_item["buff_min"], 0)
+                held_item = next(x for x in ad["items"] if x["board"] == "held" and x["itinerary_id"] == "it-late")
+                self.assertLess(held_item["buff_min"], 0)
+                hc_item = next(x for x in ad["items"] if x["board"] == "main" and x["hidden_city"])
+                self.assertFalse(hc_item["has_bag"])
+                self.assertEqual(hc_item["bag_fee_status"], "FORBIDDEN_HIDDEN_CITY")
 
                 # Audit inline JS DOM IDs, T.key i18n keys, icons, and optional node --check syntax
                 scripts = re.findall(r"<script(?![^>]*application/json)[^>]*>(.*?)</script>", htxt, re.S)
@@ -8869,6 +8878,258 @@ class TestCLISmoke(unittest.TestCase):
                 json.loads(bom_plan_p.read_text(encoding="utf-8-sig"))["browser_verification_plan"]["browser_execution_rules"]["gf_currency"],
                 "CNY",
             )
+
+    def test_99_wave1_wave2_security_and_bug_regressions(self) -> None:
+        """Wave 1+2 regressions: N13/N14 safety, MCP boundary+caps, curl_fallback retry, FX XXE/GB18030, DST/ICS, GBK stdio, Excel DDE, SQLite WAL/L1 norm."""
+        import contextlib
+        import io
+        import time
+        from unittest import mock
+
+        import excel_exporter
+        import flight_cli
+        import fx_engine
+        import html_exporter
+        import ics_exporter
+        import ledger_db
+        import mcp_server
+        import search_engine
+        import time_gate
+
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+
+        # 1. [N13] compress-evidence --keep-latest strict ownership + --owner-prefix + VCS protection
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev_root = root / "evidence"
+            ev_root.mkdir()
+            t_now = time.time()
+            for idx in range(1, 4):
+                d = ev_root / f"run_0{idx}"
+                d.mkdir()
+                (d / "shot.txt").write_text("x", encoding="utf-8")
+                os.utime(d, (t_now - (4 - idx) * 100, t_now - (4 - idx) * 100))
+            # Custom-named dirs with ownership marker
+            for idx, nm in enumerate(("taskA_snap1", "taskA_snap2", "taskB_snap1"), 1):
+                d = ev_root / nm
+                d.mkdir()
+                (d / flight_cli.EVIDENCE_OWNER_MARKER).write_text("flight-monitor-evidence\n", encoding="utf-8")
+                os.utime(d, (t_now - (10 - idx) * 100, t_now - (10 - idx) * 100))
+            # Unowned arbitrary user dir & VCS dir masquerading with run_ name
+            user_dir = ev_root / "personal_photos"
+            user_dir.mkdir()
+            (user_dir / "keep.txt").write_text("precious", encoding="utf-8")
+            vcs_dir = ev_root / "run_git_repo"
+            (vcs_dir / ".git").mkdir(parents=True)
+            os.utime(user_dir, (t_now - 9000, t_now - 9000))
+            os.utime(vcs_dir, (t_now - 9000, t_now - 9000))
+
+            p1 = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_root), "--keep-latest", "1", "--owner-prefix", "run_"],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            r1 = json.loads(p1.stdout)
+            self.assertEqual(r1["pruned_count"], 2)
+            self.assertTrue((ev_root / "run_03").is_dir())
+            self.assertFalse((ev_root / "run_01").exists())
+            self.assertTrue(user_dir.is_dir(), "Unowned personal_photos must NEVER be deleted!")
+            self.assertTrue(vcs_dir.is_dir(), "Directory containing .git must NEVER be deleted!")
+            self.assertTrue((ev_root / "taskA_snap1").is_dir())
+            self.assertTrue((ev_root / "taskB_snap1").is_dir())
+            reasons_by_name = {Path(x["path"]).name: x["reason"] for x in r1["skipped_unowned_dirs"]}
+            self.assertEqual(reasons_by_name.get("run_git_repo"), "CONTAINS_PROJECT_OR_VCS_MARKER")
+
+            p2 = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_root), "--keep-latest", "1", "--owner-prefix", "taskA_"],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            r2 = json.loads(p2.stdout)
+            self.assertEqual(r2["pruned_count"], 1)
+            self.assertFalse((ev_root / "taskA_snap1").exists())
+            self.assertTrue((ev_root / "taskA_snap2").is_dir())
+            self.assertTrue((ev_root / "taskB_snap1").is_dir())
+            self.assertTrue(user_dir.is_dir())
+
+        # 2. [N14] Route-scoped keep_latest for HTML in a shared exports/ directory
+        with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "n14.db")) as conn:
+            tdp = Path(td)
+            shared_exp = tdp / "shared_exports"
+            shared_exp.mkdir()
+            conn.execute(
+                """INSERT INTO run_summary (
+                    run_id, task_key, run_utc, beijing_time, conditions_key, exec_status, fare_status,
+                    rank_mode, price_basis, lowest_cny, analytics_json
+                ) VALUES ('r-n14', 'tk-n14', '2026-12-26T00:00:00+00:00', '2026-12-26 08:00', 'ck-n14',
+                    'SUCCESS', 'FOUND', 'ITINERARY_TOP10', 'TICKET_TOTAL', '2500', '{}')"""
+            )
+            conn.commit()
+            other_html = shared_exp / "TYO_SIN_机票比价看板_20260101_0001.html"
+            other_html.write_text("<html>other</html>", encoding="utf-8")
+            old_same = shared_exp / "PVG_MAD_机票比价看板_20260101_0001.html"
+            old_same.write_text("<html>old</html>", encoding="utf-8")
+            t_old = time.time() - 500
+            os.utime(other_html, (t_old - 100, t_old - 100))
+            os.utime(old_same, (t_old, t_old))
+            res_h = html_exporter.export_interactive_html(
+                conn, task_key="tk-n14", route_label="PVG_MAD", exports_dir=shared_exp,
+                run_id="r-n14", keep_latest=1, lang="zh",
+            )
+            self.assertEqual(res_h["pruned_old_exports"], [old_same.name])
+            self.assertFalse(old_same.exists())
+            self.assertTrue(other_html.is_file(), "Shared exports/ HTML from another route must NOT be pruned!")
+
+        # 3. MCP path allowlist, SystemExit(0), Content-Length bounds, and response token cap + spill file
+        with tempfile.TemporaryDirectory() as td:
+            outside = Path(td)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS", None)
+                with self.assertRaises(ValueError):
+                    mcp_server._validate_export_path(str(outside / "evil_exports"), is_dir=True)
+                with self.assertRaises(ValueError):
+                    mcp_server._validate_export_path(str(outside / ".." / "escape"), is_dir=True)
+                with self.assertRaises(ValueError):
+                    mcp_server._validate_export_path(str(outside / "bad.txt"), is_dir=False, expected_suffix=".ics")
+            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS": str(outside)}):
+                with self.assertRaises(ValueError):
+                    mcp_server._validate_export_path(str(outside / ".agents" / "out"), is_dir=True)
+                ok_p = mcp_server._validate_export_path(str(outside / "ok_out"), is_dir=True)
+                self.assertEqual(ok_p, (outside / "ok_out").resolve())
+
+            with mock.patch.object(mcp_server, "dispatch_tool_call", side_effect=SystemExit(0)):
+                resp_ok = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "x", "arguments": {}}})
+                self.assertFalse(resp_ok["result"]["isError"])
+            with mock.patch.object(mcp_server, "dispatch_tool_call", side_effect=SystemExit(2)):
+                resp_err = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "x", "arguments": {}}})
+                self.assertTrue(resp_err["result"]["isError"])
+
+            with self.assertRaises(ValueError):
+                mcp_server._read_message(io.BytesIO(b"Content-Length: -5\r\n\r\n{}"))
+            with self.assertRaises(ValueError):
+                mcp_server._read_message(io.BytesIO(b"Content-Length: 99999999\r\n\r\n{}"))
+
+            big_payload = {
+                "itineraries": [{"itinerary_id": f"it-{i:03d}", "note": "X" * 300} for i in range(60)],
+                "raw_search_records": [{"k": i, "v": "Y" * 200} for i in range(60)],
+            }
+            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_DATA_DIR": str(outside / "mon"), "FLIGHT_MONITOR_MCP_MAX_CHARS": "4000", "FLIGHT_MONITOR_MCP_MAX_ROWS": "10"}), \
+                 mock.patch.object(mcp_server, "dispatch_tool_call", return_value=big_payload):
+                resp_cap = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "search_cheap_flights", "arguments": {}}})
+            txt_cap = resp_cap["result"]["content"][0]["text"]
+            self.assertLessEqual(len(txt_cap), 4000)
+            self.assertNotIn("\n  ", txt_cap)
+            cap_obj = json.loads(txt_cap)
+            self.assertTrue(cap_obj["truncated"])
+            full_p = Path(cap_obj["full_result_path"])
+            self.assertTrue(full_p.is_file())
+            self.assertEqual(len(json.loads(full_p.read_text(encoding="utf-8"))["itineraries"]), 60)
+
+        # 4. search_engine._curl_fallback non-zero exit + HTTP 000 raises retryable transport error + byte cap
+        fake_to = subprocess.CompletedProcess(["curl.exe"], 28, stdout=b"\n__FM_STATUS__:000", stderr=b"Operation timed out")
+        with mock.patch.object(search_engine.subprocess, "run", return_value=fake_to):
+            with self.assertRaises(TimeoutError) as ctx_to:
+                search_engine._curl_fallback("https://mcp.kiwi.com", method="POST", headers={}, data=b"{}", timeout=5.0, want_response_headers=False)
+            self.assertTrue(search_engine._is_kiwi_transient_transport_error(ctx_to.exception))
+        fake_rst = subprocess.CompletedProcess(["curl.exe"], 56, stdout=b"\n__FM_STATUS__:000", stderr=b"Recv failure: Connection was reset")
+        with mock.patch.object(search_engine.subprocess, "run", return_value=fake_rst):
+            with self.assertRaises(ConnectionResetError) as ctx_rst:
+                search_engine._curl_fallback("https://mcp.kiwi.com", method="POST", headers={}, data=b"{}", timeout=5.0, want_response_headers=False)
+            self.assertTrue(search_engine._is_kiwi_transient_transport_error(ctx_rst.exception))
+        with self.assertRaises(ValueError):
+            search_engine._read_capped_bytes(io.BytesIO(b"A" * 20), max_bytes=10)
+
+        # 5. fx_engine DOCTYPE/ENTITY guard, size cap, and GB18030 BOC decode
+        with self.assertRaises(ValueError):
+            fx_engine.parse_ecb_xml(b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><root/>', {"USD"})
+        boc_html = "<table><tr><td>美元</td><td>710</td><td>705</td><td>715</td><td>715</td><td>720.50</td><td>2026.12.26 09:00:00</td></tr></table>"
+        boc_gb = boc_html.encode("gb18030")
+        with mock.patch.object(fx_engine, "_http_get", side_effect=[RuntimeError("cfets down"), RuntimeError("ecb down"), boc_gb]):
+            snap_gb, _ = fx_engine.fetch_live_fx(["USD"])
+        self.assertIn("USD", snap_gb)
+        self.assertEqual(snap_gb["USD"].rate_to_cny, "7.205")
+
+        # 6. time_gate DST autumn fallback (fold=0 -> fold=1) + spring-forward gap + ics_exporter unknown TZ warning
+        dst_fall_ok, dst_fall_errs = time_gate.validate_itinerary_windows(
+            [[{
+                "dep_iata": "LHR", "arr_iata": "MAN",
+                "dep_local": "2027-10-31T01:45:00", "arr_local": "2027-10-31T01:30:00",
+                "dep_tz": "Europe/London", "arr_tz": "Europe/London",
+                "operating_flight_no": "BA1382",
+            }]],
+            [{}],
+        )
+        self.assertTrue(dst_fall_ok, f"Autumn DST fallback flight falsely rejected: {dst_fall_errs}")
+        dst_gap_ok, dst_gap_errs = time_gate.validate_itinerary_windows(
+            [[{
+                "dep_iata": "LHR", "arr_iata": "MAN",
+                "dep_local": "2027-03-28T01:30:00", "arr_local": "2027-03-28T02:30:00",
+                "dep_tz": "Europe/London", "arr_tz": "Europe/London",
+                "operating_flight_no": "BA1382",
+            }]],
+            [{}],
+        )
+        self.assertFalse(dst_gap_ok)
+        self.assertTrue(any("DST_NONEXISTENT_DEP_TIME" in e for e in dst_gap_errs), dst_gap_errs)
+
+        ics_warns: list[str] = []
+        ics_dst = ics_exporter.render_itinerary_ics(
+            itinerary_id="dst-ics",
+            legs=[{"segments": [
+                {"dep_iata": "LHR", "arr_iata": "MAN", "dep_local": "2027-10-31T01:45:00", "arr_local": "2027-10-31T01:30:00", "operating_flight_no": "BA1382"},
+                {"dep_iata": "ZZZ", "arr_iata": "LHR", "dep_local": "2027-11-01T10:00:00", "arr_local": "2027-11-01T12:00:00", "operating_flight_no": "XX999"},
+            ]}],
+            tickets=[{"seller": "Test", "currency": "GBP", "price_orig": "99"}],
+            lang="en",
+            warnings_out=ics_warns,
+        )
+        self.assertEqual(ics_dst.count("BEGIN:VEVENT"), 2)
+        self.assertIn("DTSTART:20271031T004500Z", ics_dst)
+        self.assertIn("DTEND:20271031T013000Z", ics_dst)
+        self.assertTrue(any("UNKNOWN_AIRPORT_TZ:ZZZ" in w for w in ics_warns), ics_warns)
+        self.assertIn("Timezone Warning", ics_dst)
+
+        # 7. Windows GBK stdout safety without -X utf8
+        gbk_env = dict(os.environ, PYTHONIOENCODING="gbk")
+        gbk_probe = (
+            f"import sys; sys.path.insert(0, {str(SCRIPTS_DIR)!r}); import flight_cli\n"
+            "flight_cli._configure_utf8_stdio()\n"
+            "print('✈️ PVG→MAD ⇄ BCN ⚠')\n"
+        )
+        p_gbk = subprocess.run([sys.executable, "-B", "-c", gbk_probe], capture_output=True, env=gbk_env)
+        self.assertEqual(p_gbk.returncode, 0, p_gbk.stderr.decode("utf-8", errors="replace"))
+
+        # 8. excel_exporter._sanitize_cell hardened DDE / quote / leading-tab guard
+        for bad_c in ("+'cmd'|'/C calc'!A0", '+"cmd"', "\t=1+1", "\r+10", "+$A$1", "+(1+1)", "-'cmd'"):
+            self.assertTrue(str(excel_exporter._sanitize_cell(bad_c)).startswith("'"), f"Not neutralized: {bad_c!r}")
+        for ok_c in ("-10.5%", "+¥450", "+$120.50", "-", "+1d"):
+            self.assertEqual(excel_exporter._sanitize_cell(ok_c), ok_c)
+
+        # 9. ledger_db busy_timeout + WAL + Google_Flights vs Google Flights L1 normalization
+        with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "wal.db")) as conn:
+            self.assertGreaterEqual(int(conn.execute("PRAGMA busy_timeout").fetchone()[0]), 5000)
+            self.assertEqual(str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
+            ledger_db.record_run_atomic(
+                conn,
+                run_id="run-l1-norm",
+                task_key="tk-l1",
+                is_manual=True,
+                run_utc="2026-12-26T00:00:00+00:00",
+                beijing_time="2026-12-26 08:00",
+                days_remaining=30,
+                conditions_key="ck-l1",
+                price_basis="TICKET_TOTAL",
+                rank_mode="ITINERARY_TOP10",
+                ranked=[],
+                evaluated=[],
+                coverage_records=[
+                    {"unit_key": "gf1", "source": "Google Flights", "purchase_structure": "SINGLE", "dep_iata": "PVG", "dest_scope": "MAD", "date_cond": "2027-02-05", "planned": 1, "attempted": 1, "status": "PRICED"},
+                    {"unit_key": "tr1", "source": "Trip.com", "purchase_structure": "SINGLE", "dep_iata": "PVG", "dest_scope": "MAD", "date_cond": "2027-02-05", "planned": 1, "attempted": 1, "status": "PRICED"},
+                ],
+                extra_unranked_flights=[],
+                analytics={},
+                l1_sources=["Google_Flights", "Trip.com"],
+            )
+            rs_l1 = conn.execute("SELECT dual_intersection FROM run_summary WHERE run_id = 'run-l1-norm'").fetchone()
+            self.assertEqual(int(rs_l1["dual_intersection"]), 1)
 
 
 if __name__ == "__main__":

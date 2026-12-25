@@ -207,6 +207,10 @@ def _collect_edition_files(src_root: Path, cn_spec_name: str) -> list[tuple[str,
 
     skill_dir = src_root / ".agents" / "skills" / "flight-monitor"
     items.append((".agents/skills/flight-monitor/SKILL.md", skill_dir / "SKILL.md"))
+    refs_dir = skill_dir / "references"
+    if refs_dir.is_dir():
+        for rf in sorted(refs_dir.glob("*.md")):
+            items.append((f".agents/skills/flight-monitor/references/{rf.name}", rf))
     for af in sorted((skill_dir / "assets").iterdir()):
         if af.is_file():
             items.append((f".agents/skills/flight-monitor/assets/{af.name}", af))

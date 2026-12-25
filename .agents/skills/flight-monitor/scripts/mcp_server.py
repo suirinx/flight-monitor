@@ -7,10 +7,13 @@ Works out of the box with Antigravity or any standard MCP-compatible AI agent/ho
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
+import uuid
 
 SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
@@ -18,6 +21,198 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 SERVER_INFO = {"name": "flight-monitor", "version": "1.1.0"}
 PROTOCOL_VERSION = "2025-06-18"
+MAX_RPC_CONTENT_LENGTH = 10 * 1024 * 1024  # 10 MiB safety cap on JSON-RPC Content-Length
+DEFAULT_MCP_MAX_ROWS = 20
+DEFAULT_MCP_MAX_CHARS = 10000
+_FORBIDDEN_EXPORT_SEGMENTS = frozenset({".git", ".agents"})
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    return path.is_symlink() or bool(hasattr(path, "is_junction") and path.is_junction())
+
+
+def _allowed_export_roots() -> list[Path]:
+    """Return allowed output directories for MCP exports (exports/, MONITORS_DIR/FLIGHT_MONITOR_DATA_DIR, or opt-in env allowlist)."""
+    roots: list[Path] = []
+    try:
+        import flight_cli
+
+        proj_root = Path(flight_cli.PROJECT_ROOT).resolve()
+        roots.append((proj_root / "exports").resolve())
+        if hasattr(flight_cli, "MONITORS_DIR"):
+            roots.append(Path(flight_cli.MONITORS_DIR).resolve())
+    except Exception:
+        roots.append((SCRIPTS_DIR.parents[3] / "exports").resolve())
+
+    env_data = os.environ.get("FLIGHT_MONITOR_DATA_DIR", "").strip()
+    if env_data:
+        roots.append(Path(env_data).resolve())
+
+    extra_env = os.environ.get("FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS", "").strip()
+    if extra_env:
+        for tok in extra_env.split(os.pathsep):
+            t = tok.strip()
+            if t:
+                roots.append(Path(t).resolve())
+
+    dedup: list[Path] = []
+    seen: set[Path] = set()
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            dedup.append(r)
+    return dedup
+
+
+def _validate_export_path(
+    raw_path: Any,
+    *,
+    is_dir: bool,
+    expected_suffix: str | None = None,
+) -> Path:
+    """Validate MCP export target path against allowlist, traversal, symlinks/junctions, and protected dirs."""
+    raw_s = str(raw_path or "").strip()
+    if not raw_s or "\x00" in raw_s:
+        raise ValueError("Invalid export path: empty or contains NUL byte")
+    p_raw = Path(raw_s)
+    if ".." in p_raw.parts:
+        raise ValueError(f"Export path must not contain '..' traversal segments: {raw_s!r}")
+
+    allowed_roots = _allowed_export_roots()
+
+    def _within_allowed(cand: Path) -> bool:
+        return any(cand == root or cand.is_relative_to(root) for root in allowed_roots)
+
+    # Reject symlinks/junctions along any existing ancestor or leaf that escape the allowlist
+    check_nodes = [p_raw, *list(p_raw.parents)]
+    for node in check_nodes:
+        try:
+            if _is_link_or_junction(node):
+                if not _within_allowed(node.resolve()):
+                    raise ValueError(f"Export path traverses symlink/junction outside allowed roots: {raw_s!r}")
+        except OSError:
+            continue
+
+    resolved = p_raw.resolve()
+    if any(part.lower() in _FORBIDDEN_EXPORT_SEGMENTS for part in resolved.parts):
+        raise ValueError(f"Export path targets protected repository directory: {raw_s!r}")
+    if not _within_allowed(resolved):
+        raise ValueError(
+            f"Export path outside allowed directories: {raw_s!r} "
+            "(allowed: exports/, FLIGHT_MONITOR_DATA_DIR, or FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS)"
+        )
+    if expected_suffix and resolved.suffix.lower() != expected_suffix.lower():
+        raise ValueError(f"Export path must end with {expected_suffix!r}: {raw_s!r}")
+    if not is_dir and resolved.exists() and resolved.is_dir():
+        raise ValueError(f"Expected file path but got directory: {raw_s!r}")
+    return resolved
+
+
+def _mcp_cache_dir() -> Path:
+    roots = _allowed_export_roots()
+    env_data = os.environ.get("FLIGHT_MONITOR_DATA_DIR", "").strip()
+    base = Path(env_data).resolve() if env_data else roots[0]
+    cache_dir = base / "_mcp_cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    return cache_dir
+
+
+def _cap_mcp_result(tool_name: str, result: Any) -> Any:
+    """Enforce MCP response row & character token budgets; spill full untruncated payload to local _mcp_cache when trimmed."""
+    if not isinstance(result, dict):
+        return result
+    try:
+        max_rows = max(1, int(os.environ.get("FLIGHT_MONITOR_MCP_MAX_ROWS", str(DEFAULT_MCP_MAX_ROWS))))
+    except ValueError:
+        max_rows = DEFAULT_MCP_MAX_ROWS
+    try:
+        max_chars = max(512, int(os.environ.get("FLIGHT_MONITOR_MCP_MAX_CHARS", str(DEFAULT_MCP_MAX_CHARS))))
+    except ValueError:
+        max_chars = DEFAULT_MCP_MAX_CHARS
+
+    raw_text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    list_keys = (
+        "itineraries",
+        "raw_search_records",
+        "outbound_oneways",
+        "inbound_oneways",
+        "calendar",
+        "points",
+        "coverage",
+    )
+    has_oversized_list = any(isinstance(result.get(k), list) and len(result[k]) > max_rows for k in list_keys)
+    if len(raw_text) <= max_chars and not has_oversized_list:
+        return result
+
+    ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    safe_tool = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(tool_name)) or "tool"
+    cache_path = _mcp_cache_dir() / f"{safe_tool}_{ts_tag}_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
+    cache_path.write_text(raw_text, encoding="utf-8")
+
+    trimmed: dict[str, Any] = dict(result)
+    summary_counts: dict[str, int] = {}
+    for k in list_keys:
+        val = trimmed.get(k)
+        if isinstance(val, list):
+            summary_counts[f"{k}_total"] = len(val)
+            cap_k = min(5, max_rows) if k == "raw_search_records" else max_rows
+            if len(val) > cap_k:
+                trimmed[k] = val[:cap_k]
+
+    trimmed["truncated"] = True
+    trimmed["full_result_path"] = str(cache_path)
+    trimmed["summary_counts"] = summary_counts
+    trimmed["truncation_note"] = (
+        f"MCP response capped to <= {max_rows} rows / <= {max_chars} chars; full untruncated JSON saved at full_result_path."
+    )
+
+    def _encoded_len(obj: dict[str, Any]) -> int:
+        return len(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+    if _encoded_len(trimmed) <= max_chars:
+        return trimmed
+
+    # Progressive compaction until strictly <= max_chars
+    for drop_k in ("raw_search_records", "outbound_oneways", "inbound_oneways", "coverage"):
+        if drop_k in trimmed:
+            trimmed.pop(drop_k, None)
+            if _encoded_len(trimmed) <= max_chars:
+                return trimmed
+
+    for row_cap in (10, 5, 3, 1, 0):
+        for k in ("itineraries", "calendar", "points"):
+            if isinstance(trimmed.get(k), list) and len(trimmed[k]) > row_cap:
+                trimmed[k] = trimmed[k][:row_cap]
+        if _encoded_len(trimmed) <= max_chars:
+            return trimmed
+
+    if isinstance(trimmed.get("browser_verification_plan"), dict):
+        bvp = trimmed["browser_verification_plan"]
+        trimmed["browser_verification_plan"] = {
+            "summary": "Omitted verbose verification plan due to MCP response cap; read full_result_path.",
+            "cross_verify_targets_count": len(bvp.get("cross_verify_targets") or []),
+            "google_flights_batches_count": len(bvp.get("google_flights_batches") or []),
+        }
+        if _encoded_len(trimmed) <= max_chars:
+            return trimmed
+
+    # Final fallback: trim longest string values or collapse to compact summary
+    for str_k in sorted((k for k, v in trimmed.items() if isinstance(v, str) and k not in ("full_result_path", "truncation_note")), key=lambda k: len(trimmed[k]), reverse=True):
+        overflow = _encoded_len(trimmed) - max_chars
+        if overflow <= 0:
+            break
+        keep_n = max(64, len(trimmed[str_k]) - overflow - 32)
+        if keep_n < len(trimmed[str_k]):
+            trimmed[str_k] = trimmed[str_k][:keep_n] + "... [truncated; see full_result_path]"
+
+    if _encoded_len(trimmed) > max_chars:
+        return {
+            "truncated": True,
+            "full_result_path": str(cache_path),
+            "summary_counts": summary_counts,
+            "truncation_note": f"Full output ({len(raw_text)} chars) saved at full_result_path.",
+        }
+    return trimmed
 
 TOOLS_SPEC: list[dict[str, Any]] = [
     {
@@ -408,7 +603,11 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 fx_snap=fx_snap,
             )
             excel_res = None
-            export_dir = Path(str(args["export_excel_dir"])).resolve() if args.get("export_excel_dir") else None
+            export_dir = (
+                _validate_export_path(args["export_excel_dir"], is_dir=True)
+                if args.get("export_excel_dir")
+                else None
+            )
             if export_dir is not None:
                 from excel_exporter import export_and_verify_excel
 
@@ -418,7 +617,11 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                     display_currency=display_currency,
                 )
             html_res = None
-            html_dir = Path(str(args["export_html_dir"])).resolve() if args.get("export_html_dir") else None
+            html_dir = (
+                _validate_export_path(args["export_html_dir"], is_dir=True)
+                if args.get("export_html_dir")
+                else None
+            )
             if html_dir is not None:
                 from html_exporter import export_interactive_html
 
@@ -432,7 +635,11 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                     config=cfg,
                 )
             ics_res = None
-            ics_dir = Path(str(args["export_ics_dir"])).resolve() if args.get("export_ics_dir") else None
+            ics_dir = (
+                _validate_export_path(args["export_ics_dir"], is_dir=True)
+                if args.get("export_ics_dir")
+                else None
+            )
             if ics_dir is not None and ranked:
                 from ics_exporter import export_itinerary_ics_from_ledger, sanitize_filename_token
 
@@ -496,7 +703,8 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             if it_id:
                 argv.append(f"--itinerary-id={it_id}")
             if args.get("out_path"):
-                argv.append(f"--output={args['out_path']}")
+                safe_ics_out = _validate_export_path(args["out_path"], is_dir=False, expected_suffix=".ics")
+                argv.append(f"--output={safe_ics_out}")
         elif action == "watch_upstream":
             argv = ["watch-upstream"]
             if args.get("check_github"):
@@ -540,21 +748,39 @@ def handle_rpc_message(msg: dict[str, Any]) -> dict[str, Any] | None:
         tname = str(params.get("name") or "")
         targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
         try:
-            result = dispatch_tool_call(tname, targs)
+            result = _cap_mcp_result(tname, dispatch_tool_call(tname, targs))
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, indent=2)}],
+                    "content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, separators=(",", ":"))}],
                     "isError": False,
                 },
             }
-        except (Exception, SystemExit) as exc:
+        except SystemExit as exc:
+            if exc.code in (None, 0):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps({"status": "ok"}, ensure_ascii=False, separators=(",", ":"))}],
+                        "isError": False,
+                    },
+                }
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False)}],
+                    "content": [{"type": "text", "text": json.dumps({"error": f"Command exited with code {exc.code}"}, ensure_ascii=False, separators=(",", ":"))}],
+                    "isError": True,
+                },
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps({"error": str(exc)}, ensure_ascii=False, separators=(",", ":"))}],
                     "isError": True,
                 },
             }
@@ -594,6 +820,8 @@ def _read_message(stream: Any) -> tuple[dict[str, Any] | None, bool]:
         if "content-length" not in headers:
             raise ValueError("Missing Content-Length header in framed JSON-RPC message")
         length = int(headers["content-length"])
+        if length < 0 or length > MAX_RPC_CONTENT_LENGTH:
+            raise ValueError(f"Invalid Content-Length {length} (must be 0..{MAX_RPC_CONTENT_LENGTH})")
         body = stream.read(length)
         raw = body.decode("utf-8", errors="replace") if isinstance(body, bytes) else str(body)
         return json.loads(raw), True

@@ -199,6 +199,10 @@ def parse_ecb_xml(
     """Parse ECB daily XML and cross-convert via same-date EUR->CNY rate."""
     import xml.etree.ElementTree as ET
 
+    head_upper = xml_bytes[:4096].upper()
+    if b"<!DOCTYPE" in head_upper or b"<!ENTITY" in head_upper:
+        raise ValueError("Refusing XML payload containing DOCTYPE/ENTITY declaration")
+
     now_iso = fetched_at_utc or _utc_now_iso()
     root = ET.fromstring(xml_bytes)
 
@@ -310,6 +314,9 @@ def parse_boc_html(
     return result
 
 
+MAX_FX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB cap for official FX endpoints
+
+
 def _http_get(url: str, timeout: int = 10) -> bytes:
     import ssl
     import urllib.error
@@ -324,7 +331,10 @@ def _http_get(url: str, timeout: int = 10) -> bytes:
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.read()
+            raw = resp.read(MAX_FX_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_FX_RESPONSE_BYTES:
+                raise ValueError(f"FX response exceeded safety cap ({MAX_FX_RESPONSE_BYTES} bytes)")
+            return raw
     except (urllib.error.URLError, ssl.SSLError) as exc:
         # On Windows, Python's bundled OpenSSL may fail AIA intermediate cert fetching
         # for endpoints like ecb.europa.eu; fall back to native curl (Schannel TLS verified).
@@ -344,6 +354,8 @@ def _http_get(url: str, timeout: int = 10) -> bytes:
                 timeout=timeout + 5,
             )
             if proc.returncode == 0 and proc.stdout:
+                if len(proc.stdout) > MAX_FX_RESPONSE_BYTES:
+                    raise ValueError(f"FX response exceeded safety cap ({MAX_FX_RESPONSE_BYTES} bytes)")
                 return proc.stdout
         raise
 
@@ -397,7 +409,15 @@ def fetch_live_fx(
             raw = _http_get(BOC_WHPJ_URL)
             if evidence_dir is not None:
                 (evidence_dir / "boc_whpj.html").write_bytes(raw)
-            html_text = raw.decode("utf-8", errors="replace")
+            try:
+                html_text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                html_text = raw.decode("gb18030", errors="replace")
+            else:
+                if not any(k in html_text for k in ("美元", "欧元", "港币")):
+                    alt_text = raw.decode("gb18030", errors="replace")
+                    if any(k in alt_text for k in ("美元", "欧元", "港币")):
+                        html_text = alt_text
             parsed = parse_boc_html(html_text, missing, fetched_at_utc=now_iso, fallback_reason=reason)
             snapshot.update(parsed)
         except Exception as exc:

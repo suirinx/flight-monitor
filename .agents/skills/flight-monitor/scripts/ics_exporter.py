@@ -9,7 +9,7 @@ import sqlite3
 from typing import Any
 
 from ranking_engine import describe_itinerary_structure, localize_structure_text, localize_visa_note
-from time_gate import airport_tz, parse_dt_to_utc
+from time_gate import airport_tz, parse_dt_to_utc, resolve_dt_candidates_utc
 from travel_bridge import sanitize_text
 
 
@@ -68,6 +68,7 @@ def render_itinerary_ics(
     visa_note: str = "",
     lang: str = "zh",
     now_utc: datetime | None = None,
+    warnings_out: list[str] | None = None,
 ) -> str:
     """Render one flight itinerary into a clean RFC 5545 .ics calendar string (zero PII/PNR)."""
     is_en = str(lang or "zh").strip().lower() == "en"
@@ -95,15 +96,37 @@ def render_itinerary_ics(
         arr_local = str(sg.get("arr_local") or "").strip()
         if not dep_i or not arr_i or not dep_local or not arr_local:
             continue
-        dep_tz = sg.get("dep_tz") or airport_tz(dep_i) or "UTC"
-        arr_tz = sg.get("arr_tz") or airport_tz(arr_i) or "UTC"
+        dep_tz_resolved = sg.get("dep_tz") or airport_tz(dep_i)
+        arr_tz_resolved = sg.get("arr_tz") or airport_tz(arr_i)
+        tz_warns: list[str] = []
+        if not dep_tz_resolved:
+            dep_tz = "UTC"
+            tz_warns.append(f"UNKNOWN_AIRPORT_TZ:{dep_i} ({fno} dep fell back to UTC)")
+        else:
+            dep_tz = str(dep_tz_resolved)
+        if not arr_tz_resolved:
+            arr_tz = "UTC"
+            tz_warns.append(f"UNKNOWN_AIRPORT_TZ:{arr_i} ({fno} arr fell back to UTC)")
+        else:
+            arr_tz = str(arr_tz_resolved)
+        if tz_warns and warnings_out is not None:
+            warnings_out.extend(tz_warns)
         try:
-            dt_start = parse_dt_to_utc(dep_local, dep_tz)
-            dt_end = parse_dt_to_utc(arr_local, arr_tz)
+            dep_cands, _ = resolve_dt_candidates_utc(dep_local, dep_tz)
+            arr_cands, _ = resolve_dt_candidates_utc(arr_local, arr_tz)
         except Exception:
             continue
-        if dt_end <= dt_start:
+        chosen_pair: tuple[datetime, datetime] | None = None
+        for d_c in dep_cands:
+            for a_c in arr_cands:
+                if a_c > d_c:
+                    chosen_pair = (d_c, a_c)
+                    break
+            if chosen_pair is not None:
+                break
+        if chosen_pair is None:
             continue
+        dt_start, dt_end = chosen_pair
 
         dir_lbl = _st(str(sg.get("leg_direction") or ""))
         dur_txt = _st(str(sg.get("flight_duration_text") or ""))
@@ -134,6 +157,12 @@ def render_itinerary_ics(
             desc_parts.append(f"Baggage: {bag}" if is_en else f"行李额：{bag}")
         if visa_clean:
             desc_parts.append(f"Visa: {visa_clean}" if is_en else f"签证提示：{visa_clean}")
+        if tz_warns:
+            desc_parts.append(
+                f"Timezone Warning: {'; '.join(tz_warns)} — verify local departure/arrival time with airline"
+                if is_en
+                else f"时区告警：{'; '.join(tz_warns)}（未知机场时区已回退 UTC，请以航司当地时刻为准）"
+            )
         if burl:
             desc_parts.append(f"Booking URL: {burl}" if is_en else f"购票链接：{burl}")
 
@@ -225,6 +254,7 @@ def export_itinerary_ics_from_ledger(
         legs = list(raw_obj.get("legs") or [])
         tks = list(raw_obj.get("tickets") or [])
     visa_note = str((row["visa_note"] if "visa_note" in row_keys else "") or "")
+    ics_warnings: list[str] = []
     ics_text = render_itinerary_ics(
         itinerary_id=iid,
         legs=legs,
@@ -232,6 +262,7 @@ def export_itinerary_ics_from_ledger(
         route_label=route_label,
         visa_note=visa_note,
         lang=lang,
+        warnings_out=ics_warnings,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(ics_text, encoding="utf-8", newline="")
@@ -242,5 +273,6 @@ def export_itinerary_ics_from_ledger(
         "run_id": rid,
         "itinerary_id": iid,
         "events_count": emitted_events,
+        "warnings": ics_warnings,
         "lang": "en" if str(lang or "zh").strip().lower() == "en" else "zh",
     }

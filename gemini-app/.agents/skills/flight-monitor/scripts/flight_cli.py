@@ -3136,6 +3136,7 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
         fmt=str(args.fmt or "webp"),
         in_place=bool(getattr(args, "in_place", False)),
         keep_latest=getattr(args, "keep_latest", None),
+        owner_prefix=getattr(args, "owner_prefix", None),
     )
     print(json.dumps(res, ensure_ascii=False, indent=2))
     return 0
@@ -4099,7 +4100,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ce.add_argument("--max-width", type=int, default=1440, help="Maximum pixel width (default: 1440; never upscales)")
     p_ce.add_argument("--quality", type=int, default=78, help="Compression quality 1-100 (default: 78)")
     p_ce.add_argument("--format", dest="fmt", choices=["webp", "jpg"], default="webp", help="Output format: webp (default) or jpg")
-    p_ce.add_argument("--keep-latest", type=int, default=None, help="Keep only the N newest run subdirectories/files under target directory")
+    p_ce.add_argument("--keep-latest", type=int, default=None, help="Keep only the N newest owned evidence run subdirectories/files under target directory")
+    p_ce.add_argument("--owner-prefix", default=None, help="Optional filename/dirname prefix restricting --keep-latest pruning strictly to one workflow/task")
     p_ce.add_argument("--in-place", action="store_true", help="Delete original only after verified non-empty smaller output is written")
     p_ce.set_defaults(func=cmd_compress_evidence)
 
@@ -4132,7 +4134,22 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _configure_utf8_stdio() -> None:
+    """Prevent Windows legacy GBK/cp936 consoles from crashing on Unicode symbols (✈️, →, ⇄, ⚠)."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is None or not hasattr(stream, "reconfigure"):
+            continue
+        try:
+            enc = (getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+            if enc != "utf-8":
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(argv)
     return int(args.func(args))
