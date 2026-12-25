@@ -541,7 +541,11 @@ def _curl_fallback(
     cmd = ["curl.exe", "-sS"]
     if follow_redirects:
         cmd.append("-L")
-    cmd += ["--max-time", str(max(3, int(timeout))), "-w", "\n__FM_STATUS__:%{http_code}"]
+    cmd += [
+        "--max-time", str(max(3, int(timeout))),
+        "--max-filesize", str(MAX_HTTP_RESPONSE_BYTES),
+        "-w", "\n__FM_STATUS__:%{http_code}",
+    ]
     if want_response_headers:
         cmd.append("-i")
     if method.upper() != "GET":
@@ -564,6 +568,8 @@ def _curl_fallback(
     elif proc.returncode == 0:
         status = 200
 
+    if proc.returncode == 63:
+        raise ValueError(f"HTTP response exceeded safety cap ({MAX_HTTP_RESPONSE_BYTES} bytes)")
     if proc.returncode != 0 or status == 0:
         err_msg = proc.stderr.decode("utf-8", errors="replace").strip() or f"curl exited {proc.returncode} (http_status={status})"
         if proc.returncode == 28 or "timed out" in err_msg.lower():

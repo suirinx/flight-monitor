@@ -199,8 +199,9 @@ def parse_ecb_xml(
     """Parse ECB daily XML and cross-convert via same-date EUR->CNY rate."""
     import xml.etree.ElementTree as ET
 
-    head_upper = xml_bytes[:4096].upper()
-    if b"<!DOCTYPE" in head_upper or b"<!ENTITY" in head_upper:
+    if len(xml_bytes) > MAX_FX_RESPONSE_BYTES:
+        raise ValueError(f"FX XML payload exceeded safety cap ({MAX_FX_RESPONSE_BYTES} bytes)")
+    if re.search(rb"<!(?:DOCTYPE|ENTITY)\b", xml_bytes, re.I):
         raise ValueError("Refusing XML payload containing DOCTYPE/ENTITY declaration")
 
     now_iso = fetched_at_utc or _utc_now_iso()
@@ -349,10 +350,18 @@ def _http_get(url: str, timeout: int = 10) -> bytes:
         )
         if curl_bin and is_tls_err:
             proc = subprocess.run(
-                [curl_bin, "-sSfL", "--max-time", str(timeout), "-A", "FlightMonitor/1.0", url],
+                [
+                    curl_bin, "-sSfL",
+                    "--max-time", str(timeout),
+                    "--max-filesize", str(MAX_FX_RESPONSE_BYTES),
+                    "-A", "FlightMonitor/1.0",
+                    url,
+                ],
                 capture_output=True,
                 timeout=timeout + 5,
             )
+            if proc.returncode == 63:
+                raise ValueError(f"FX response exceeded safety cap ({MAX_FX_RESPONSE_BYTES} bytes)")
             if proc.returncode == 0 and proc.stdout:
                 if len(proc.stdout) > MAX_FX_RESPONSE_BYTES:
                     raise ValueError(f"FX response exceeded safety cap ({MAX_FX_RESPONSE_BYTES} bytes)")

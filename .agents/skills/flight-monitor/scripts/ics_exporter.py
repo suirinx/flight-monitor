@@ -3,13 +3,14 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 from typing import Any
 
 from ranking_engine import describe_itinerary_structure, localize_structure_text, localize_visa_note
-from time_gate import airport_tz, parse_dt_to_utc, resolve_dt_candidates_utc
+from time_gate import airport_tz, parse_dt_to_utc, resolve_segment_utc_times
 from travel_bridge import sanitize_text
 
 
@@ -88,6 +89,7 @@ def render_itinerary_ics(
     ]
 
     segs_enriched = desc.get("segments_enriched") or []
+    prev_arr_utc: datetime | None = None
     for idx, sg in enumerate(segs_enriched, start=1):
         dep_i = str(sg.get("dep_iata") or "").strip().upper()
         arr_i = str(sg.get("arr_iata") or "").strip().upper()
@@ -112,21 +114,14 @@ def render_itinerary_ics(
         if tz_warns and warnings_out is not None:
             warnings_out.extend(tz_warns)
         try:
-            dep_cands, _ = resolve_dt_candidates_utc(dep_local, dep_tz)
-            arr_cands, _ = resolve_dt_candidates_utc(arr_local, arr_tz)
+            dt_start, dt_end, _, _ = resolve_segment_utc_times(
+                dep_local, dep_tz, arr_local, arr_tz, prev_arr_utc=prev_arr_utc
+            )
         except Exception:
             continue
-        chosen_pair: tuple[datetime, datetime] | None = None
-        for d_c in dep_cands:
-            for a_c in arr_cands:
-                if a_c > d_c:
-                    chosen_pair = (d_c, a_c)
-                    break
-            if chosen_pair is not None:
-                break
-        if chosen_pair is None:
+        if dt_end <= dt_start:
             continue
-        dt_start, dt_end = chosen_pair
+        prev_arr_utc = dt_end
 
         dir_lbl = _st(str(sg.get("leg_direction") or ""))
         dur_txt = _st(str(sg.get("flight_duration_text") or ""))
@@ -264,8 +259,19 @@ def export_itinerary_ics_from_ledger(
         lang=lang,
         warnings_out=ics_warnings,
     )
+    if output_path.is_symlink() or (hasattr(output_path, "is_junction") and output_path.is_junction()):
+        raise ValueError(f"Refusing to write ICS through symlink/junction: {output_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(ics_text, encoding="utf-8", newline="")
+    tmp_path = output_path.with_name(f".{output_path.name}.fm_tmp_{os.getpid()}")
+    try:
+        tmp_path.write_text(ics_text, encoding="utf-8", newline="")
+        os.replace(tmp_path, output_path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
     emitted_events = ics_text.count("BEGIN:VEVENT")
     return {
         "ics_path": str(output_path),

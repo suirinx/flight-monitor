@@ -133,6 +133,40 @@ def resolve_dt_candidates_utc(dt_str: str, tz_name: str | None = None) -> tuple[
     return cands, False
 
 
+def resolve_segment_utc_times(
+    dep_local: str,
+    dep_tz: str | None,
+    arr_local: str,
+    arr_tz: str | None,
+    *,
+    prev_arr_utc: datetime | None = None,
+) -> tuple[datetime, datetime, bool, bool]:
+    """Resolve (dep_utc, arr_utc, dep_gap, arr_gap) consistently across validation and ICS export.
+
+    Prefers the earliest valid autumn-DST fold pair satisfying arr_utc > dep_utc and (prev_arr_utc is None or dep_utc > prev_arr_utc).
+    """
+    dep_cands, dep_gap = resolve_dt_candidates_utc(dep_local, dep_tz)
+    arr_cands, arr_gap = resolve_dt_candidates_utc(arr_local, arr_tz)
+    chosen_pair: tuple[datetime, datetime] | None = None
+    for d_c in dep_cands:
+        for a_c in arr_cands:
+            if a_c > d_c and (prev_arr_utc is None or d_c > prev_arr_utc):
+                chosen_pair = (d_c, a_c)
+                break
+        if chosen_pair is not None:
+            break
+    if chosen_pair is None:
+        for d_c in dep_cands:
+            for a_c in arr_cands:
+                if a_c > d_c:
+                    chosen_pair = (d_c, a_c)
+                    break
+            if chosen_pair is not None:
+                break
+    dep_utc, arr_utc = chosen_pair if chosen_pair is not None else (dep_cands[0], arr_cands[0])
+    return dep_utc, arr_utc, dep_gap, arr_gap
+
+
 def check_time_window(
     dt_utc: datetime,
     window: dict[str, Any],
@@ -263,29 +297,13 @@ def validate_itinerary_windows(
                 errors.append(f"UNKNOWN_OR_INVALID_ARR_TIME_LEG{idx}_SEG{s_idx}:{arr_iata}")
                 leg_parse_failed = True
                 continue
+            dep_utc, arr_utc, dep_gap, arr_gap = resolve_segment_utc_times(
+                str(seg["dep_local"]), dep_tz, str(seg["arr_local"]), arr_tz, prev_arr_utc=prev_arr_utc
+            )
             if dep_gap:
                 errors.append(f"DST_NONEXISTENT_DEP_TIME_LEG{idx}_SEG{s_idx}:{dep_iata}")
             if arr_gap:
                 errors.append(f"DST_NONEXISTENT_ARR_TIME_LEG{idx}_SEG{s_idx}:{arr_iata}")
-
-            # Resolve autumn DST repeated-hour ambiguity (fold=0/1) cleanly before rejecting segment duration/order
-            chosen_pair: tuple[datetime, datetime] | None = None
-            for d_c in dep_cands:
-                for a_c in arr_cands:
-                    if a_c > d_c and (prev_arr_utc is None or d_c > prev_arr_utc):
-                        chosen_pair = (d_c, a_c)
-                        break
-                if chosen_pair is not None:
-                    break
-            if chosen_pair is None:
-                for d_c in dep_cands:
-                    for a_c in arr_cands:
-                        if a_c > d_c:
-                            chosen_pair = (d_c, a_c)
-                            break
-                    if chosen_pair is not None:
-                        break
-            dep_utc, arr_utc = chosen_pair if chosen_pair is not None else (dep_cands[0], arr_cands[0])
             if arr_utc <= dep_utc:
                 errors.append(f"INVALID_SEGMENT_DURATION_LEG{idx}_SEG{s_idx}")
             if prev_arr_utc is not None and dep_utc <= prev_arr_utc:

@@ -19,10 +19,51 @@ _UNSAFE_PRUNE_MARKERS: frozenset[str] = frozenset(
     {".git", "pyproject.toml", "package.json", "config.yaml", "ledger.sqlite", "cargo.toml", "go.mod"}
 )
 _OWNED_RUN_DIR_RE = re.compile(
-    r"^(?:(?:evidence|run|cdp|l3|manual)[_-][A-Za-z0-9._-]+|[A-Za-z0-9][A-Za-z0-9._-]*_(?:MANUAL_|MCP_)?\d{8}T\d{4,6}Z)$",
+    r"^(?:(?:run|evidence|cdp|l3)_\d{2,14}(?:_\d{1,6})?|[A-Za-z0-9][A-Za-z0-9._-]*_(?:MANUAL_|MCP_)?\d{8}T\d{4,6}Z)$",
     re.I,
 )
 _OWNED_IMG_FILE_RE = re.compile(r"^(?:\d{2}_|evidence_|l3_|cdp_|manual_)", re.I)
+
+
+def _iter_safe_evidence_images(
+    target: Path,
+    *,
+    skip_dirs: set[Path],
+    owner_prefix: str | None = None,
+    require_owned_subdirs: bool = False,
+) -> list[Path]:
+    """Walk target without following symlinks/junctions and strictly excluding skipped/unowned/VCS dirs."""
+    if _is_link_or_junction(target) or _dir_has_unsafe_markers(target):
+        return []
+    out: list[Path] = []
+    target_res = target.resolve()
+    for dirpath, dirnames, filenames in os.walk(target, topdown=True, followlinks=False):
+        cur = Path(dirpath)
+        is_root = cur.resolve() == target_res
+        kept_dirs: list[str] = []
+        for dn in sorted(dirnames):
+            if dn.startswith("."):
+                continue
+            dp = cur / dn
+            if _is_link_or_junction(dp) or dp in skip_dirs or _dir_has_unsafe_markers(dp):
+                continue
+            if is_root and require_owned_subdirs:
+                ok_d, _ = _check_owned_evidence_dir(dp, owner_prefix=owner_prefix)
+                if not ok_d:
+                    continue
+            kept_dirs.append(dn)
+        dirnames[:] = kept_dirs
+        for fn in sorted(filenames):
+            if fn.startswith("."):
+                continue
+            fp = cur / fn
+            if _is_link_or_junction(fp) or fp.suffix.lower() not in EVIDENCE_IMAGE_EXTS:
+                continue
+            if is_root and owner_prefix and not fn.startswith(owner_prefix):
+                continue
+            if fp.is_file():
+                out.append(fp)
+    return out
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -250,11 +291,15 @@ def compress_evidence_dir(
 
     pruned: list[dict[str, Any]] = []
     skipped_unowned_dirs: list[dict[str, str]] = []
+    skip_dir_paths: set[Path] = set()
+    target_blocked = False
     pruned_bytes = 0
     if target.is_dir() and keep_latest is not None:
         if _is_link_or_junction(target):
+            target_blocked = True
             skipped_unowned_dirs.append({"path": str(target), "reason": "TARGET_SYMLINK_OR_JUNCTION"})
         elif _dir_has_unsafe_markers(target):
+            target_blocked = True
             skipped_unowned_dirs.append({"path": str(target), "reason": "TARGET_CONTAINS_PROJECT_OR_VCS_MARKER"})
         else:
             children = [p for p in target.iterdir() if not p.name.startswith(".")]
@@ -267,6 +312,7 @@ def compress_evidence_dir(
                     if ok_dir:
                         owned_dirs.append(p)
                     else:
+                        skip_dir_paths.add(p)
                         skipped_unowned_dirs.append({"path": str(p), "reason": skip_reason})
 
             child_dirs = sorted(
@@ -339,11 +385,15 @@ def compress_evidence_dir(
         }
 
     if target.is_file():
-        candidates = [target]
+        candidates = [] if _is_link_or_junction(target) else [target]
+    elif target_blocked:
+        candidates = []
     else:
-        candidates = sorted(
-            p for p in target.rglob("*")
-            if p.is_file() and not _is_link_or_junction(p) and not p.name.startswith(".") and p.suffix.lower() in EVIDENCE_IMAGE_EXTS
+        candidates = _iter_safe_evidence_images(
+            target,
+            skip_dirs=skip_dir_paths,
+            owner_prefix=eff_owner_prefix,
+            require_owned_subdirs=(keep_latest is not None or eff_owner_prefix is not None),
         )
 
     items: list[dict[str, Any]] = []

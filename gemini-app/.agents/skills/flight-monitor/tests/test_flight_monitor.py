@@ -9559,6 +9559,162 @@ class TestCLISmoke(unittest.TestCase):
             rs_l1 = conn.execute("SELECT dual_intersection FROM run_summary WHERE run_id = 'run-l1-norm'").fetchone()
             self.assertEqual(int(rs_l1["dual_intersection"]), 1)
 
+        # 11. Astra Final Audit #2 P1+P2 Regressions (all 5 P1s + 2 P2s)
+        # 11a. [P1 #1 & #2] N13: unmarked manual-backup/ must NOT be pruned AND must NOT be walked for --in-place compression
+        with tempfile.TemporaryDirectory() as td:
+            ev_dir = Path(td) / "ev"
+            ev_dir.mkdir()
+            t_base = time.time()
+            for idx in (1, 2):
+                rd = ev_dir / f"run_0{idx}"
+                rd.mkdir()
+                (rd / "shot.txt").write_text("r", encoding="utf-8")
+                os.utime(rd, (t_base - (3 - idx) * 100, t_base - (3 - idx) * 100))
+            mb = ev_dir / "manual-backup"
+            mb.mkdir()
+            import struct, zlib
+            def _mk_png(p: Path) -> None:
+                def _ch(tag: bytes, data: bytes) -> bytes:
+                    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                raw_rows = b"".join(b"\x00" + b"\x80\x40\x20" * 64 for _ in range(64))
+                p.write_bytes(b"\x89PNG\r\n\x1a\n" + _ch(b"IHDR", struct.pack("!IIBBBBB", 64, 64, 8, 2, 0, 0, 0)) + _ch(b"IDAT", zlib.compress(raw_rows)) + _ch(b"IEND", b""))
+            mb_png = mb / "keep_me.png"
+            _mk_png(mb_png)
+            mb_orig_bytes = mb_png.read_bytes()
+            os.utime(mb, (t_base - 9999, t_base - 9999))
+
+            p_mb = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_dir), "--keep-latest", "1", "--in-place"],
+                capture_output=True, text=True, encoding="utf-8", check=True,
+            )
+            r_mb = json.loads(p_mb.stdout)
+            self.assertEqual(r_mb["pruned_count"], 1)
+            self.assertFalse((ev_dir / "run_01").exists())
+            self.assertTrue((ev_dir / "run_02").is_dir())
+            self.assertTrue(mb.is_dir(), "Unmarked manual-backup/ must NEVER be pruned!")
+            self.assertTrue(mb_png.is_file(), "manual-backup/keep_me.png must NEVER be deleted by --in-place!")
+            self.assertEqual(mb_png.read_bytes(), mb_orig_bytes)
+            self.assertEqual(r_mb["files_scanned"], 0)
+            skip_map = {Path(x["path"]).name: x["reason"] for x in r_mb["skipped_unowned_dirs"]}
+            self.assertEqual(skip_map.get("manual-backup"), "UNOWNED_DIRECTORY")
+
+        # 11b. [P1 #3] N14: Two routes sharing first 40 chars (and two tasks sharing short label) NEVER prune each other in HTML or Excel
+        with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "n14_col.db")) as conn:
+            shared = Path(td) / "shared_exports"
+            shared.mkdir()
+            for r_id, t_k in (("r-long-a", "tk-a"), ("r-long-b", "tk-b")):
+                conn.execute(
+                    """INSERT INTO run_summary (
+                        run_id, task_key, run_utc, beijing_time, conditions_key, exec_status, fare_status,
+                        rank_mode, price_basis, lowest_cny, analytics_json
+                    ) VALUES (?, ?, '2026-12-26T00:00:00+00:00', '2026-12-26 08:00', 'ck',
+                        'SUCCESS', 'FOUND', 'ITINERARY_TOP10', 'TICKET_TOTAL', '2500', '{}')""",
+                    (r_id, t_k),
+                )
+            conn.commit()
+            route_long_a = "Shanghai_PVG_to_Europe_Multi_City_Winter_2027_Route_Alpha"
+            route_long_b = "Shanghai_PVG_to_Europe_Multi_City_Winter_2027_Route_Beta"
+            h_a1 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", lang="en")
+            h_b1 = html_exporter.export_interactive_html(conn, task_key="tk-b", route_label=route_long_b, exports_dir=shared, run_id="r-long-b", lang="en")
+            h_a2 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
+            self.assertNotEqual(h_a1["filename"], h_b1["filename"])
+            self.assertFalse(Path(h_a1["html_path"]).exists())
+            self.assertTrue(Path(h_a2["html_path"]).is_file())
+            self.assertTrue(Path(h_b1["html_path"]).is_file(), "Long-route Route B HTML was deleted by Route A keep_latest=1!")
+            h_sa1 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label="PVG_MAD", exports_dir=shared, run_id="r-long-a", lang="en")
+            h_sb1 = html_exporter.export_interactive_html(conn, task_key="tk-b", route_label="PVG_MAD", exports_dir=shared, run_id="r-long-b", lang="en")
+            h_sa2 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label="PVG_MAD", exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
+            self.assertTrue(Path(h_sb1["html_path"]).is_file(), "Distinct task sharing short route_label HTML was deleted!")
+            self.assertTrue(Path(h_sa2["html_path"]).is_file())
+            self.assertFalse(Path(h_sa1["html_path"]).exists())
+            x_a1 = excel_exporter.export_and_verify_excel(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", lang="en")
+            x_b1 = excel_exporter.export_and_verify_excel(conn, task_key="tk-b", route_label=route_long_b, exports_dir=shared, run_id="r-long-b", lang="en")
+            x_a2 = excel_exporter.export_and_verify_excel(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
+            self.assertTrue(x_a2["verified"])
+            self.assertFalse(Path(x_a1["excel_path"]).exists())
+            self.assertTrue(Path(x_b1["excel_path"]).is_file(), "Long-route Route B Excel was deleted by Route A keep_latest=1!")
+
+        # 11c. [P1 #4] MCP ICS symlink target refusal (both _validate_export_path and ics_exporter directly)
+        with tempfile.TemporaryDirectory() as td:
+            root_s = Path(td)
+            allowed_dir = root_s / "allowed"
+            allowed_dir.mkdir()
+            victim = root_s / "outside_victim.txt"
+            victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+            link_ics = allowed_dir / "mcp-query_top1.ics"
+            real_link_created = False
+            try:
+                os.symlink(victim, link_ics)
+                real_link_created = True
+            except OSError:
+                pass
+            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS": str(allowed_dir)}):
+                if real_link_created:
+                    with self.assertRaises(ValueError):
+                        mcp_server._validate_export_path(str(link_ics), is_dir=False, expected_suffix=".ics")
+                    self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+                else:
+                    with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=lambda self_p: self_p.name == link_ics.name):
+                        with self.assertRaises(ValueError):
+                            mcp_server._validate_export_path(str(link_ics), is_dir=False, expected_suffix=".ics")
+            with contextlib.closing(ledger_db.connect_db(root_s / "sym.db")) as conn_s:
+                conn_s.execute(
+                    """INSERT INTO run_summary (run_id,task_key,run_utc,beijing_time,conditions_key,exec_status,fare_status,rank_mode,price_basis,lowest_cny,analytics_json)
+                    VALUES ('rs','tk','2026-12-26T00:00:00+00:00','2026-12-26 08:00','ck','SUCCESS','FOUND','ITINERARY_TOP10','TICKET_TOTAL','100','{}')"""
+                )
+                conn_s.execute(
+                    """INSERT INTO top_history (run_id,rank_mode,rank_num,itinerary_id,flight_set_key,first_dep_iata,purchase_structure,total_cny,executable_known_cny,seller_summary,seller_type_summary,effective_tier,transit_minutes,risk_score,visa_note,direct_airline_note,legs_json,tickets_json)
+                    VALUES ('rs','ITINERARY_TOP10',1,'i1','fk','LHR','SINGLE','100','100','S','OTA','DISCOVERED',60,0,'','',?,?)""",
+                    (json.dumps([{"segments": [{"dep_iata": "LHR", "arr_iata": "MAN", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T11:00:00", "operating_flight_no": "BA1"}]}]), json.dumps([{"seller": "S", "currency": "GBP", "price_orig": "50"}])),
+                )
+                conn_s.commit()
+                if real_link_created:
+                    with self.assertRaises(ValueError):
+                        ics_exporter.export_itinerary_ics_from_ledger(conn_s, task_key="tk", route_label="LHR-MAN", output_path=link_ics, run_id="rs", lang="en")
+                    self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+                else:
+                    with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=lambda self_p: self_p.name == link_ics.name):
+                        with self.assertRaises(ValueError):
+                            ics_exporter.export_itinerary_ics_from_ledger(conn_s, task_key="tk", route_label="LHR-MAN", output_path=link_ics, run_id="rs", lang="en")
+
+        # 11d. [P1 #5] Multi-segment autumn DST fall-back: leg 2 must export 01:10Z (after leg 1 00:20Z arrival), NOT 00:10Z!
+        seg1_fb = {"dep_iata": "EDI", "arr_iata": "LHR", "dep_local": "2027-10-31T00:30:00", "arr_local": "2027-10-31T01:20:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1435"}
+        seg2_fb = {"dep_iata": "LHR", "arr_iata": "MAN", "dep_local": "2027-10-31T01:10:00", "arr_local": "2027-10-31T02:10:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1386"}
+        ok_multi_dst, errs_multi_dst = time_gate.validate_itinerary_windows([[seg1_fb, seg2_fb]], [{}])
+        self.assertTrue(ok_multi_dst, errs_multi_dst)
+        ics_multi_dst = ics_exporter.render_itinerary_ics(
+            itinerary_id="dst-multi",
+            legs=[{"segments": [seg1_fb, seg2_fb]}],
+            tickets=[{"seller": "BA", "currency": "GBP", "price_orig": "120"}],
+            lang="en",
+        )
+        self.assertEqual(ics_multi_dst.count("BEGIN:VEVENT"), 2)
+        self.assertIn("DTEND:20271031T002000Z", ics_multi_dst)
+        self.assertIn("DTSTART:20271031T011000Z", ics_multi_dst)
+        self.assertNotIn("DTSTART:20271031T001000Z", ics_multi_dst)
+
+        # 11e. [P2 #1 & #2] MCP bare-list response cap, full-payload XML DOCTYPE guard (>4 KiB offset), and curl exit 63 size cap
+        with tempfile.TemporaryDirectory() as td:
+            big_list = [{"task_key": f"mon-{i:03d}", "notes": "Z" * 120} for i in range(100)]
+            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_DATA_DIR": str(Path(td) / "mon"), "FLIGHT_MONITOR_MCP_MAX_CHARS": "3000", "FLIGHT_MONITOR_MCP_MAX_ROWS": "15"}), \
+                 mock.patch.object(mcp_server, "dispatch_tool_call", return_value=big_list):
+                resp_l = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "manage_flight_monitor", "arguments": {"action": "status"}}})
+            txt_l = resp_l["result"]["content"][0]["text"]
+            self.assertLessEqual(len(txt_l), 3000)
+            obj_l = json.loads(txt_l)
+            self.assertTrue(obj_l["truncated"])
+            self.assertEqual(obj_l["total_count"], 100)
+            self.assertEqual(len(json.loads(Path(obj_l["full_result_path"]).read_text(encoding="utf-8"))), 100)
+
+        padded_xxe = b"<!-- " + (b"A" * 6000) + b" --><!DOCTYPE x [<!ENTITY e 'v'>]><root/>"
+        with self.assertRaises(ValueError):
+            fx_engine.parse_ecb_xml(padded_xxe, {"USD"})
+        fake_63 = subprocess.CompletedProcess(["curl.exe"], 63, stdout=b"", stderr=b"Maximum file size exceeded")
+        with mock.patch.object(search_engine.subprocess, "run", return_value=fake_63):
+            with self.assertRaises(ValueError) as ctx_63:
+                search_engine._curl_fallback("https://mcp.kiwi.com", method="POST", headers={}, data=b"{}", timeout=5.0, want_response_headers=False)
+            self.assertFalse(search_engine._is_kiwi_transient_transport_error(ctx_63.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

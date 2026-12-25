@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import io
 import json
 import math
@@ -508,24 +509,27 @@ def export_and_verify_excel(
 
     exports_dir.mkdir(parents=True, exist_ok=True)
     ts_bj = (now_utc or datetime.now(timezone.utc)).astimezone(ZoneInfo("Asia/Shanghai"))
+    route_owner_id = hashlib.sha256(f"{task_key}\x00{route_label}".encode("utf-8")).hexdigest()[:16]
     safe_task_fallback = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(task_key)).strip("_") or "flight"
-    safe_route = (
+    raw_safe_route = (
         "".join(ch if ch.isalnum() or ch in ("-", "_", "→", "⇄") else "_" for ch in route_label).strip("_")
         or safe_task_fallback
-    )[:40]
+    )
+    safe_route = f"{raw_safe_route[:31]}_{route_owner_id[:8]}" if len(raw_safe_route) > 40 else raw_safe_route
     file_tag = "Flight_Deals" if is_en else "机票比价"
     filename = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M')}.xlsx"
     out_path = exports_dir / filename
-    if out_path.exists():
+    if out_path.exists() or out_path.is_symlink():
         filename = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M%S')}.xlsx"
         out_path = exports_dir / filename
     suffix = 1
-    while out_path.exists():
+    while out_path.exists() or out_path.is_symlink():
         filename = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M%S')}_{suffix}.xlsx"
         out_path = exports_dir / filename
         suffix += 1
 
     wb = Workbook()
+    wb.properties.keywords = f"fm-route-id:{route_owner_id}"
     wb.remove(wb.active)
     expected_counts: dict[str, int] = {}
 
@@ -1579,6 +1583,8 @@ def export_and_verify_excel(
     )
     expected_counts[_sn("提醒记录")] = len(rm_rows)
 
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to write workbook through symlink: {out_path}")
     try:
         wb.save(out_path)
     finally:
@@ -1613,11 +1619,28 @@ def export_and_verify_excel(
     pruned_files: list[str] = []
     if verified and keep_latest is not None and int(keep_latest) > 0:
         route_prefix = f"{safe_route}_{file_tag}_"
+        ts_suffix_re = re.compile(r"^\d{8}_\d{4}(?:\d{2})?(?:_\d+)?$")
+        owner_kw_re = re.compile(r"fm-route-id:([0-9a-f]+)", re.I)
+
+        def _matches_owned_xlsx(p: Path) -> bool:
+            if not p.is_file() or p.is_symlink() or not p.name.startswith(route_prefix):
+                return False
+            if not ts_suffix_re.fullmatch(p.stem[len(route_prefix):]):
+                return False
+            try:
+                with zipfile.ZipFile(p, "r") as zf:
+                    if "docProps/core.xml" in zf.namelist():
+                        core_txt = zf.read("docProps/core.xml")[:4096].decode("utf-8", errors="ignore")
+                        m_kw = owner_kw_re.search(core_txt)
+                        if m_kw and m_kw.group(1).lower() != route_owner_id:
+                            return False
+            except (zipfile.BadZipFile, OSError):
+                # Allow legacy/synthetic dummy .xlsx test fixtures that match the strict route+timestamp filename
+                pass
+            return True
+
         existing_xlsx = sorted(
-            [
-                p for p in exports_dir.glob("*.xlsx")
-                if p.is_file() and not p.is_symlink() and p.name.startswith(route_prefix)
-            ],
+            [p for p in exports_dir.glob("*.xlsx") if _matches_owned_xlsx(p)],
             key=lambda p: (p.stat().st_mtime_ns, p.name),
             reverse=True,
         )

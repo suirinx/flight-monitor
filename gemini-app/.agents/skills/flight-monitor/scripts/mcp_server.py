@@ -83,8 +83,9 @@ def _validate_export_path(
     def _within_allowed(cand: Path) -> bool:
         return any(cand == root or cand.is_relative_to(root) for root in allowed_roots)
 
-    check_nodes = [p_raw, *list(p_raw.parents)]
-    for node in check_nodes:
+    if _is_link_or_junction(p_raw):
+        raise ValueError(f"Export path must not be a symlink/junction: {raw_s!r}")
+    for node in p_raw.parents:
         try:
             if _is_link_or_junction(node):
                 if not _within_allowed(node.resolve()):
@@ -117,8 +118,8 @@ def _mcp_cache_dir() -> Path:
 
 
 def _cap_mcp_result(tool_name: str, result: Any) -> Any:
-    """Enforce MCP response row & character token budgets; spill full untruncated payload to local _mcp_cache when trimmed."""
-    if not isinstance(result, dict):
+    """Enforce MCP response row & character token budgets (dicts AND bare lists); spill full payload to _mcp_cache when trimmed."""
+    if not isinstance(result, (dict, list)):
         return result
     try:
         max_rows = max(1, int(os.environ.get("FLIGHT_MONITOR_MCP_MAX_ROWS", str(DEFAULT_MCP_MAX_ROWS))))
@@ -130,6 +131,27 @@ def _cap_mcp_result(tool_name: str, result: Any) -> Any:
         max_chars = DEFAULT_MCP_MAX_CHARS
 
     raw_text = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    if isinstance(result, list):
+        if len(raw_text) <= max_chars and len(result) <= max_rows:
+            return result
+        ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        safe_tool = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(tool_name)) or "tool"
+        cache_path = _mcp_cache_dir() / f"{safe_tool}_{ts_tag}_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
+        cache_path.write_text(raw_text, encoding="utf-8")
+        cap_items = result[:max_rows]
+        wrapped: dict[str, Any] = {
+            "items": cap_items,
+            "total_count": len(result),
+            "truncated": True,
+            "full_result_path": str(cache_path),
+            "truncation_note": (
+                f"MCP list response capped to <= {max_rows} rows / <= {max_chars} chars; full untruncated JSON saved at full_result_path."
+            ),
+        }
+        while cap_items and len(json.dumps(wrapped, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+            cap_items = cap_items[: max(0, len(cap_items) // 2)]
+            wrapped["items"] = cap_items
+        return wrapped
     list_keys = (
         "itineraries",
         "raw_search_records",
@@ -645,11 +667,14 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 from ics_exporter import export_itinerary_ics_from_ledger, sanitize_filename_token
 
                 safe_tk = sanitize_filename_token(task_key, "flight")
+                ics_out_path = _validate_export_path(
+                    ics_dir / f"{safe_tk}_top1.ics", is_dir=False, expected_suffix=".ics"
+                )
                 ics_res = export_itinerary_ics_from_ledger(
                     conn,
                     task_key=task_key,
                     route_label=str(cfg.get("route_label") or task_key),
-                    output_path=ics_dir / f"{safe_tk}_top1.ics",
+                    output_path=ics_out_path,
                     run_id=run_id,
                     lang=lang,
                 )

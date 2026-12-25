@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
+import hashlib
 import html as html_mod
 import json
 from pathlib import Path
@@ -723,20 +724,22 @@ def export_interactive_html(
 
     exports_dir.mkdir(parents=True, exist_ok=True)
     ts_bj = (now_utc or datetime.now(timezone.utc)).astimezone(ZoneInfo("Asia/Shanghai"))
+    route_owner_id = hashlib.sha256(f"{task_key}\x00{route_label}".encode("utf-8")).hexdigest()[:16]
     safe_task_fb = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(task_key)).strip("_") or "flight"
-    safe_route = (
+    raw_safe_route = (
         "".join(ch if ch.isalnum() or ch in ("-", "_", "→", "⇄") else "_" for ch in route_label).strip("_")
         or safe_task_fb
-    )[:40]
+    )
+    safe_route = f"{raw_safe_route[:31]}_{route_owner_id[:8]}" if len(raw_safe_route) > 40 else raw_safe_route
     file_tag = "Flight_Deals" if is_en else "机票比价看板"
     filename = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M')}.html"
     out_path = exports_dir / filename
-    if out_path.exists():
+    if out_path.exists() or out_path.is_symlink():
         base_sec = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M%S')}"
         filename = f"{base_sec}.html"
         out_path = exports_dir / filename
         seq = 1
-        while out_path.exists():
+        while out_path.exists() or out_path.is_symlink():
             filename = f"{base_sec}_{seq}.html"
             out_path = exports_dir / filename
             seq += 1
@@ -2229,6 +2232,7 @@ def export_interactive_html(
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <meta name="generator" content="flight-monitor-workbench-v1.1">
+<meta name="fm-route-id" content="{route_owner_id}">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; object-src 'none'; form-action 'none'; connect-src 'none'">
 <title>{_esc(page_title)}</title>
 <style>
@@ -2966,16 +2970,33 @@ initSort();render(true);
 </body>
 </html>
 """
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to write HTML through symlink: {out_path}")
     out_path.write_text(html_doc, encoding="utf-8")
 
     pruned_files: list[str] = []
     if keep_latest is not None and int(keep_latest) > 0:
         route_prefix = f"{safe_route}_{file_tag}_"
+        ts_suffix_re = re.compile(r"^\d{8}_\d{4}(?:\d{2})?(?:_\d+)?$")
+        owner_meta_re = re.compile(r'<meta\s+name="fm-route-id"\s+content="([0-9a-f]+)"', re.I)
+
+        def _matches_owned_html(p: Path) -> bool:
+            if not p.is_file() or p.is_symlink() or not p.name.startswith(route_prefix):
+                return False
+            if not ts_suffix_re.fullmatch(p.stem[len(route_prefix):]):
+                return False
+            try:
+                with p.open("r", encoding="utf-8", errors="ignore") as fh:
+                    head = fh.read(1024)
+                m_own = owner_meta_re.search(head)
+                if m_own and m_own.group(1).lower() != route_owner_id:
+                    return False
+            except OSError:
+                return False
+            return True
+
         existing_html = sorted(
-            [
-                p for p in exports_dir.glob("*.html")
-                if p.is_file() and not p.is_symlink() and p.name.startswith(route_prefix)
-            ],
+            [p for p in exports_dir.glob("*.html") if _matches_owned_html(p)],
             key=lambda p: (p.stat().st_mtime_ns, p.name),
             reverse=True,
         )
