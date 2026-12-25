@@ -37,76 +37,72 @@ COMMON_ROOT_FILES = (
 
 ANTIGRAVITY_README_ZH = r"""# AI 机票比价助手 · Google Antigravity 专用包
 
-> 本压缩包**仅包含 Google Antigravity 适用版**（已移除其他 Agent 版本、CI、测试与营销图，解压即用，绝无多余文件）。
-> 如果你使用的是 **Gemini App**，请前往 [Releases](https://github.com/suirinx/flight-monitor/releases/latest) 下载 `flight-monitor-gemini-app.zip`。
+> 本压缩包**只包含 Google Antigravity 适用版**，解压即用，不含其他工具的多余文件。
+> 如果你使用的是 **Gemini App**，请前往 [发布页](https://github.com/suirinx/flight-monitor/releases/latest) 下载 `flight-monitor-gemini-app.zip`。
 
-## 3 步快速上手
+## 三步开始使用
 
-前置要求：**Python 3.11+** 与 **[uv](https://docs.astral.sh/uv/)**（仅 3 个轻量依赖；可选安装 `ffmpeg` 自动压缩 L3 截图）。
+提前准备好 **Python 3.11+** 与 **[uv](https://docs.astral.sh/uv/)**（只需 3 个轻量依赖；如需自动压缩截图，可额外安装 `ffmpeg`）：
 
 ```bash
-# 1. 进入解压后的目录并安装依赖
+# 1. 进入解压后的文件夹并完成一次初始化
 cd flight-monitor-antigravity
 uv sync
 
-# 2. 运行一键自检（确认 405 座机场、54 家航司托运库、199 国签证库就绪）
+# 2. 运行一键自检
 .\fcli.ps1 doctor       # Windows PowerShell
 ./fcli.sh doctor        # macOS / Linux / Git Bash
 ```
 
-3. 用 **Google Antigravity** 打开本文件夹，直接对 AI 说一句：**“我想去旅游，帮我找最低价机票”**。
-   - AI 会自动用一轮简短引导反问确认日期、目的地、护照/已有签证与是否含托运行李（跳过即用省心默认值）。
-   - 自动并发扫完最多 39 座枢纽（内置 `--depart-after` 三层早班拦截与 `--gf-currency auto` 防 `"Oops"` 兜底直链），调用 Antigravity 内置隔离浏览器交叉核价并走到付款前一步截图留证，最后交付统一版离线分栏 HTML 比价工作台（含「全部检索」、同班多平台比价、淘汰透视、走势图与待核直链面板）、多表 Excel 与 `.ics` 日历。
+3. 用 **Google Antigravity** 打开这个文件夹，像聊天一样发一句：**“我想去旅游，帮我找最低价机票”**。
+   - 助手会先用一轮简单问题确认出发地、日期、护照与已有签证、要不要带托运行李（不想答的跳过即可，会自动使用省心默认值）。
+   - 随后自动扫完整个区域的热门机场，用 Antigravity 内置浏览器核对 **Google Flights** 与 **Trip.com** 实时价格并把靠前方案核到付款前一步截图留底，最后交给你一份离线比价网页、一份多表 Excel 与 `.ics` 手机航班日历。
 
-## 包含文件
+## 安全与隐私
 
-- `AGENTS.md` / `.agents/skills/flight-monitor/SKILL.md` — Antigravity 协作规则与 5 阶段执行流程
-- `.agents/skills/flight-monitor/scripts/` — CLI、多源搜索引擎、离线分栏 HTML 工作台、Excel/ICS 导出与 MCP Server
-- `.agents/skills/flight-monitor/assets/` — 405 机场、54 航司托运、全球 40+ 护照与 199 国签证静态库
-- `docs/机票比价监控规则_Antigravity版_v1.0.md` / `docs/workflow-spec.en.md` — 完整中英文规范
-
-> 严格只查不订、不填护照号/银行卡、不付款、不绕过验证码；所有检索与账本数据仅留在你本机。详见 `PRIVACY.md` 与 `SECURITY.md`。
+- 严格只查不订：绝不代订、不索要护照号或银行卡、不付款，也不绕过验证码；所有查询记录与历史价格只留在你自己的电脑里。
+- 详细说明见 `PRIVACY.md`、`SECURITY.md` 以及 `docs/` 中的完整规范。
 """
 
-ANTIGRAVITY_README_EN = r"""# Flight Monitor — Google Antigravity Standalone Bundle
+ANTIGRAVITY_README_EN = r"""# Flight Monitor — Google Antigravity Bundle
 
-> This archive contains **ONLY the Google Antigravity Edition** (other agent editions, CI workflows, test suites, and marketing assets are excluded).
+> This archive contains **only the Google Antigravity Edition**, ready to unzip and use with no extra files from other tools.
 > Using **Gemini App** instead? Download `flight-monitor-gemini-app.zip` from [GitHub Releases](https://github.com/suirinx/flight-monitor/releases/latest).
 
-## 3-Step Quick Start
+## Get Started in 3 Steps
 
-Requires **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)** (3 tiny runtime dependencies; optional `ffmpeg` for WebP screenshot compression).
+Requires **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)** (only 3 lightweight dependencies; optional `ffmpeg` to compress saved screenshots):
 
 ```bash
-# 1. Enter this unzipped folder and install dependencies
+# 1. Enter this unzipped folder and run one-time setup
 cd flight-monitor-antigravity
 uv sync
 
-# 2. Run the environment self-check
+# 2. Run the quick self-check
 ./fcli.sh doctor        # macOS / Linux / Git Bash
 .\fcli.ps1 doctor       # Windows PowerShell
 ```
 
 3. Open this folder in **Google Antigravity** and say: *"I want to travel — help me find the cheapest flights."*
-   - Antigravity guides you through optional questions, sweeps whole regions (with `--depart-after` 3-layer earliest-departure pruning and `--gf-currency auto` + `url_fallback` anti-`"Oops"` links), cross-checks Google Flights & Trip.com with its built-in isolated browser, captures pre-payment L3 proof, and generates the unified v1.1 offline split-pane HTML workbench (with All Searched, multi-seller comparison, Held/Excluded audit, price trends & quick-verify links), verified Excel workbook, and `.ics` calendar.
+   - It asks a few short, optional questions about dates, destinations, your passport/visas, and checked bags, then sweeps whole regions, verifies live prices on **Google Flights** and **Trip.com** in Antigravity's built-in browser up to the step before payment, and gives you a single-file offline deal webpage, a multi-sheet Excel workbook, and an `.ics` calendar file.
 
-## Documentation & Safety
+## Safety & Privacy
 
-- Full workflow specs: `docs/workflow-spec.en.md` & `docs/机票比价监控规则_Antigravity版_v1.0.md`
-- Strictly read-only & local-first: never books tickets, never asks for passport numbers or payment cards, never bypasses CAPTCHAs. See `PRIVACY.md` and `SECURITY.md`.
+- Strictly read-only & local-first: never books tickets, never asks for passport numbers or payment cards, never pays, and never bypasses CAPTCHAs.
+- See `PRIVACY.md`, `SECURITY.md`, and the full guides inside `docs/` for details.
 """
 
 GEMINI_README_ZH = r"""# AI 机票比价助手 · Gemini App 专用包
 
-> 本压缩包**仅包含 Gemini App 适用版**（内置零依赖本机 Chrome CDP 核验器 `verify-cdp`、甩尾票审计与双版本统一的 v1.1 离线 HTML 比价工作台；已移除 Antigravity 版、CI、测试与营销图，解压即用，绝无多余文件）。
-> 如果你使用的是 **Google Antigravity**，请前往 [Releases](https://github.com/suirinx/flight-monitor/releases/latest) 下载 `flight-monitor-antigravity.zip`。
+> 本压缩包**只包含 Gemini App 适用版**，解压即用，不含其他工具的多余文件。
+> 如果你使用的是 **Google Antigravity**，请前往 [发布页](https://github.com/suirinx/flight-monitor/releases/latest) 下载 `flight-monitor-antigravity.zip`。
 
-## 3 步快速上手
+## 四步开始使用
 
-前置要求：**Python 3.11+**、**[uv](https://docs.astral.sh/uv/)** 与本机 **Chrome / Edge 浏览器**（无需 Playwright 或 Selenium；可选安装 `ffmpeg` 自动压缩截图）。
+提前准备好 **Python 3.11+**、**[uv](https://docs.astral.sh/uv/)** 与本机 **Chrome 浏览器**（仅需 3 个轻量依赖；如需自动压缩截图，可额外安装 `ffmpeg`）：
 
 ```bash
-# 1. 进入解压后的目录并安装依赖
+# 1. 进入解压后的文件夹并完成一次初始化
 cd flight-monitor-gemini-app
 uv sync
 
@@ -115,64 +111,60 @@ uv sync
 ./fcli.sh doctor        # macOS / Linux / Git Bash
 ```
 
-3. **启动独立调试端口的本机 Chrome（不碰日常标签页）**：
+3. **打开一个独立的 Chrome 核价窗口**（只用于查票，不影响你平时的网页和账号）：
 
 ```powershell
 # Windows PowerShell
 & "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="$env:TEMP\flight-monitor-chrome-cdp"
 
-# 探活本机回环 CDP 连通性（严格仅连 127.0.0.1 / ::1）
+# 确认连接正常
 .\fcli.ps1 verify-cdp --probe-only
 ```
 
-4. 在 **Gemini App** 中打开本文件夹，直接说一句：**“我想去旅游，帮我找最低价机票”**。
-   - 自动完成全区海选、通过 `verify-cdp` 做 Google Flights & Trip.com 双源交叉核价与 L3 截图存证、拦截早班（`--depart-after`）、审计甩尾/弃程票，并输出双版本统一的 v1.1 离线分栏 HTML 比价工作台（含「全部检索」、同班多平台比价、走势图与浏览器待核直链面板）、多表 Excel 与 `.ics` 日历。
+4. 在 **Gemini App** 中打开这个文件夹，像聊天一样发一句：**“我想去旅游，帮我找最低价机票”**。
+   - 助手会自动扫完整个区域的热门机场，通过这个独立的 Chrome 窗口核对 **Google Flights** 与 **Trip.com** 实时价格并截图留底，自动提醒弃程/甩尾票与签证行李风险，最后交给你一份离线比价网页、一份多表 Excel 与 `.ics` 手机航班日历。
 
-## 包含文件
+## 安全与隐私
 
-- `AGENTS.md` / `.agents/skills/flight-monitor/SKILL.md` — Gemini App 协作规则、Chrome CDP 前置门禁与甩尾票红线
-- `.agents/skills/flight-monitor/scripts/` — 含 `cdp_verifier.py`、`evidence_compressor.py`、统一版 v1.1 离线 HTML 工作台、Excel/ICS 导出与 MCP Server
-- `.agents/skills/flight-monitor/assets/` — 405 机场、54 航司托运、全球 40+ 护照与 199 国签证静态库
-- `docs/机票比价监控规则_GeminiApp版_v1.0.md` / `docs/workflow-spec.en.md` — 完整中英文规范
-
-> 严格只查不订、不填护照号/银行卡、不付款、不绕过验证码；所有检索与账本数据仅留在你本机。详见 `PRIVACY.md` 与 `SECURITY.md`。
+- 严格只查不订：绝不代订、不索要护照号或银行卡、不付款，也不绕过验证码；所有查询记录与历史价格只留在你自己的电脑里。
+- 详细说明见 `PRIVACY.md`、`SECURITY.md` 以及 `docs/` 中的完整规范。
 """
 
-GEMINI_README_EN = r"""# Flight Monitor — Gemini App Standalone Bundle
+GEMINI_README_EN = r"""# Flight Monitor — Gemini App Bundle
 
-> This archive contains **ONLY the Gemini App Edition** (with zero-dependency local Chrome CDP `verify-cdp`, Hidden-City throwaway-ticket audit, `--depart-after` 3-layer guard, and the unified v1.1 offline HTML workbench; Antigravity files, CI workflows, test suites, and marketing images are excluded).
+> This archive contains **only the Gemini App Edition**, ready to unzip and use with no extra files from other tools.
 > Using **Google Antigravity** instead? Download `flight-monitor-antigravity.zip` from [GitHub Releases](https://github.com/suirinx/flight-monitor/releases/latest).
 
-## 3-Step Quick Start
+## Get Started in 4 Steps
 
-Requires **Python 3.11+**, **[uv](https://docs.astral.sh/uv/)**, and local **Chrome / Edge** (zero Playwright/Selenium needed; optional `ffmpeg` for WebP compression).
+Requires **Python 3.11+**, **[uv](https://docs.astral.sh/uv/)**, and local **Google Chrome** (only 3 lightweight dependencies; optional `ffmpeg` to compress saved screenshots):
 
 ```bash
-# 1. Enter this unzipped folder and install dependencies
+# 1. Enter this unzipped folder and run one-time setup
 cd flight-monitor-gemini-app
 uv sync
 
-# 2. Run the environment self-check
+# 2. Run the quick self-check
 ./fcli.sh doctor        # macOS / Linux / Git Bash
 .\fcli.ps1 doctor       # Windows PowerShell
 ```
 
-3. **Launch an isolated local Chrome CDP window (leaves daily tabs untouched)**:
+3. **Open a separate local Chrome window** for price checks (leaves your daily tabs and profile untouched):
 
 ```powershell
 # Windows PowerShell
 & "C:\Program Files\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --user-data-dir="$env:TEMP\flight-monitor-chrome-cdp"
 
-# Verify loopback CDP connectivity (strictly 127.0.0.1 / ::1)
+# Confirm the connection
 .\fcli.ps1 verify-cdp --probe-only
 ```
 
 4. Open this folder in **Gemini App** and say: *"I want to travel — help me find the cheapest flights."*
 
-## Documentation & Safety
+## Safety & Privacy
 
-- Full workflow specs: `docs/workflow-spec.en.md` & `docs/机票比价监控规则_GeminiApp版_v1.0.md`
-- Strictly read-only & local-first: never books tickets, never asks for passport numbers or payment cards, never bypasses CAPTCHAs. See `PRIVACY.md` and `SECURITY.md`.
+- Strictly read-only & local-first: never books tickets, never asks for passport numbers or payment cards, never pays, and never bypasses CAPTCHAs.
+- See `PRIVACY.md`, `SECURITY.md`, and the full guides inside `docs/` for details.
 """
 
 FORBIDDEN_PATHS = (

@@ -2,18 +2,38 @@
 
 ## [1.1.0] · 2026-12-25
 
-- **双版本统一离线交互 HTML 比价工作台（`flight-monitor-workbench-v1.1`）**：完整吸收 Antigravity 版与 Gemini App 版两套看板的优势，合二为一并在双版本字节级共享同一份零依赖离线 HTML 引擎——保留 Antigravity 版的 **「全部检索」全量底表（`search_archive`）、交互式历史价格走势 SVG 弹窗、抵达截止红线 + 按余量排序、飞行/中转时间占比条与移动端底部抽屉**，同时全面融合 Gemini App 版的 **同班多平台报价折叠对比（`N 平台` 胶囊 + 右侧分平台比价列表）、`暂不推荐/超标` 淘汰方案与原因透视、一键直达 Google Flights（含无币种兜底）/ Trip.com 的「浏览器双源待核直链面板」（支持 `export-html --plan-json`），以及甩尾/弃程票红色徽章与一键隐藏筛选开关**（同时严格保证主卡片核验口径诚实度，绝不把同班他源 L3/直出标签虚标到低价 OTA 主卡）。
-- **Antigravity 版新增「最早出发时刻」三层硬拦截（`--depart-after` / `--depart-tz`）**：从 `search` 零 Key 海选（含正/反向周边高铁与洲际门户接驳与 `cutoff_audit` 审计）、`merge-quotes` 跨源合并兜底到 `query` 排榜合成时区窗口三层同步拦截早班机（修复 `cmd_query` 多时区合成边界，支持 `LOCAL` 与出发界独立时区，不误杀欧洲晚班返程），并同步暴露于本地 MCP `search_cheap_flights`。
-- **Antigravity 版新增 Google Flights 币种防 `"Oops"` 自动回退（`--gf-currency auto` + `url_fallback`）**：`search` 与 `browser_only` 模式及 MCP 默认采用 `--gf-currency auto`（省略 `&curr=`，避免海外/云端 IP 打开 Google Flights 报 `"Oops"`），显式指定币种（如 `CNY`/`USD`）时同步在所有批次、短窗逐日直链与 Explore 链接旁附带无币种 `url_fallback` 兜底链接。
-- **独立复审归零与双版本 81 组测试全绿**：经过两轮独立代码复审将 14 项问题全部清零，同步升级 Antigravity（39 组测试）与 Gemini App（42 组测试）独立精简 Release 压缩包与中英文交互样例页至 `v1.1.0`。
-- **v1.1.0 Summary (EN)**: Unifies both editions onto a single byte-identical zero-CDN offline interactive HTML workbench (`flight-monitor-workbench-v1.1`) combining **All Searched** (`search_archive`), interactive SVG price-trend modal, arrival-cutoff & buffer sorting, flight/layover ratio bars, same-flight multi-seller quote comparison, **Held / Excluded** visibility, one-click **Browser Cross-Check Direct Links** (`--plan-json`, incl. currency-free GF fallbacks), and Hidden-City badges/filtering with strict lead-offer verification honesty. Ports 3-layer `--depart-after`/`--depart-tz` earliest-departure pruning (with multi-timezone `cmd_query` window fix) and `--gf-currency auto` + currency-free `url_fallback` links into the Antigravity Edition, verified across 81 passing tests (39 Antigravity + 42 Gemini App) and a zero-finding Round-2 independent code audit.
+### 中文
+
+- **全新统一的离线比价网页（双版本体验一致）**：无论使用 Google Antigravity 还是 Gemini App，查完机票都会拿到同一套更好用的离线比价网页——可以在「主榜」「免折腾过境签」「含托运行李」「按机场看最低」「全部查到的航班」和「被筛掉的航班及原因」之间一键切换；同一班飞机在不同平台的价格放在一起折叠对比；还能查看历史价格走势图、把最多 3 套方案并排对比，以及一键打开 Google Flights / Trip.com 自己复核。
+- **自动提醒并可隐藏“弃程/甩尾票”**：遇到要求中途下机、不能托运行李的甩尾低价票，会自动打上醒目红色标签并移出“含托运行李”榜单，也可以在网页里一键隐藏。
+- **更严格的出发时间筛选（Antigravity 版同步升级）**：当你指定“某天晚上几点后再飞”等出发时间要求时，从全区扫价、周边高铁衔接，到最终排榜都会全程严格遵守，不再混入早班机。
+- **Google Flights 直达链接更稳定**：针对部分网络环境下打开 Google Flights 容易报错的情况，优化了默认链接并附带备用入口，点开更省心。
+- **更诚实的价格核验标签**：列表里的“已核实到付款前”和“航司官网”标签只对应当前显示的低价渠道，不会把其他渠道的核验结果张冠李戴。
+
+### English
+
+- **One unified offline deal webpage across both editions**: Both Google Antigravity and Gemini App now generate the same upgraded, single-file offline webpage — switch between **Top Picks**, **Hassle-Free Transit**, **Checked-Bag Included**, **Best by Airport**, **All Searched**, and **Excluded (with reasons)**; compare prices for the same flight across booking sites; view interactive price-trend charts; compare up to 3 options side by side; and open Google Flights or Trip.com directly to double-check any fare.
+- **Clear throwaway ("hidden-city") fare warnings**: Automatically highlights tickets that require skipping the last leg (where checked baggage is prohibited), keeps them out of Checked-Bag rankings, and adds a one-click hide toggle.
+- **Stricter earliest-departure filtering (Antigravity Edition)**: Departure time limits such as *"only fly after 9 PM"* are now enforced consistently from initial region-wide search through nearby rail connections and final ranking, so early flights never slip in.
+- **More reliable Google Flights links**: Improved default links and added fallback links to reduce region- or currency-related error pages when opening Google Flights.
+- **Honest verification labels**: "Checkout Verified" and "Airline Direct" badges on each card strictly reflect the displayed lead offer rather than borrowing verification status from another seller on the same flight.
+
+---
 
 ## [1.0.0] · 2026-12-25
 
-- **双工具独立精简发行包（零多余文件）**：正式面向不同 AI Agent 推出严格隔离的独立 Release 压缩包——**Google Antigravity 适用版**（`flight-monitor-antigravity.zip`，约 380 KB）与 **Gemini App 适用版**（`flight-monitor-gemini-app.zip`，约 415 KB），各包仅含对应工具必需的运行文件、静态库与规则，一键下载解压即用，无需 `git clone` 全仓库。
-- **零 API Key 全区域双向并发引擎**：单次并发扫完最多 39 座欧洲枢纽（内置多区域池与 405 座机场），支持 Kiwi 无状态会话复用与纯传输层瞬断单次退避重试（对 403/429/CAPTCHA 严格 0 重试）、双向异地开口程、Smart DIY3 三段自动拼接，以及可选的上海周边 8 城（含 1 小时高铁圈）门户扩展。
-- **真实浏览器双源交叉认证与 L3 付款前实核**：支持混合模式（默认）、纯浏览器直查与双模式对照三路径；内置 Google Flights 短窗逐日预编码 `tfs=` 直链与 300 卡片近饿死补漏、Trip.com 核心枢纽保底 + 单干线接驳上限 + 会话解耦防风控、跨航司代码共享物理同机去重、异常幽灵缓存价自动预警，以及航司官网 L3 穿插冷却与付款前截图留证（严格只查不订、不绕过 CAPTCHA）。
-- **54 家航司托运估算与 40+ 护照 / 199 国签证细则**：前置估算裸票 `+20kg` 托运加价，结合用户真实护照与已有签证自动标出 `ESTA`、`UK ETA`、伦敦跨机场换场、自转入境与双申根中转风险。
-- **零依赖离线分栏 HTML 比价工作台、多表 Excel 与 `.ics` 日历**：严格离线 CSP、零外部 CDN 的主从分栏交互看板（出发日最低价横条、主榜 TOP10 / 零待核过境签 TOP5 / 含托运 TOP5 / 分机场最优 TOP10 / 全部检索五榜切换、多维筛选与排序、3 方案并排对比、深青登机牌时间轴、价格走势弹窗与移动端抽屉），同步产出带 11 表 SQLite 归档与自动走势图的双语多币种 Excel、标准 `.ics` 航班日历、`BUY_NOW`/`BOOK_SOON`/`WATCH_WAIT` 购票时机建议及本地 stdio MCP 服务。
-- **独立隔离的 Gemini App 适用版（`gemini-app/`）**：内置零依赖本机 Chrome CDP 核验器（`cdp_verifier.py` / `verify-cdp`，严格回环连接）、`evidence_compressor.py`、`--depart-after` 三层早班拦截、`--gf-currency auto` 回退、甩尾/弃程票审计剥离与离线双栏 Fare Viewer v2。
-- **Initial Unified Public Release `v1.0.0` (EN)**: Ships strictly isolated, zero-bloat standalone Release `.zip` bundles for **Google Antigravity** (`flight-monitor-antigravity.zip`) and **Gemini App** (`flight-monitor-gemini-app.zip`), backed by the zero-API-key 39-hub bidirectional search engine (stateless Kiwi reuse & transport-only retry), Smart DIY3 open-jaw stitcher, 8-hub opt-in HSR/air gateways, real-browser Google Flights & Trip.com cross-verification with pre-payment L3 proof, codeshare dedup & outlier detection, 54-airline baggage estimates, 40+ passport & 199-country visa rules, 11-table SQLite ledger with buy-timing advice, zero-CDN split-pane offline HTML workbench, bilingual multi-currency Excel & `.ics` exports, local stdio MCP server, and 80 cross-platform CI test suites (38 Antigravity + 42 Gemini App).
+### 中文
+
+- **按 AI 工具分开打包，解压即用**：分别推出独立的 **Google Antigravity 专用包**与 **Gemini App 专用包**，只包含对应工具需要的文件，零多余内容。
+- **整片区域一次扫完，支持复杂飞法**：无需申请任何 API Key，一次并发扫完欧洲近 40 座热门机场及多个大区；支持单程、往返、不同城市进出（开口程）、分段拼票，以及周边城市高铁/洲际出发衔接。
+- **真实浏览器交叉核价与付款前截图留底**：自动对照 Google Flights、Trip.com 与航司官网核实实时价格，合并同一架飞机的重复报价、提醒疑似过期低价，并把靠前方案核实到付款前一步保存截图（严格只查不订、不填证件、不绕过验证码）。
+- **54 家航司托运参考 + 40 多种护照 / 199 国签证提醒**：提前算清加上托运行李后的预估总价，按你手里的护照和已有签证自动标出中转签、入境签、换机场与自转重托风险。
+- **离线比价网页、多表 Excel、手机日历与长期盯价**：每次查票自动生成断网可用的比价网页、多币种 Excel 总账（带全量记录与走势图）及带值机提醒的 `.ics` 航班日历；长期盯价还会给出「建议入手 / 近期留意 / 继续观望」参考与可选降价推送。
+
+### English
+
+- **Separate standalone bundles for each AI tool**: Ships dedicated, slim `.zip` downloads for **Google Antigravity** and **Gemini App** with zero unrelated files.
+- **Whole-region search with flexible trip styles**: Searches nearly 40 European hubs and multiple global regions without any API keys, supporting one-way, round-trip, open-jaw (different arrival/departure cities), multi-ticket combos, and optional nearby rail/air hubs.
+- **Real-browser cross-checks & pre-payment proof**: Verifies live fares across Google Flights, Trip.com, and airlines, merges duplicate codeshare flights, warns on suspiciously cheap stale fares, and saves pre-payment screenshots for top picks (strictly read-only, never books, never bypasses CAPTCHAs).
+- **54-airline baggage estimates & multi-passport visa alerts**: Shows transparent checked-bag estimates and checks visa, airport-swap, and self-transfer rules for 40+ passports (including 199 destinations for PRC passports).
+- **Offline webpage, multi-sheet Excel, `.ics` calendar & price watch**: Delivers a single-file offline deal webpage, multi-currency Excel workbook with price-trend charts, airport-timezone `.ics` reminders, buy-timing guidance, and optional price-drop notifications.

@@ -184,8 +184,8 @@
       <div class="brand">
         <img class="brand-logo" src="assets/flight-monitor-logo.svg" alt="Flight Monitor" />
         <div>
-          <h1 id="brand-title">Flight Monitor — Interactive Offline Deal Dashboard</h1>
-          <p id="brand-sub">Whole-region sweeps · Live pre-payment checks · 54-airline baggage math · 199-country passport visa alerts</p>
+          <h1 id="brand-title">Flight Monitor — Offline Deal Webpage Demo</h1>
+          <p id="brand-sub">Whole-region search · Live checkout checks · Baggage &amp; visa reminders in one place</p>
         </div>
       </div>
       <div class="controls">
@@ -201,14 +201,14 @@
   </header>
 
   <div class="strip">
-    <div class="badges">
-      <span class="badge">Zero API Keys</span>
-      <span class="badge">Zero CDN / Works 100% Offline</span>
-      <span class="badge">Split-Pane Flight Workbench</span>
-      <span class="badge">Main TOP10 + Specialty TOP5 + All Searched</span>
-      <span class="badge">Strictly Read-Only · Never Books or Pays</span>
+    <div class="badges" id="badge-strip">
+      <span class="badge">Works 100% Offline</span>
+      <span class="badge">No API Keys Needed</span>
+      <span class="badge">Baggage &amp; Visa Alerts</span>
+      <span class="badge">Side-by-Side Comparison</span>
+      <span class="badge">Read-Only · Never Books or Pays</span>
     </div>
-    <code class="quick-cmd">uvx --from git+https://github.com/suirinx/flight-monitor flight-monitor doctor</code>
+    <a id="dl-bundle-link" class="btn primary" style="padding: 6px 12px; font-size: 12px;" href="https://github.com/suirinx/flight-monitor/releases/latest" target="_blank" rel="noopener">Download Free Bundle ⬇</a>
   </div>
 
   <main>
@@ -218,14 +218,14 @@
   </main>
 
   <footer>
-    <span>Generated deterministically from SQLite by <strong>Flight Monitor</strong> — no external JS/CSS trackers.</span>
+    <span id="footer-note">Sample output generated locally by <strong>Flight Monitor</strong> — single offline file, no trackers.</span>
     <span>
-      <a href="examples/sample-flight-deals-en.html">EN HTML</a> ·
-      <a href="examples/sample-flight-deals-zh.html">中文 HTML</a> ·
+      <a href="examples/sample-flight-deals-en.html">EN Webpage</a> ·
+      <a href="examples/sample-flight-deals-zh.html">中文网页</a> ·
       <a href="examples/sample-flight-deals-en.xlsx">EN Excel</a> ·
       <a href="examples/sample-flight-deals-zh.xlsx">中文 Excel</a> ·
-      <a href="https://github.com/suirinx/flight-monitor/blob/main/README.md">Docs (EN)</a> ·
-      <a href="https://github.com/suirinx/flight-monitor/blob/main/README.zh-CN.md">中文文档</a>
+      <a href="https://github.com/suirinx/flight-monitor/blob/main/README.md">README (EN)</a> ·
+      <a href="https://github.com/suirinx/flight-monitor/blob/main/README.zh-CN.md">中文说明</a>
     </span>
   </footer>
 
@@ -235,10 +235,27 @@
       var htmlUrl = isZh ? "examples/sample-flight-deals-zh.html" : "examples/sample-flight-deals-en.html";
       var xlsxUrl = isZh ? "examples/sample-flight-deals-zh.xlsx" : "examples/sample-flight-deals-en.xlsx";
       document.getElementById("demo-frame").src = htmlUrl;
-      document.getElementById("brand-title").textContent = isZh ? "Flight Monitor — 离线交互机票看板演示" : "Flight Monitor — Interactive Offline Deal Dashboard";
+      document.getElementById("brand-title").textContent = isZh ? "AI 机票比价助手 — 离线比价网页演示" : "Flight Monitor — Offline Deal Webpage Demo";
       document.getElementById("brand-sub").textContent = isZh
-        ? "整片区域并发扫价 · 付款前实核总价 · 54 家航司托运估算 · 199 国护照签证排坑"
-        : "Whole-region sweeps · Live pre-payment checks · 54-airline baggage math · 199-country passport visa alerts";
+        ? "整片区域一次扫完 · 付款前核实总价 · 托运行李与签证提醒一眼看清"
+        : "Whole-region search · Live checkout checks · Baggage & visa reminders in one place";
+      var badgesEl = document.getElementById("badge-strip");
+      if (badgesEl) {
+        var labels = isZh
+          ? ["断网也能打开", "无需 API Key", "托运与签证提醒", "最多 3 套并排对比", "只查不订 · 绝不付款"]
+          : ["Works 100% Offline", "No API Keys Needed", "Baggage & Visa Alerts", "Side-by-Side Comparison", "Read-Only · Never Books or Pays"];
+        badgesEl.innerHTML = labels.map(function (t) { return '<span class="badge">' + t + '</span>'; }).join("");
+      }
+      var dlBundle = document.getElementById("dl-bundle-link");
+      if (dlBundle) {
+        dlBundle.textContent = isZh ? "前往下载专用压缩包 ⬇" : "Download Free Bundle ⬇";
+      }
+      var footerNote = document.getElementById("footer-note");
+      if (footerNote) {
+        footerNote.innerHTML = isZh
+          ? "由 <strong>AI 机票比价助手</strong> 在本地生成的脱敏演示文件 — 单文件离线打开，无外部追踪。"
+          : "Sample output generated locally by <strong>Flight Monitor</strong> — single offline file, no trackers.";
+      }
       document.documentElement.lang = isZh ? "zh-CN" : "en";
       document.getElementById("open-full").href = htmlUrl;
       document.getElementById("open-full").textContent = isZh ? "新窗口全屏打开 ↗" : "Open Fullscreen ↗";
