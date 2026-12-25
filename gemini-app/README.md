@@ -13,7 +13,7 @@ Find genuinely cheap flights across whole regions in **Gemini App** — with liv
 
 **[Downloads](#downloads-and-setup) · [Live Demo](https://suirinx.github.io/flight-monitor/) · [What’s new](./CHANGELOG.md) · [Main Page](../README.md) · [简体中文](./README.zh-CN.md)**
 
-<img src="./docs/images/en/html-dashboard.webp" alt="Flight Monitor offline deal dashboard" width="100%" />
+<img src="../docs/images/en/html-dashboard.webp" alt="Flight Monitor offline deal dashboard" width="100%" />
 
 </div>
 
@@ -37,8 +37,8 @@ The cheapest fare in a search list can double once you add a checked bag, jump i
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="./docs/images/en/hero-workflow.webp" alt="Natural conversation intake and whole-region search" /><br /><sub>Natural conversation &amp; whole-region search</sub></td>
-    <td align="center" width="50%"><img src="./docs/images/en/excel-top-picks.webp" alt="Multi-currency Excel workbook with baggage, visa alerts, and price chart" /><br /><sub>Multi-currency Excel, visa alerts &amp; price chart</sub></td>
+    <td align="center" width="50%"><img src="../docs/images/en/hero-workflow.webp" alt="Natural conversation intake and whole-region search" /><br /><sub>Natural conversation &amp; whole-region search</sub></td>
+    <td align="center" width="50%"><img src="../docs/images/en/excel-top-picks.webp" alt="Multi-currency Excel workbook with baggage, visa alerts, and price chart" /><br /><sub>Multi-currency Excel, visa alerts &amp; price chart</sub></td>
   </tr>
 </table>
 

@@ -13,7 +13,7 @@
 
 **[下载专用包](#下载与使用) · [在线体验](https://suirinx.github.io/flight-monitor/?lang=zh) · [更新记录](./CHANGELOG.md) · [返回主页](../README.zh-CN.md) · [English](./README.md)**
 
-<img src="./docs/images/zh/html-dashboard.webp" alt="AI 机票比价助手离线看板" width="100%" />
+<img src="../docs/images/zh/html-dashboard.webp" alt="AI 机票比价助手离线看板" width="100%" />
 
 </div>
 
@@ -37,8 +37,8 @@
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="./docs/images/zh/hero-workflow.webp" alt="零门槛对话与整片区域并发扫价" /><br /><sub>像聊天一样提需求，整片区域一次扫完</sub></td>
-    <td align="center" width="50%"><img src="./docs/images/zh/excel-top-picks.webp" alt="多币种 Excel 总表与历史走势图" /><br /><sub>多币种 Excel、托运与签证提醒、价格走势图</sub></td>
+    <td align="center" width="50%"><img src="../docs/images/zh/hero-workflow.webp" alt="零门槛对话与整片区域并发扫价" /><br /><sub>像聊天一样提需求，整片区域一次扫完</sub></td>
+    <td align="center" width="50%"><img src="../docs/images/zh/excel-top-picks.webp" alt="多币种 Excel 总表与历史走势图" /><br /><sub>多币种 Excel、托运与签证提醒、价格走势图</sub></td>
   </tr>
 </table>
 
