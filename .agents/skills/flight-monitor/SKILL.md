@@ -5,9 +5,11 @@ description: >-
   确定性汇率与 11 表 SQLite（含全量检索底表）/ 多表可读 Excel 总账、199 国签证打标、L3 预订页核价（含 CAPTCHA 熔断）以及成交后单向导出至 travel。
 ---
 
-# Flight Monitor — 机票比价监控工作流（v1.0）
+# Flight Monitor — 机票比价监控工作流（v1.0 · Antigravity 适用版）
 
-适用于通用 AI Agent（本流程以 Antigravity 为参考示例），仅生效于本工作区（`flight-monitor`）。规范详见 [中文执行规范](../../../docs/机票比价监控规则_Antigravity版_v1.0.md) ｜ [English Guide](../../../docs/workflow-spec.en.md)。
+> **适用工具**：本工作区根目录为 **Google Antigravity 适用版**（默认通过 Antigravity 内置 `browser` 子代理 / `webview_browser` 完成双源核价与 L3 终核）。如使用 **Gemini App**，请改用独立隔离目录 [`gemini-app/`](../../../gemini-app/README.zh-CN.md)。
+
+仅生效于本工作区（`flight-monitor`）。规范详见 [中文执行规范](../../../docs/机票比价监控规则_Antigravity版_v1.0.md) ｜ [English Guide](../../../docs/workflow-spec.en.md)。
 
 快速入口（Windows PowerShell 5.1 用 `.\fcli.ps1`，macOS/Linux 用 `./fcli.sh`，均直调本地 `.venv` `-B -X utf8`，零 `uv` 锁开销且不生 `__pycache__`，缺 `.venv` 自动回退 `uv run`；另提供零依赖本地 MCP Server `scripts/mcp_server.py`）：
 ```powershell

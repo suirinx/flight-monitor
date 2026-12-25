@@ -6,17 +6,29 @@
 
 在整片区域里找出真正买得到的低价机票，付款前替你核清托运、转机与签证。
 
-[![版本](https://img.shields.io/github/v/release/suirinx/flight-monitor?style=flat-square&color=0f766e&label=%E7%89%88%E6%9C%AC)](https://github.com/suirinx/flight-monitor/releases/latest)
+[![Antigravity 版](https://img.shields.io/github/v/release/suirinx/flight-monitor?style=flat-square&color=0f766e&label=Antigravity%20%E7%89%88)](https://github.com/suirinx/flight-monitor/releases/latest)
+[![Gemini App 版](https://img.shields.io/badge/Gemini%20App%20%E7%89%88-gemini--app%2F-1d4ed8?style=flat-square)](./gemini-app/README.zh-CN.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/suirinx/flight-monitor/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml)
 [![在线演示](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-%E4%BA%A4%E4%BA%92%E7%9C%8B%E6%9D%BF-0284c7?style=flat-square)](https://suirinx.github.io/flight-monitor/?lang=zh)
 [![MIT 许可](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-10b981?style=flat-square)](./LICENSE)
 [![只查不订安全](https://img.shields.io/badge/%E5%AE%89%E5%85%A8-%E5%8F%AA%E6%9F%A5%E4%B8%8D%E8%AE%A2%20%C2%B7%20%E6%9C%AC%E5%9C%B0%E4%BC%98%E5%85%88-0f172a?style=flat-square)](./PRIVACY.md)
 
-**[在线体验](https://suirinx.github.io/flight-monitor/?lang=zh) · [快速开始](#快速开始) · [更新记录](./CHANGELOG.md) · [English](./README.md)**
+**[选择适用版本](#选择适用版本双软件独立隔离) · [在线体验](https://suirinx.github.io/flight-monitor/?lang=zh) · [快速开始](#快速开始) · [更新记录](./CHANGELOG.md) · [English](./README.md)**
 
 <img src="./docs/images/zh/html-dashboard.webp" alt="Flight Monitor 离线交互机票看板" width="100%" />
 
 </div>
+
+## 选择适用版本（双软件独立隔离）
+
+本仓库针对两种不同的 AI 软件分别维护**两套完全独立隔离的版本**（类似 iOS 与 Android，互不干扰），请按你使用的工具选择对应目录：
+
+| 版本 | 适用工具 | 所在目录 | 浏览器双源核价方式 | 专属特性与测试 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Antigravity 适用版** *（`v1.2.3` · 默认根目录）* | **Google Antigravity**（同时支持免克隆 `uvx` CLI 与本地 MCP 服务） | 仓库根目录（`.`） | 内置隔离 `webview_browser` / `browser` 子代理（双路错峰并发）+ 可选 Chrome DevTools MCP | Rev 26 分栏比价工作台（含「全部检索」5 榜、深青登机牌与 3 方案对比）、Sidecar `<automation-card>`、File Preview 侧栏预览、`uvx`/Wheel 发行（`38` 组测试） |
+| **Gemini App 适用版** | **Gemini App**（以及不带 Antigravity 内置浏览器的本地终端 + Chrome AI 工作流） | [`gemini-app/`](./gemini-app/README.zh-CN.md) | 零依赖本机 Chrome CDP 核验器（`cdp_verifier.py` / `verify-cdp`，严格仅连本机回环 `127.0.0.1` / `::1`） | 内置 `verify-cdp` 与 `evidence_compressor.py`、`--depart-after` 三层最早出发时刻拦截、`--gf-currency auto` 防 `"Oops"` 回退、甩尾/弃程票（Hidden-City）审计剥离、`flight-monitor-fare-viewer-v2`（`42` 组测试） |
+
+> **严格隔离说明**：两套版本各自拥有独立的规则、脚本、测试与样例，绝不混用。使用 **Google Antigravity** 请直接打开仓库根目录；使用 **Gemini App** 请直接进入并打开独立目录 **[`gemini-app/`](./gemini-app/README.zh-CN.md)**。
 
 ## 那张看似超低的机票，加上托运、转机和签证，还真的便宜吗？
 
@@ -54,7 +66,8 @@
 | 使用方式 | 适合谁 | 上手方式 |
 | :--- | :--- | :--- |
 | **免克隆体验（`uvx`）** | 30 秒先跑一次真实查票看看效果 | 直接在终端运行 `uvx` |
-| **AI Agent 工作区 *（推荐）*** | 完整对话引导、真实浏览器交叉核价与 L3 截图存证 | `git clone` + `uv sync`，用 Antigravity 打开 |
+| **Google Antigravity 工作区 *（推荐 · 根目录）*** | 使用 **Antigravity**，需要内置浏览器双源核价、L3 截图存证与侧栏预览 | `git clone` + `uv sync`，用 **Antigravity** 打开仓库根目录 |
+| **Gemini App 工作区 *（[`gemini-app/`](./gemini-app/README.zh-CN.md)）*** | 使用 **Gemini App**，配合本机 Chrome CDP（`verify-cdp`）与甩尾票审计 | `git clone`，进入 `gemini-app/` 后 `uv sync`，在 **Gemini App** 打开 `gemini-app/` |
 | **本地 MCP 服务** | 接入任意兼容 MCP 的 AI 客户端 | 一段 JSON 配置 `flight-monitor-mcp` |
 
 **免克隆直接体验（`uvx`）：**
@@ -132,12 +145,15 @@ Flight Monitor 会在多个独立票源间交叉核价、自动合并代码共�
 .\fcli.ps1 buy-advice <task_key> --lang zh
 .\fcli.ps1 notify <task_key> --provider feishu --webhook-url <https_url> --dry-run
 
-# 运行全部 37 组跨平台单元与端到端测试
+# 运行 Antigravity 版全部 38 组跨平台单元与端到端测试
 uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/tests -p "test_*.py" -v
+
+# 运行独立隔离的 Gemini App 版全部 42 组测试
+cd gemini-app; uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/tests -p "test_*.py" -v
 ```
 
 ```text
-flight-monitor/
+flight-monitor/                               # Google Antigravity 适用版（v1.2.3，默认根目录）
 ├── README.md                                 # 英文首页
 ├── README.zh-CN.md                           # 简体中文首页（本文件）
 ├── CHANGELOG.md                              # 双语版本更新记录
@@ -145,20 +161,26 @@ flight-monitor/
 ├── LICENSE                                   # MIT 开源协议
 ├── pyproject.toml / uv.lock                  # PEP 621 打包配置（flight-monitor 与 flight-monitor-mcp，仅 3 依赖）
 ├── fcli.ps1 / fcli.sh                        # Windows 与 macOS/Linux 快速启动器
-├── AGENTS.md                                 # Agent 协作规则与安全红线
+├── AGENTS.md                                 # Antigravity 版协作规则与安全红线
 ├── flight_monitor/                           # 可直接 uvx / pip 安装的命令与 MCP 入口包
-├── .github/workflows/                        # CI、线上巡检、GitHub Pages 与 PyPI 发布流水线
+├── .github/workflows/                        # CI（同时验证双版本）、线上巡检、GitHub Pages 与 PyPI 发布流水线
 ├── docs/
 │   ├── assets/flight-monitor-logo.svg        # 品牌矢量图标
 │   ├── pages/index.html                      # GitHub Pages 零 CDN 双语在线演示入口页
 │   ├── images/zh/ & docs/images/en/          # 中英分离的高清 WebP 实景展示图
 │   ├── examples/                             # 脱敏真实生成的中/英文交互 HTML 看板与多表 Excel 样例
-│   └── 机票比价监控规则_Antigravity版_v1.0.md # 完整中文执行规范
-└── .agents/skills/flight-monitor/
-    ├── SKILL.md                              # 5 阶段 Agent 执行流程
-    ├── assets/                               # 405 机场库、54 航司托运库、全球 40+ 多护照与 199 国签证库
-    ├── scripts/                              # CLI、大区与 Smart DIY3 引擎、HTML/Excel/ICS 导出器与 MCP Server
-    └── tests/                                # 37 组单元与端到端测试套件
+│   └── 机票比价监控规则_Antigravity版_v1.0.md # 完整中文执行规范（Antigravity 版）
+├── .agents/skills/flight-monitor/
+│   ├── SKILL.md                              # 5 阶段 Antigravity 执行流程
+│   ├── assets/                               # 405 机场库、54 航司托运库、全球 40+ 多护照与 199 国签证库
+│   ├── scripts/                              # CLI、大区与 Smart DIY3 引擎、HTML/Excel/ICS 导出器与 MCP Server
+│   └── tests/                                # 38 组单元与端到端测试套件
+└── gemini-app/                               # Gemini App 适用版（独立隔离目录，42 组测试）
+    ├── README.md / README.zh-CN.md           # Gemini App 适用版中英文首页
+    ├── AGENTS.md                             # Gemini App 适用版规则与本机 Chrome CDP 前置门禁
+    ├── fcli.ps1 / fcli.sh / pyproject.toml   # 独立启动器与依赖锁文件
+    ├── docs/                                 # Gemini App 版中英文规范与样例
+    └── .agents/skills/flight-monitor/        # 含 cdp_verifier.py、evidence_compressor.py 与 Fare Viewer v2
 ```
 
 *（运行时生成的 `monitors/` 与 `exports/` 目录已加入 `.gitignore`，个人查票记录、SQLite 账本、HTML 看板、Excel 和 L3 核价截图永远留在你本机。）*

@@ -52,5 +52,13 @@ jobs:
         shell: pwsh
         run: .\fcli.ps1 doctor
 
-      - name: Run unit & end-to-end test suite
+      - name: Run unit & end-to-end test suite (Antigravity Edition)
         run: uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/tests -p "test_*.py" -v
+
+      - name: Verify Gemini App Edition lockfile, doctor & test suite
+        working-directory: gemini-app
+        run: |
+          uv lock --check
+          uv sync --frozen
+          uv run python -B -X utf8 .agents/skills/flight-monitor/scripts/flight_cli.py doctor
+          uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/tests -p "test_*.py" -v

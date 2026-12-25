@@ -30,6 +30,10 @@ exports/
 !docs/examples/*.xlsx
 !docs/examples/*.html
 !docs/pages/*.html
+!gemini-app/docs/images/**/*.webp
+!gemini-app/docs/examples/*.xlsx
+!gemini-app/docs/examples/*.html
+!gemini-app/docs/pages/*.html
 
 # OS / Editor
 .DS_Store

@@ -1,6 +1,6 @@
-# Flight Monitor — Workflow Architecture & Operational Guide (v1.0)
+# Flight Monitor — Workflow Architecture & Operational Guide (v1.0 · Antigravity Edition)
 
-> Applies to **general AI agents** with browser and terminal execution capabilities. Automation and browser isolation examples below use **Antigravity** as the reference workspace; adapt the browser/scheduler bindings to any agent platform you prefer.
+> **Target Tool**: This root edition is built for **Google Antigravity** (using Antigravity's built-in isolated `webview_browser` subagent, Sidecar `<automation-card>`, and File Preview sidebar). If you use **Gemini App** (local Chrome CDP workflow), use the isolated **[`gemini-app/`](../gemini-app/README.md)** directory instead.
 >
 > Full 13-section Chinese specification: [机票比价监控规则_Antigravity版_v1.0.md](机票比价监控规则_Antigravity版_v1.0.md)
 

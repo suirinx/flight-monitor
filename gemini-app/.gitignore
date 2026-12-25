@@ -1,0 +1,37 @@
+# Python / uv / packaging
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime monitor data & local query exports (SQLite, screenshots, exported Excel/HTML, logs)
+monitors/
+exports/
+*.sqlite
+*.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.xlsx
+*.html
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.log
+
+# Keep curated public showcase assets tracked in git
+!docs/images/**/*.webp
+!docs/examples/*.xlsx
+!docs/examples/*.html
+!docs/pages/*.html
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -6,17 +6,29 @@
 
 Find genuinely cheap flights across whole regions — verified live before you book.
 
-[![Release](https://img.shields.io/github/v/release/suirinx/flight-monitor?style=flat-square&color=0f766e&label=Release)](https://github.com/suirinx/flight-monitor/releases/latest)
+[![Release](https://img.shields.io/github/v/release/suirinx/flight-monitor?style=flat-square&color=0f766e&label=Antigravity%20Edition)](https://github.com/suirinx/flight-monitor/releases/latest)
+[![Gemini App Edition](https://img.shields.io/badge/Gemini%20App%20Edition-gemini--app%2F-1d4ed8?style=flat-square)](./gemini-app/README.md)
 [![CI](https://img.shields.io/github/actions/workflow/status/suirinx/flight-monitor/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml)
 [![Live Demo](https://img.shields.io/badge/Demo-Interactive%20Dashboard-0284c7?style=flat-square)](https://suirinx.github.io/flight-monitor/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](./LICENSE)
 [![Read-Only: Never Books](https://img.shields.io/badge/Safety-Read--Only%20%C2%B7%20Never%20Books-0f172a?style=flat-square)](./PRIVACY.md)
 
-**[Live Demo](https://suirinx.github.io/flight-monitor/) · [Get started](#get-started) · [What’s new](./CHANGELOG.md) · [简体中文](./README.zh-CN.md)**
+**[Choose Your Edition](#choose-your-edition) · [Live Demo](https://suirinx.github.io/flight-monitor/) · [Get started](#get-started) · [What’s new](./CHANGELOG.md) · [简体中文](./README.zh-CN.md)**
 
 <img src="./docs/images/en/html-dashboard.webp" alt="Flight Monitor interactive offline deal dashboard" width="100%" />
 
 </div>
+
+## Choose your edition
+
+Flight Monitor ships **two strictly isolated editions** for different AI tools (like iOS vs Android) — pick the directory that matches the app you use:
+
+| Edition | Built For | Location | How Browser Verification Works | Key Highlights |
+| :--- | :--- | :--- | :--- | :--- |
+| **Antigravity Edition** *(v1.2.3 · Default)* | **Google Antigravity** (plus standalone `uvx` CLI & local MCP) | Repo root (`.`) | Built-in isolated `webview_browser` / `browser` subagent (up to 2 staggered workers) + optional Chrome DevTools MCP | Rev 26 Master-Detail Split-Pane HTML Workbench (5 boards incl. `All Searched`), Antigravity Sidecar `<automation-card>` & File Preview sidebar, `uvx` / wheel packaging (`38` test suites) |
+| **Gemini App Edition** | **Gemini App** (and local-Chrome CLI agents without Antigravity's browser subagent) | [`gemini-app/`](./gemini-app/README.md) | Zero-dependency local Chrome CDP verifier (`cdp_verifier.py` / `verify-cdp`, strict loopback `127.0.0.1` / `::1`) | Standalone `verify-cdp` + `evidence_compressor.py`, `--depart-after` 3-layer earliest-departure guard, `--gf-currency auto` fallback, Hidden-City (throwaway-ticket) audit, `flight-monitor-fare-viewer-v2` (`42` test suites) |
+
+> **Isolation guarantee**: The two editions live in separate trees and never interfere with each other. Open the **repo root** in Google Antigravity, or open **[`gemini-app/`](./gemini-app/README.md)** directly in Gemini App.
 
 ## Is that low fare still cheap once you check bags, transfers, and visas?
 
@@ -54,7 +66,8 @@ Requires **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)** *(3 tiny runt
 | Method | Best for | Setup |
 | :--- | :--- | :--- |
 | **Instant run (`uvx`)** | Trying a live search in 30 seconds without cloning | Run `uvx` directly from GitHub |
-| **AI Agent Workspace *(Recommended)*** | Full guided chat, real Chrome cross-checks & L3 checkout proof | `git clone` + `uv sync`, then open in Antigravity |
+| **Google Antigravity Workspace *(Recommended · Root)*** | Guided chat, built-in `webview_browser` cross-checks, L3 proof & File Preview sidebar | `git clone` + `uv sync`, then open the repo root in **Antigravity** |
+| **Gemini App Workspace *([`gemini-app/`](./gemini-app/README.md))*** | Running in **Gemini App** with local Chrome CDP (`verify-cdp`) & Hidden-City audit | `git clone`, `cd gemini-app` + `uv sync`, then open `gemini-app/` in **Gemini App** |
 | **Local MCP Server** | Plugging flight search & buy-timing tools into any MCP client | One JSON block using `flight-monitor-mcp` |
 
 **Try without cloning (`uvx`):**
@@ -132,12 +145,15 @@ flight-monitor ingest <task_key> --run-id <run_id> --input quotes.json --export-
 flight-monitor buy-advice <task_key> --lang en
 flight-monitor notify <task_key> --provider telegram --webhook-url <https_url> --chat-id <id> --dry-run
 
-# Run all 37 cross-platform unit & end-to-end test suites
+# Run all 38 cross-platform unit & end-to-end test suites (Antigravity Edition)
 uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/tests -p "test_*.py" -v
+
+# Run all 42 test suites for the isolated Gemini App Edition
+cd gemini-app && uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/tests -p "test_*.py" -v
 ```
 
 ```text
-flight-monitor/
+flight-monitor/                               # Antigravity Edition (v1.2.3, default root)
 ├── README.md                                 # English homepage (this file)
 ├── README.zh-CN.md                           # Simplified Chinese homepage
 ├── CHANGELOG.md                              # Bilingual release history
@@ -145,20 +161,26 @@ flight-monitor/
 ├── LICENSE                                   # MIT License
 ├── pyproject.toml / uv.lock                  # PEP 621 package (flight-monitor & flight-monitor-mcp, 3 deps)
 ├── fcli.ps1 / fcli.sh                        # Fast Windows & POSIX launchers
-├── AGENTS.md                                 # Agent guardrails & safety rules
+├── AGENTS.md                                 # Antigravity Edition guardrails & safety rules
 ├── flight_monitor/                           # Packaged CLI & MCP entrypoints for uvx / pip
-├── .github/workflows/                        # CI, live canary, GitHub Pages & PyPI release workflows
+├── .github/workflows/                        # CI (tests both editions), canary, GitHub Pages & PyPI workflows
 ├── docs/
 │   ├── assets/flight-monitor-logo.svg        # Brand mark
 │   ├── pages/index.html                      # GitHub Pages zero-CDN bilingual demo launcher
 │   ├── images/en/ & docs/images/zh/          # Language-separated WebP visuals
 │   ├── examples/                             # Sanitized EN & ZH sample .html & .xlsx files
-│   └── workflow-spec.en.md                   # Detailed English architecture & rules guide
-└── .agents/skills/flight-monitor/
-    ├── SKILL.md                              # 5-stage agent execution workflow
-    ├── assets/                               # 405 airports, 54 baggage fees, 40+ passport & 199-country visa DBs
-    ├── scripts/                              # CLI, regional & Smart DIY3 engine, HTML/Excel/ICS exporters & MCP server
-    └── tests/                                # 37 comprehensive unit & end-to-end test suites
+│   └── workflow-spec.en.md                   # Detailed English architecture & rules guide (Antigravity Edition)
+├── .agents/skills/flight-monitor/
+│   ├── SKILL.md                              # 5-stage Antigravity execution workflow
+│   ├── assets/                               # 405 airports, 54 baggage fees, 40+ passport & 199-country visa DBs
+│   ├── scripts/                              # CLI, regional & Smart DIY3 engine, HTML/Excel/ICS exporters & MCP server
+│   └── tests/                                # 38 unit & end-to-end test suites
+└── gemini-app/                               # Isolated Gemini App Edition (standalone directory, 42 test suites)
+    ├── README.md / README.zh-CN.md           # Gemini App Edition guides (EN / ZH)
+    ├── AGENTS.md                             # Gemini App Edition rules & Chrome CDP preflight
+    ├── fcli.ps1 / fcli.sh / pyproject.toml   # Independent launchers & lockfile
+    ├── docs/                                 # Gemini App workflow specs & sample outputs
+    └── .agents/skills/flight-monitor/        # Includes cdp_verifier.py, evidence_compressor.py & Fare Viewer v2
 ```
 
 *(Runtime folders `monitors/` and `exports/` are `.gitignore`d so personal searches, SQLite ledgers, dashboards, Excel files, and checkout screenshots always stay strictly on your machine.)*

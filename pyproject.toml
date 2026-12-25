@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "flight-monitor"
 version = "1.2.3"
-description = "Zero-API-key multi-airport flight search, Smart DIY3 open-jaw stitcher, 54-airline baggage estimates, 199-country multi-passport visa alerts, SQLite buy-timing advisor, bilingual Excel/HTML/ICS exports, and local MCP server."
+description = "Antigravity Edition — Zero-API-key multi-airport flight search, Smart DIY3 open-jaw stitcher, 54-airline baggage estimates, 199-country multi-passport visa alerts, SQLite buy-timing advisor, bilingual Excel/HTML/ICS exports, and local MCP server."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Flight Monitor Contributors" }]
@@ -56,7 +56,10 @@ flight-monitor = "flight_monitor.cli:main"
 flight-monitor-mcp = "flight_monitor.mcp:main"
 
 [tool.hatch.build]
-exclude = ["**/__pycache__", "*.py[cod]"]
+exclude = ["**/__pycache__", "*.py[cod]", "/gemini-app", "gemini-app/**"]
+
+[tool.hatch.build.targets.sdist]
+exclude = ["/gemini-app", "gemini-app/**"]
 
 [tool.hatch.build.targets.sdist.force-include]
 ".agents/skills/flight-monitor/scripts" = ".agents/skills/flight-monitor/scripts"

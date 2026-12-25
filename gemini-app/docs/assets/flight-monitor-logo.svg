@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Flight Monitor">
+  <defs>
+    <!-- Deep midnight-ocean squircle sheen -->
+    <radialGradient id="fmBgSheen" cx="28%" cy="22%" r="78%">
+      <stop offset="0%" stop-color="#1A3F52" stop-opacity="0.95" />
+      <stop offset="52%" stop-color="#0E2030" stop-opacity="0.98" />
+      <stop offset="100%" stop-color="#09131E" stop-opacity="1" />
+    </radialGradient>
+
+    <linearGradient id="fmRimLight" x1="12%" y1="6%" x2="88%" y2="94%">
+      <stop offset="0%" stop-color="#99F6E4" stop-opacity="0.34" />
+      <stop offset="48%" stop-color="#38BDF8" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#E8D298" stop-opacity="0.22" />
+    </linearGradient>
+
+    <!-- Subtle compass / globe ring -->
+    <linearGradient id="fmMeridian" x1="18%" y1="12%" x2="86%" y2="88%">
+      <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0.32" />
+      <stop offset="55%" stop-color="#38BDF8" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#D4B46A" stop-opacity="0.24" />
+    </linearGradient>
+
+    <!-- Primary flight trajectory gradient -->
+    <linearGradient id="fmArcMain" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.25" />
+      <stop offset="45%" stop-color="#2DD4BF" stop-opacity="0.92" />
+      <stop offset="100%" stop-color="#7DD3FC" stop-opacity="1" />
+    </linearGradient>
+
+    <!-- Secondary open-jaw return arc -->
+    <linearGradient id="fmArcReturn" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E8D298" stop-opacity="0.62" />
+      <stop offset="100%" stop-color="#5EEAD4" stop-opacity="0.18" />
+    </linearGradient>
+
+    <!-- Warm ivory-champagne aircraft wing -->
+    <linearGradient id="fmWing" x1="10%" y1="10%" x2="90%" y2="90%">
+      <stop offset="0%" stop-color="#FFFDF8" />
+      <stop offset="52%" stop-color="#F2E7CF" />
+      <stop offset="100%" stop-color="#D6B872" />
+    </linearGradient>
+
+    <linearGradient id="fmWingShadow" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#D6B872" />
+      <stop offset="100%" stop-color="#A88645" />
+    </linearGradient>
+
+    <!-- Luminous deal-verified star spark -->
+    <radialGradient id="fmStarHalo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#99F6E4" stop-opacity="0.52" />
+      <stop offset="50%" stop-color="#D6B872" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#D6B872" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="fmStarFill" cx="46%" cy="44%" r="58%">
+      <stop offset="0%" stop-color="#FFFDF7" />
+      <stop offset="42%" stop-color="#BDF7E8" />
+      <stop offset="78%" stop-color="#E8D298" />
+      <stop offset="100%" stop-color="#D4B46A" />
+    </radialGradient>
+
+    <filter id="fmShadow" x="-18%" y="-18%" width="136%" height="136%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#03080E" flood-opacity="0.58" />
+    </filter>
+
+    <filter id="fmGlow" x="-45%" y="-45%" width="190%" height="190%">
+      <feDropShadow dx="0" dy="0" stdDeviation="14" flood-color="#99F6E4" flood-opacity="0.5" />
+    </filter>
+  </defs>
+
+  <!-- Base Squircle -->
+  <g id="fm-squircle-bg">
+    <rect x="16" y="16" width="992" height="992" rx="232" ry="232" fill="#09131E" />
+    <rect x="16" y="16" width="992" height="992" rx="232" ry="232" fill="url(#fmBgSheen)" />
+    <rect x="20" y="20" width="984" height="984" rx="228" ry="228" fill="none" stroke="url(#fmRimLight)" stroke-width="6" />
+  </g>
+
+  <!-- Minimalist Globe / Compass Meridians -->
+  <g id="fm-globe-ring" fill="none" stroke="url(#fmMeridian)">
+    <circle cx="512" cy="512" r="326" stroke-width="14" stroke-dasharray="1420 260" stroke-dashoffset="-140" stroke-linecap="round" />
+    <ellipse cx="512" cy="512" rx="326" ry="148" transform="rotate(-24 512 512)" stroke-width="5" stroke-opacity="0.55" />
+    <ellipse cx="512" cy="512" rx="156" ry="326" transform="rotate(-24 512 512)" stroke-width="4" stroke-opacity="0.35" />
+  </g>
+
+  <!-- Dual-Hub Open-Jaw Flight Trajectories -->
+  <g id="fm-trajectories" fill="none">
+    <!-- Secondary open-jaw return arc -->
+    <path
+      d="M 684 440 C 618 594, 492 678, 354 708"
+      stroke="url(#fmArcReturn)"
+      stroke-width="14"
+      stroke-linecap="round"
+      stroke-dasharray="22 28"
+    />
+    <!-- Primary outbound great-circle arc -->
+    <path
+      d="M 272 646 C 338 476, 474 378, 634 364"
+      stroke="url(#fmArcMain)"
+      stroke-width="24"
+      stroke-linecap="round"
+      filter="url(#fmShadow)"
+    />
+    <!-- Origin hub marker -->
+    <circle cx="272" cy="646" r="34" fill="#2DD4BF" fill-opacity="0.22" />
+    <circle cx="272" cy="646" r="18" fill="#FFFDF8" stroke="#2DD4BF" stroke-width="6" />
+    <!-- Secondary open-jaw hub marker -->
+    <circle cx="354" cy="708" r="12" fill="#E8D298" fill-opacity="0.88" />
+  </g>
+
+  <!-- Sleek Minimalist Aircraft Silhouette -->
+  <g id="fm-aircraft" transform="translate(656, 360) rotate(-18)" filter="url(#fmShadow)">
+    <!-- Main sculpted delta wing -->
+    <path
+      d="M 118 0
+         L -78 -78
+         Q -92 -83, -84 -68
+         L -44 -6
+         L -108 18
+         L -44 26
+         L -72 78
+         Q -80 92, -66 86
+         Z"
+      fill="url(#fmWing)"
+    />
+    <!-- Subtle inner fuselage crease -->
+    <path
+      d="M 118 0 L -44 -6 L -34 10 Z"
+      fill="url(#fmWingShadow)"
+      fill-opacity="0.48"
+    />
+  </g>
+
+  <!-- Deal-Verified 4-Pointed Star Spark -->
+  <g id="fm-verified-star">
+    <circle cx="764" cy="248" r="76" fill="url(#fmStarHalo)" />
+    <path
+      filter="url(#fmGlow)"
+      d="M 764 196
+         C 768 226, 780 244, 814 248
+         C 780 252, 768 270, 764 300
+         C 760 270, 748 252, 714 248
+         C 748 244, 760 226, 764 196 Z"
+      fill="url(#fmStarFill)"
+      stroke="#FFFDF7"
+      stroke-opacity="0.5"
+      stroke-width="2"
+    />
+  </g>
+</svg>

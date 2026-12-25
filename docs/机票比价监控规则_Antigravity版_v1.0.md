@@ -1,8 +1,8 @@
-# 机票比价与监控执行规范 v1.0（通用 AI Agent 工作流 · Antigravity 示例）
+# 机票比价与监控执行规范 v1.0（Google Antigravity 适用版）
 
-修订日期 2026 年 12 月 23 日　｜　通用 AI Agent 工程执行规范（以 Antigravity 为例）　｜　[English Guide](workflow-spec.en.md)　｜　单程、往返、开口程及多城市
+修订日期 2026 年 12 月 25 日　｜　适用工具：**Google Antigravity**（独立隔离的 Gemini App 版见 [`../gemini-app/`](../gemini-app/README.zh-CN.md)）　｜　[English Guide](workflow-spec.en.md)　｜　单程、往返、开口程及多城市
 
-> 本规范面向具备终端与浏览器能力的通用 AI Agent（文中工具与自动化示例以 Antigravity 工作区为例，可按需映射到任意 Agent 平台）。读取规则本身不启动监控，也不创建定时任务；只有用户明确要求创建或开始监控具体航线，才初始化航线目录与定时自动化（且新建自动化默认 **`DISABLED`**，须由用户亲自启用）。全程只查不订、不填证件与付款信息、不付款、不绕过验证码。
+> 本规范面向 **Google Antigravity** 工作区（内置隔离 `webview_browser` 子代理、Sidecar `<automation-card>` 与 File Preview 侧栏）；使用 **Gemini App** 请移步仓库内独立隔离的 [`gemini-app/`](../gemini-app/README.zh-CN.md) 目录。读取规则本身不启动监控，也不创建定时任务；只有用户明确要求创建或开始监控具体航线，才初始化航线目录与定时自动化（且新建自动化默认 **`DISABLED`**，须由用户亲自启用）。全程只查不订、不填证件与付款信息、不付款、不绕过验证码。
 
 ---
 

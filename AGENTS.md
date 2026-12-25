@@ -1,6 +1,8 @@
-# Flight Monitor 项目协作规则（v1.0）
+# Flight Monitor 项目协作规则（v1.0 · Antigravity 适用版）
 
-适用于通用 AI Agent 工作流（以下以 Antigravity 为参考示例），仅生效于本工作区（`flight-monitor`）。见 [中文规范](docs/机票比价监控规则_Antigravity版_v1.0.md) ｜ [English Guide](docs/workflow-spec.en.md) ｜ [执行流程](.agents/skills/flight-monitor/SKILL.md)。
+> **适用工具**：本根目录为 **Google Antigravity 适用版**（使用 Antigravity 内置隔离 `webview_browser` 子代理、Sidecar `<automation-card>` 与 File Preview 侧栏）。如使用 **Gemini App**，请改用独立隔离目录 [`gemini-app/`](gemini-app/README.zh-CN.md)。
+
+仅生效于本工作区（`flight-monitor`）。见 [中文规范](docs/机票比价监控规则_Antigravity版_v1.0.md) ｜ [English Guide](docs/workflow-spec.en.md) ｜ [执行流程](.agents/skills/flight-monitor/SKILL.md)。
 
 ## 1. 安全与合规红线
 - **只查不订不付款**：仅查核、落盘与汇报；严禁下单、填证件/护照/银行卡/支付密码或付款。
