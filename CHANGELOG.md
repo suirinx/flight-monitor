@@ -1,11 +1,11 @@
 # 更新记录 · What’s new
 
-## [Unreleased]
+## [1.2.3] · 2026-12-25
 
-- **离线 HTML 看板升级为分栏比价工作台**：左侧航班列表 + 右侧深青登机牌详情（点阵地图航线、飞行/中转占比条、纵向航程时间轴、行李/签证/抵达余量元数据），新增出发日最低价横条、「全部检索」底表榜单、多条件筛选与排序（含 `预估含托运` / `抵达余量`）、最多 3 方案并排对比、价格走势弹窗与手机端底部抽屉；继续保持严格离线 CSP、零外部 CDN 与 `--lang en` 零中文字符。
+- **离线 HTML 看板升级为分栏比价工作台（Rev 26）**：左侧航班列表 + 右侧深青登机牌详情（点阵地图航线、飞行/中转占比条、纵向航程时间轴、行李/签证/抵达余量元数据），新增出发日最低价横条、「全部检索」底表榜单、多条件筛选与排序（含 `预估含托运` / `抵达余量`）、最多 3 方案并排对比、价格走势弹窗与手机端底部抽屉；继续保持严格离线 CSP、零外部 CDN 与 `--lang en` 零中文字符。
 - **全量检索底表解析与时刻修复**：正确解析 `EVAL|*` 行程明细（`【...】` 前缀、`→`、`航程`、`↳` 中转）、跨年月份滚动与 3 段以上航程；抵达截止余量按所属航段计算，超过截止时间明确显示「超截止」。
-- **在线演示与样例同步**：在线演示页、`docs/examples` 中英样例 HTML 与 README 截图已按新工作台重新生成（同一份合成演示数据，与样例 Excel 完全一致）。
-- **Split-pane flight workbench (EN)**: The offline HTML dashboard is now a master-detail workbench with a departure-date price strip, an All Searched board, richer filters and sorting (incl. Est. +20kg Bag and Cutoff Buffer), a boarding-pass inspector with flight/layover bars and segment timeline, 3-way compare, trend modal, and a mobile bottom sheet. Archive parsing, cross-year dates, and per-leg cutoff buffers were fixed; the live demo, sample HTML files, and README screenshots were regenerated.
+- **仓库首页、信任文档与在线演示焕新**：新增矢量品牌图标、`PRIVACY.md`、`SECURITY.md`、`CONTRIBUTING.md` 与 `CHANGELOG.md`，重构中英文 README 与 GitHub Pages 在线演示页，并同步刷新中英样例 HTML 与展示截图。
+- **Split-pane offline HTML flight workbench & storefront refresh (EN)**: Upgrades the zero-CDN offline HTML report to a master-detail workbench (departure-date price strip, 5 boards incl. All Searched, rich filters & Est. +20kg Bag / Cutoff Buffer sorting, boarding-pass inspector with flight/layover bar & timeline, 3-way compare, trend modal, and mobile bottom sheet), fixes `EVAL|*` archive schedule parsing, cross-year rollovers, and per-leg cutoff buffers, and refreshes the README storefront, brand SVG, trust docs (`PRIVACY.md` / `SECURITY.md` / `CONTRIBUTING.md`), live GitHub Pages demo, and sample files.
 
 ## [1.2.2] · 2026-12-23
 
