@@ -6,29 +6,30 @@
 
 在整片区域里找出真正买得到的低价机票，付款前替你核清托运、转机与签证。
 
-[![Antigravity 版](https://img.shields.io/github/v/release/suirinx/flight-monitor?style=flat-square&color=0f766e&label=Antigravity%20%E7%89%88)](https://github.com/suirinx/flight-monitor/releases/latest)
-[![Gemini App 版](https://img.shields.io/badge/Gemini%20App%20%E7%89%88-gemini--app%2F-1d4ed8?style=flat-square)](./gemini-app/README.zh-CN.md)
+[![下载 Antigravity 专用包](https://img.shields.io/badge/Antigravity%20%E4%B8%93%E7%94%A8%E5%8C%85-%E7%82%B9%E5%87%BB%E4%B8%8B%E8%BD%BD%20.zip-0f766e?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)
+[![下载 Gemini App 专用包](https://img.shields.io/badge/Gemini%20App%20%E4%B8%93%E7%94%A8%E5%8C%85-%E7%82%B9%E5%87%BB%E4%B8%8B%E8%BD%BD%20.zip-1d4ed8?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)
+[![版本](https://img.shields.io/github/v/release/suirinx/flight-monitor?style=flat-square&color=0f766e&label=Release)](https://github.com/suirinx/flight-monitor/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/suirinx/flight-monitor/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml)
 [![在线演示](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E4%BD%93%E9%AA%8C-%E4%BA%A4%E4%BA%92%E7%9C%8B%E6%9D%BF-0284c7?style=flat-square)](https://suirinx.github.io/flight-monitor/?lang=zh)
 [![MIT 许可](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-10b981?style=flat-square)](./LICENSE)
 [![只查不订安全](https://img.shields.io/badge/%E5%AE%89%E5%85%A8-%E5%8F%AA%E6%9F%A5%E4%B8%8D%E8%AE%A2%20%C2%B7%20%E6%9C%AC%E5%9C%B0%E4%BC%98%E5%85%88-0f172a?style=flat-square)](./PRIVACY.md)
 
-**[选择适用版本](#选择适用版本各-agent-独立隔离) · [在线体验](https://suirinx.github.io/flight-monitor/?lang=zh) · [快速开始](#快速开始) · [更新记录](./CHANGELOG.md) · [English](./README.md)**
+**[下载对应版本](#选择适用版本按工具独立下载零多余文件) · [在线体验](https://suirinx.github.io/flight-monitor/?lang=zh) · [快速开始](#快速开始) · [更新记录](./CHANGELOG.md) · [English](./README.md)**
 
 <img src="./docs/images/zh/html-dashboard.webp" alt="Flight Monitor 离线交互机票看板" width="100%" />
 
 </div>
 
-## 选择适用版本（各 Agent 独立隔离）
+## 选择适用版本（按工具独立下载，零多余文件）
 
-本仓库针对不同 AI Agent / 软件分别维护**独立隔离的版本目录**（类似 iOS 与 Android，互不干扰，后续还将持续适配更多 Agent），请按你使用的工具选择对应目录：
+本仓库针对不同 AI Agent 分别打成**独立的精简 Release 压缩包**（类似 iOS 与 Android，只含你所用工具的必需文件，不包含其他 Agent 目录、CI 或开发测试文件，解压即用，后续还将持续适配更多 Agent）：
 
-| 版本 | 适用工具 | 所在目录 | 浏览器双源核价方式 | 专属特性与测试 |
-| :--- | :--- | :--- | :--- | :--- |
-| **Antigravity 适用版** *（`v1.2.3` · 默认根目录）* | **Google Antigravity**（同时支持免克隆 `uvx` CLI 与本地 MCP 服务） | 仓库根目录（`.`） | 内置隔离 `webview_browser` / `browser` 子代理（双路错峰并发）+ 可选 Chrome DevTools MCP | Rev 26 分栏比价工作台（含「全部检索」5 榜、深青登机牌与 3 方案对比）、Sidecar `<automation-card>`、File Preview 侧栏预览、`uvx`/Wheel 发行（`38` 组测试） |
-| **Gemini App 适用版** | **Gemini App**（以及不带 Antigravity 内置浏览器的本地终端 + Chrome AI 工作流） | [`gemini-app/`](./gemini-app/README.zh-CN.md) | 零依赖本机 Chrome CDP 核验器（`cdp_verifier.py` / `verify-cdp`，严格仅连本机回环 `127.0.0.1` / `::1`） | 内置 `verify-cdp` 与 `evidence_compressor.py`、`--depart-after` 三层最早出发时刻拦截、`--gf-currency auto` 防 `"Oops"` 回退、甩尾/弃程票（Hidden-City）审计剥离、`flight-monitor-fare-viewer-v2`（`42` 组测试） |
+| 你使用的工具 | 直接下载专用包（推荐 · 免 Git） | 仅包含核心能力 | 详细说明 |
+| :--- | :--- | :--- | :--- |
+| **Google Antigravity** | **[下载 Antigravity 专用包 (.zip) ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** *（约 380 KB）* | 内置隔离浏览器双源核价、L3 截图存证、分栏比价工作台（含「全部检索」5 榜）、Sidecar 定时任务与 File Preview 侧栏 | 见下方 [快速开始](#快速开始) |
+| **Gemini App** | **[下载 Gemini App 专用包 (.zip) ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** *（约 415 KB）* | 零依赖本机 Chrome CDP 双源核价（`verify-cdp`）、`--depart-after` 三层早班拦截、甩尾/弃程票审计剥离、Fare Viewer v2 看板 | [Gemini App 专页 →](./gemini-app/README.zh-CN.md) |
 
-> **严格隔离说明**：各 Agent 版本各自拥有独立的规则、脚本、测试与样例，互不干扰。使用 **Google Antigravity** 请直接打开仓库根目录；使用 **Gemini App** 请直接进入并打开独立目录 **[`gemini-app/`](./gemini-app/README.zh-CN.md)**；后续新增其他 Agent 版本也将按同样方式独立目录隔离。
+> **零冗余承诺**：两个 Release 压缩包完全分离，下载任意一个都**不会**夹带另一个 Agent 版本、开发测试或仓库营销图。全部发行包与 SHA256 校验值见 [GitHub Releases](https://github.com/suirinx/flight-monitor/releases/latest)。
 
 ## 那张看似超低的机票，加上托运、转机和签证，还真的便宜吗？
 
@@ -63,14 +64,32 @@
 
 环境要求：**Python 3.11+** 与 **[uv](https://docs.astral.sh/uv/)** *（仅 3 个核心依赖，`< 80 ms` 启动；可选安装 `ffmpeg` 压缩 L3 截图）*。
 
-| 使用方式 | 适合谁 | 上手方式 |
+| 使用方式 | 适合谁 | 上手方式（零多余下载） |
 | :--- | :--- | :--- |
-| **免克隆体验（`uvx`）** | 30 秒先跑一次真实查票看看效果 | 直接在终端运行 `uvx` |
-| **Google Antigravity 工作区 *（推荐 · 根目录）*** | 使用 **Antigravity**，需要内置浏览器双源核价、L3 截图存证与侧栏预览 | `git clone` + `uv sync`，用 **Antigravity** 打开仓库根目录 |
-| **Gemini App 工作区 *（[`gemini-app/`](./gemini-app/README.zh-CN.md)）*** | 使用 **Gemini App**，配合本机 Chrome CDP（`verify-cdp`）与甩尾票审计 | `git clone`，进入 `gemini-app/` 后 `uv sync`，在 **Gemini App** 打开 `gemini-app/` |
-| **本地 MCP 服务** | 接入任意兼容 MCP 的 AI 客户端 | 一段 JSON 配置 `flight-monitor-mcp` |
+| **Google Antigravity 专用包 *（推荐）*** | 使用 **Antigravity**，需要内置浏览器双源核价、L3 截图存证与侧栏预览 | 点击下载 **[`flight-monitor-antigravity.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** → 解压 → `uv sync` → 用 **Antigravity** 打开 |
+| **Gemini App 专用包 *（推荐）*** | 使用 **Gemini App**，配合本机 Chrome CDP（`verify-cdp`）与甩尾票审计 | 点击下载 **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** → 解压 → `uv sync` → 用 **Gemini App** 打开 |
+| **免下载命令行体验（`uvx`）** | 30 秒在终端直接试跑一次真实查票 | 直接运行下方 `uvx` 命令，无需下载压缩包 |
+| **本地 MCP 服务** | 接入任意兼容 MCP 的 AI 客户端 | 粘贴下方 1 段 JSON 配置 `flight-monitor-mcp` |
 
-**免克隆直接体验（`uvx`）：**
+**1. Google Antigravity 用户（解压即用，不含 Gemini App 文件）：**
+
+1. 下载 **[`flight-monitor-antigravity.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** 并解压到本地目录。
+2. 在解压后的 `flight-monitor-antigravity/` 文件夹运行初始化与自检：
+   ```bash
+   cd flight-monitor-antigravity
+   uv sync
+
+   .\fcli.ps1 doctor       # Windows PowerShell
+   ./fcli.sh doctor        # macOS / Linux / Git Bash
+   ```
+3. 用 **Google Antigravity** 打开该文件夹，随口发一句：*“我想去旅游，帮我找最低价机票！”*
+
+**2. Gemini App 用户（解压即用，不含 Antigravity 文件）：**
+
+1. 下载 **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** 并解压到本地目录。
+2. 在解压后的 `flight-monitor-gemini-app/` 文件夹运行 `uv sync` 与 `.\fcli.ps1 doctor`（macOS/Linux 用 `./fcli.sh doctor`），然后按 [Gemini App 使用说明](./gemini-app/README.zh-CN.md) 启动独立本机 Chrome 调试端口并打开文件夹即可。
+
+**3. 命令行免下载体验（`uvx`）或接入本地 MCP 服务：**
 
 ```bash
 # 一键自检环境、405 座机场库、54 家航司托运库与全球多护照签证库
@@ -79,21 +98,6 @@ uvx --from git+https://github.com/suirinx/flight-monitor flight-monitor doctor
 # 终端直接体验 2 秒零 API Key 实时查票
 uvx --from git+https://github.com/suirinx/flight-monitor flight-monitor search --from STN --to BCN --depart 2027-01-16 --providers ryanair,kiwi
 ```
-
-**克隆为 AI Agent 工作区（推荐搭配 Antigravity）：**
-
-```bash
-git clone https://github.com/suirinx/flight-monitor.git
-cd flight-monitor
-uv sync
-
-.\fcli.ps1 doctor       # Windows PowerShell
-./fcli.sh doctor        # macOS / Linux / Git Bash
-```
-
-用 **Antigravity** 打开 `flight-monitor` 文件夹，随口发一句：*“我想去旅游，帮我找最低价机票！”*
-
-**作为标准本地 MCP 服务接入：**
 
 ```json
 {
@@ -117,7 +121,21 @@ Flight Monitor 会在多个独立票源间交叉核价、自动合并代码共�
 项目采用 [MIT 许可](./LICENSE)。查看[隐私与数据边界](./PRIVACY.md)、[安全政策](./SECURITY.md)、[更新记录](./CHANGELOG.md)、[完整中文执行规范](./docs/机票比价监控规则_Antigravity版_v1.0.md)，或[参与贡献](./CONTRIBUTING.md)。
 
 <details>
-<summary>进阶 CLI 命令、测试套件与目录结构</summary>
+<summary>开发者按需 Git 拉取、进阶 CLI 命令、测试套件与目录结构</summary>
+
+```bash
+# 如偏好 Git 更新而非下载压缩包，可用稀疏检出只拉所需版本（不下载多余目录）：
+# 仅拉取 Antigravity 版（排除 gemini-app/）
+git clone --filter=blob:none --no-checkout https://github.com/suirinx/flight-monitor.git flight-monitor-antigravity
+cd flight-monitor-antigravity && git sparse-checkout init --no-cone && git sparse-checkout set '/*' '!/gemini-app/' && git checkout
+
+# 仅拉取 Gemini App 版（只下载 gemini-app/）
+git clone --filter=blob:none --sparse https://github.com/suirinx/flight-monitor.git flight-monitor-gemini
+cd flight-monitor-gemini && git sparse-checkout set gemini-app
+
+# 本地重新构建两个独立的 Release 压缩包并自动自检
+uv run python -B -X utf8 .github/scripts/build_release_zips.py --out-dir dist --verify
+```
 
 ```powershell
 # 上海双场 ⇄ 全欧 39 城双向大区开口程 + 动态前 16 城往返 + Smart DIY3

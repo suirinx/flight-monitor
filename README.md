@@ -6,14 +6,15 @@
 
 Find genuinely cheap flights across whole regions — verified live before you book.
 
-[![Release](https://img.shields.io/github/v/release/suirinx/flight-monitor?style=flat-square&color=0f766e&label=Antigravity%20Edition)](https://github.com/suirinx/flight-monitor/releases/latest)
-[![Gemini App Edition](https://img.shields.io/badge/Gemini%20App%20Edition-gemini--app%2F-1d4ed8?style=flat-square)](./gemini-app/README.md)
+[![Download Antigravity Bundle](https://img.shields.io/badge/Antigravity%20Bundle-Download%20.zip-0f766e?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)
+[![Download Gemini App Bundle](https://img.shields.io/badge/Gemini%20App%20Bundle-Download%20.zip-1d4ed8?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)
+[![Release](https://img.shields.io/github/v/release/suirinx/flight-monitor?style=flat-square&color=0f766e&label=Release)](https://github.com/suirinx/flight-monitor/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/suirinx/flight-monitor/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/suirinx/flight-monitor/actions/workflows/ci.yml)
 [![Live Demo](https://img.shields.io/badge/Demo-Interactive%20Dashboard-0284c7?style=flat-square)](https://suirinx.github.io/flight-monitor/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](./LICENSE)
 [![Read-Only: Never Books](https://img.shields.io/badge/Safety-Read--Only%20%C2%B7%20Never%20Books-0f172a?style=flat-square)](./PRIVACY.md)
 
-**[Choose Your Edition](#choose-your-edition) · [Live Demo](https://suirinx.github.io/flight-monitor/) · [Get started](#get-started) · [What’s new](./CHANGELOG.md) · [简体中文](./README.zh-CN.md)**
+**[Download Your Edition](#choose-your-edition) · [Live Demo](https://suirinx.github.io/flight-monitor/) · [Get started](#get-started) · [What’s new](./CHANGELOG.md) · [简体中文](./README.zh-CN.md)**
 
 <img src="./docs/images/en/html-dashboard.webp" alt="Flight Monitor interactive offline deal dashboard" width="100%" />
 
@@ -21,14 +22,14 @@ Find genuinely cheap flights across whole regions — verified live before you b
 
 ## Choose your edition
 
-Flight Monitor maintains **strictly isolated editions** for different AI agents (like iOS vs Android, with more agent editions to follow) — pick the directory that matches the tool you use:
+Flight Monitor publishes **separate, slim standalone Release bundles** for each AI agent (like iOS vs Android, with more agent editions to follow) — download ONLY the files for your tool, with zero extra agent folders, CI workflows, tests, or marketing images:
 
-| Edition | Built For | Location | How Browser Verification Works | Key Highlights |
-| :--- | :--- | :--- | :--- | :--- |
-| **Antigravity Edition** *(v1.2.3 · Default)* | **Google Antigravity** (plus standalone `uvx` CLI & local MCP) | Repo root (`.`) | Built-in isolated `webview_browser` / `browser` subagent (up to 2 staggered workers) + optional Chrome DevTools MCP | Rev 26 Master-Detail Split-Pane HTML Workbench (5 boards incl. `All Searched`), Antigravity Sidecar `<automation-card>` & File Preview sidebar, `uvx` / wheel packaging (`38` test suites) |
-| **Gemini App Edition** | **Gemini App** (and local-Chrome CLI agents without Antigravity's browser subagent) | [`gemini-app/`](./gemini-app/README.md) | Zero-dependency local Chrome CDP verifier (`cdp_verifier.py` / `verify-cdp`, strict loopback `127.0.0.1` / `::1`) | Standalone `verify-cdp` + `evidence_compressor.py`, `--depart-after` 3-layer earliest-departure guard, `--gf-currency auto` fallback, Hidden-City (throwaway-ticket) audit, `flight-monitor-fare-viewer-v2` (`42` test suites) |
+| Your AI Tool | Direct Standalone Download *(Recommended · No Git)* | What's Inside | Guide |
+| :--- | :--- | :--- | :--- |
+| **Google Antigravity** | **[Download Antigravity Bundle (.zip) ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** *(~380 KB)* | Built-in isolated browser verification, L3 proof, split-pane HTML workbench (5 boards incl. `All Searched`), Sidecar `<automation-card>` & File Preview sidebar | See [Get started](#get-started) |
+| **Gemini App** | **[Download Gemini App Bundle (.zip) ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** *(~415 KB)* | Zero-dependency local Chrome CDP verifier (`verify-cdp`), `--depart-after` 3-layer earliest-departure guard, Hidden-City throwaway-ticket audit, Fare Viewer v2 | [Gemini App Guide →](./gemini-app/README.md) |
 
-> **Isolation guarantee**: Each agent edition lives in its own isolated tree and never interferes with others. Open the **repo root** in Google Antigravity, or open **[`gemini-app/`](./gemini-app/README.md)** directly in Gemini App. Future agent editions will follow the same isolated layout.
+> **Zero-bloat guarantee**: Each Release `.zip` is strictly isolated and contains only the runtime scripts, static airport/baggage/visa databases, and rules for that single agent. See [GitHub Releases](https://github.com/suirinx/flight-monitor/releases/latest) for both bundles and `SHA256SUMS.txt`.
 
 ## Is that low fare still cheap once you check bags, transfers, and visas?
 
@@ -63,14 +64,32 @@ Every search supports **open-jaw routes** (*fly into Madrid, home from Barcelona
 
 Requires **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)** *(3 tiny runtime dependencies, `< 80 ms` startup; optional `ffmpeg` for WebP screenshot compression)*.
 
-| Method | Best for | Setup |
+| Method | Best for | Setup *(Zero Extra Files)* |
 | :--- | :--- | :--- |
-| **Instant run (`uvx`)** | Trying a live search in 30 seconds without cloning | Run `uvx` directly from GitHub |
-| **Google Antigravity Workspace *(Recommended · Root)*** | Guided chat, built-in `webview_browser` cross-checks, L3 proof & File Preview sidebar | `git clone` + `uv sync`, then open the repo root in **Antigravity** |
-| **Gemini App Workspace *([`gemini-app/`](./gemini-app/README.md))*** | Running in **Gemini App** with local Chrome CDP (`verify-cdp`) & Hidden-City audit | `git clone`, `cd gemini-app` + `uv sync`, then open `gemini-app/` in **Gemini App** |
-| **Local MCP Server** | Plugging flight search & buy-timing tools into any MCP client | One JSON block using `flight-monitor-mcp` |
+| **Google Antigravity Bundle *(Recommended)*** | Using **Antigravity** with built-in browser cross-checks, L3 proof & File Preview sidebar | Download **[`flight-monitor-antigravity.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** → unzip → `uv sync` → open in **Antigravity** |
+| **Gemini App Bundle *(Recommended)*** | Using **Gemini App** with local Chrome CDP (`verify-cdp`) & Hidden-City audit | Download **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** → unzip → `uv sync` → open in **Gemini App** |
+| **Instant CLI run (`uvx`)** | Trying a live search in 30 seconds without downloading anything | Run one `uvx` command directly in your terminal |
+| **Local MCP Server** | Plugging flight search & buy-timing tools into any MCP client | Paste one JSON block using `flight-monitor-mcp` |
 
-**Try without cloning (`uvx`):**
+**1. Google Antigravity users (Antigravity files only — no Gemini App clutter):**
+
+1. Download **[`flight-monitor-antigravity.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** and unzip it.
+2. Initialize dependencies and run the self-check inside `flight-monitor-antigravity/`:
+   ```bash
+   cd flight-monitor-antigravity
+   uv sync
+
+   ./fcli.sh doctor        # macOS / Linux / Git Bash
+   .\fcli.ps1 doctor       # Windows PowerShell
+   ```
+3. Open `flight-monitor-antigravity` in **Google Antigravity** and say: *"I want to travel — help me find the cheapest flights!"*
+
+**2. Gemini App users (Gemini App files only — no Antigravity clutter):**
+
+1. Download **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** and unzip it.
+2. Run `uv sync` and `./fcli.sh doctor` (or `.\fcli.ps1 doctor`) inside `flight-monitor-gemini-app/`, then follow the [Gemini App Guide](./gemini-app/README.md) to launch an isolated Chrome CDP window and open the folder in **Gemini App**.
+
+**3. Try via CLI (`uvx`) or connect as a local MCP server:**
 
 ```bash
 # Check environment, 405 airports, 54 baggage carriers & 40+ passport visa rules
@@ -79,21 +98,6 @@ uvx --from git+https://github.com/suirinx/flight-monitor flight-monitor doctor
 # Run a 2-second zero-API-key flight search
 uvx --from git+https://github.com/suirinx/flight-monitor flight-monitor search --from STN --to BCN --depart 2027-01-16 --providers ryanair,kiwi
 ```
-
-**Clone as an AI Agent workspace (Antigravity):**
-
-```bash
-git clone https://github.com/suirinx/flight-monitor.git
-cd flight-monitor
-uv sync
-
-./fcli.sh doctor        # macOS / Linux / Git Bash
-.\fcli.ps1 doctor       # Windows PowerShell
-```
-
-Then open `flight-monitor` in your AI agent and simply say: *"I want to travel — help me find the cheapest flights!"*
-
-**Connect as a local MCP server:**
 
 ```json
 {
@@ -117,7 +121,21 @@ Live airfares can still shift by the minute. Flight Monitor stops strictly befor
 Flight Monitor uses the [MIT license](./LICENSE). Read the [privacy guide](./PRIVACY.md), [security policy](./SECURITY.md), [changelog](./CHANGELOG.md), and [detailed workflow specification](./docs/workflow-spec.en.md), or [contribute](./CONTRIBUTING.md).
 
 <details>
-<summary>Power-user CLI recipes, test suite &amp; repository layout</summary>
+<summary>Developer sparse-checkout, power-user CLI recipes, test suite &amp; repository layout</summary>
+
+```bash
+# Developers who prefer Git without downloading the other edition can use sparse-checkout:
+# Antigravity Edition only (excludes gemini-app/)
+git clone --filter=blob:none --no-checkout https://github.com/suirinx/flight-monitor.git flight-monitor-antigravity
+cd flight-monitor-antigravity && git sparse-checkout init --no-cone && git sparse-checkout set '/*' '!/gemini-app/' && git checkout
+
+# Gemini App Edition only (downloads only gemini-app/)
+git clone --filter=blob:none --sparse https://github.com/suirinx/flight-monitor.git flight-monitor-gemini
+cd flight-monitor-gemini && git sparse-checkout set gemini-app
+
+# Build & smoke-verify both isolated Release zip bundles locally
+uv run python -B -X utf8 .github/scripts/build_release_zips.py --out-dir dist --verify
+```
 
 ```bash
 # 39-hub bidirectional open-jaw + dynamic Top-16 round-trip + Smart DIY3 sweep

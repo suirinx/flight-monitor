@@ -1,5 +1,12 @@
 # 更新记录 · What’s new
 
+## [1.3.0] · 2026-12-25
+
+- **多 Agent 独立隔离架构与双专用精简 Release 包**：新增独立隔离的 **Gemini App 适用版**（[`gemini-app/`](./gemini-app/README.zh-CN.md)，含零依赖本机 Chrome CDP 核验器 `cdp_verifier.py` / `verify-cdp`、`evidence_compressor.py`、`--depart-after` 三层早班拦截、`--gf-currency auto` 回退、甩尾/弃程票审计剥离与 `flight-monitor-fare-viewer-v2`）。
+- **按工具独立分发（零多余文件）**：每次发布自动构建并自检两份精简独立压缩包——`flight-monitor-antigravity.zip`（约 380 KB，仅含 Antigravity 必需运行文件）与 `flight-monitor-gemini-app.zip`（约 415 KB，仅含 Gemini App 必需运行文件），自动剔除另一 Agent 版本、CI、测试与营销图，用户一键下载解压即用，无需 `git clone` 全仓库。
+- **用户视角首页与双套 CI 守护**：中英文 README 顶部与快速开始全面改为一键直链下载；GitHub Actions CI 同步校验两套版本全部 80 组测试（Antigravity 38 组 + Gemini App 42 组）与双压缩包构建自检。
+- **Multi-Agent Isolation & Separate Standalone Release Bundles (EN)**: Adds the isolated **Gemini App Edition** (`gemini-app/`, with zero-dependency local Chrome CDP `verify-cdp`, Hidden-City throwaway-ticket audit, `--depart-after` 3-layer guard & Fare Viewer v2) and ships two clean, zero-bloat Release zip packages (`flight-monitor-antigravity.zip` & `flight-monitor-gemini-app.zip`) so users download only the files for their exact AI tool.
+
 ## [1.2.3] · 2026-12-25
 
 - **离线 HTML 看板升级为分栏比价工作台（Rev 26）**：左侧航班列表 + 右侧深青登机牌详情（点阵地图航线、飞行/中转占比条、纵向航程时间轴、行李/签证/抵达余量元数据），新增出发日最低价横条、「全部检索」底表榜单、多条件筛选与排序（含 `预估含托运` / `抵达余量`）、最多 3 方案并排对比、价格走势弹窗与手机端底部抽屉；继续保持严格离线 CSP、零外部 CDN 与 `--lang en` 零中文字符。

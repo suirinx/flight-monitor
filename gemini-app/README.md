@@ -6,12 +6,12 @@
 
 Find genuinely cheap flights across whole regions in **Gemini App** — verified live via local Chrome CDP before you book.
 
-[![Target Tool: Gemini App](https://img.shields.io/badge/Built%20for-Gemini%20App%20%C2%B7%20Chrome%20CDP-1d4ed8?style=flat-square)](#what-makes-the-gemini-app-edition-different)
-[![Antigravity Edition](https://img.shields.io/badge/Antigravity%20Edition-Repo%20Root-0f766e?style=flat-square)](../README.md)
+[![Download Gemini App Bundle](https://img.shields.io/badge/Download%20Gemini%20App%20Bundle-.zip%20~415KB-1d4ed8?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)
+[![Antigravity Edition](https://img.shields.io/badge/Antigravity%20Edition-Main%20Page-0f766e?style=flat-square)](../README.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](./LICENSE)
 [![Read-Only: Never Books](https://img.shields.io/badge/Safety-Read--Only%20%C2%B7%20Never%20Books-0f172a?style=flat-square)](./PRIVACY.md)
 
-**[Why Gemini App Edition?](#what-makes-the-gemini-app-edition-different) · [Get started](#get-started) · [What’s new](./CHANGELOG.md) · [Antigravity Edition](../README.md) · [简体中文](./README.zh-CN.md)**
+**[Direct Download .zip ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip) · [Why Gemini App Edition?](#what-makes-the-gemini-app-edition-different) · [Get started](#get-started) · [What’s new](./CHANGELOG.md) · [Main Page](../README.md) · [简体中文](./README.zh-CN.md)**
 
 <img src="./docs/images/en/html-dashboard.webp" alt="Flight Monitor interactive offline deal dashboard" width="100%" />
 
@@ -59,24 +59,26 @@ Every search supports **open-jaw routes** (*fly into Madrid, home from Barcelona
 
 Requires **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)** *(3 tiny runtime dependencies, `< 80 ms` startup; optional `ffmpeg` for WebP screenshot compression)*.
 
-| Method | Best for | Setup |
+| Method | Best for | Setup *(Zero Extra Files)* |
 | :--- | :--- | :--- |
-| **Gemini App Workspace *(Recommended)*** | Full guided chat in **Gemini App** + local Chrome CDP (`verify-cdp`) cross-checks & L3 proof | `git clone`, `cd gemini-app`, `uv sync`, then open `gemini-app/` in **Gemini App** |
+| **Download Gemini App Bundle *(Recommended · No Git)*** | Using **Gemini App** without downloading Antigravity or developer test files | Download **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** → unzip → `uv sync` → open in **Gemini App** |
 | **Local Chrome CDP Verification (`verify-cdp`)** | Running automated loopback Chrome verification on Google Flights & Trip.com without Playwright | Launch isolated Chrome with `--remote-debugging-port=9222`, then run `.\fcli.ps1 verify-cdp` |
-| **Local MCP Server** | Plugging flight search & buy-timing tools into any MCP client | Point MCP config to `gemini-app` via `flight-monitor-mcp` |
+| **Local MCP Server** | Plugging flight search & buy-timing tools into any MCP client | Point MCP config to `flight-monitor-mcp` inside the unzipped folder |
 
-**Clone & set up the Gemini App Edition:**
+**1. Direct download & setup (no full-repo `git clone` needed):**
+
+1. Download **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** (~415 KB, Gemini App Edition only) and unzip it.
+2. Run dependency setup & self-check inside `flight-monitor-gemini-app/`:
 
 ```bash
-git clone https://github.com/suirinx/flight-monitor.git
-cd flight-monitor/gemini-app
+cd flight-monitor-gemini-app
 uv sync
 
 ./fcli.sh doctor        # macOS / Linux / Git Bash
 .\fcli.ps1 doctor       # Windows PowerShell
 ```
 
-**Start an isolated local Chrome CDP window before browser verification:**
+**2. Start an isolated local Chrome CDP window before browser verification:**
 
 ```powershell
 # Windows PowerShell (keeps your daily Chrome tabs and profile untouched)
@@ -86,9 +88,9 @@ uv sync
 .\fcli.ps1 verify-cdp --probe-only
 ```
 
-Then open `gemini-app/` in **Gemini App** and simply say: *"I want to travel — help me find the cheapest flights!"*
+3. Open `flight-monitor-gemini-app/` in **Gemini App** and simply say: *"I want to travel — help me find the cheapest flights!"*
 
-*(Using **Google Antigravity** instead? Switch to the root [Antigravity Edition](../README.md).)*
+*(Using **Google Antigravity** instead? Download **[`flight-monitor-antigravity.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** or return to the [Main Page](../README.md).)*
 
 ## Before you book
 

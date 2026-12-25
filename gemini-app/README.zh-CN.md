@@ -6,12 +6,12 @@
 
 专为 **Gemini App** 打造的离线优先 AI 机票比价工作流——通过本机 Chrome CDP 实核票价、托运、转机、签证与甩尾票风险。
 
-[![适用工具：Gemini App](https://img.shields.io/badge/%E9%80%82%E7%94%A8%E5%B7%A5%E5%85%B7-Gemini%20App%20%C2%B7%20Chrome%20CDP-1d4ed8?style=flat-square)](#gemini-app-适用版有何不同)
-[![Antigravity 适用版](https://img.shields.io/badge/Antigravity%20%E9%80%82%E7%94%A8%E7%89%88-%E4%BB%93%E5%BA%93%E6%A0%B9%E7%9B%AE%E5%BD%95-0f766e?style=flat-square)](../README.zh-CN.md)
+[![下载 Gemini App 专用包](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%20Gemini%20App%20%E4%B8%93%E7%94%A8%E5%8C%85-.zip%20%E7%BA%A6%20415KB-1d4ed8?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)
+[![Antigravity 适用版](https://img.shields.io/badge/Antigravity%20%E9%80%82%E7%94%A8%E7%89%88-%E5%89%8D%E5%BE%80%E4%B8%BB%E9%A1%B5-0f766e?style=flat-square)](../README.zh-CN.md)
 [![MIT 许可](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-10b981?style=flat-square)](./LICENSE)
 [![只查不订安全](https://img.shields.io/badge/%E5%AE%89%E5%85%A8-%E5%8F%AA%E6%9F%A5%E4%B8%8D%E8%AE%A2%20%C2%B7%20%E6%9C%AC%E5%9C%B0%E4%BC%98%E5%85%88-0f172a?style=flat-square)](./PRIVACY.md)
 
-**[Gemini App 版特性](#gemini-app-适用版有何不同) · [快速开始](#快速开始) · [更新记录](./CHANGELOG.md) · [返回 Antigravity 版](../README.zh-CN.md) · [English](./README.md)**
+**[直接下载专用包 ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip) · [Gemini App 版特性](#gemini-app-适用版有何不同) · [快速开始](#快速开始) · [更新记录](./CHANGELOG.md) · [返回主页](../README.zh-CN.md) · [English](./README.md)**
 
 <img src="./docs/images/zh/html-dashboard.webp" alt="Flight Monitor 离线交互机票看板" width="100%" />
 
@@ -59,24 +59,26 @@
 
 环境要求：**Python 3.11+** 与 **[uv](https://docs.astral.sh/uv/)** *（仅 3 个核心依赖，`< 80 ms` 启动；可选安装 `ffmpeg` 压缩 L3 截图）*。
 
-| 使用方式 | 适合谁 | 上手方式 |
+| 使用方式 | 适合谁 | 上手方式（零多余下载） |
 | :--- | :--- | :--- |
-| **Gemini App 工作区 *（推荐）*** | 在 **Gemini App** 中完整运行对话查票、本机 Chrome CDP 核价与甩尾票审计 | `git clone` 后进入 `gemini-app/` 执行 `uv sync`，在 **Gemini App** 打开 `gemini-app/` |
+| **下载 Gemini App 专用包 *（推荐 · 免 Git）*** | 在 **Gemini App** 中使用，只下载本版本必需文件（不含 Antigravity 目录与测试文件） | 点击下载 **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** → 解压 → `uv sync` → 用 **Gemini App** 打开 |
 | **本机 Chrome CDP 核价（`verify-cdp`）** | 无需安装 Playwright，直接连本机隔离 Chrome 做双源核价与 L3 截图 | 启动 `--remote-debugging-port=9222` 隔离 Chrome 后执行 `.\fcli.ps1 verify-cdp` |
-| **本地 MCP 服务** | 接入任意兼容 MCP 的客户端 | 指向 `gemini-app/` 内的 `flight-monitor-mcp` |
+| **本地 MCP 服务** | 接入任意兼容 MCP 的客户端 | 指向解压目录内的 `flight-monitor-mcp` |
 
-**克隆并初始化 Gemini App 适用版：**
+**1. 直接下载并初始化（无需 `git clone` 全仓库）：**
+
+1. 点击下载 **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)**（仅约 415 KB，不含 Antigravity 版与开发测试文件）并解压。
+2. 在解压后的 `flight-monitor-gemini-app/` 文件夹内运行：
 
 ```bash
-git clone https://github.com/suirinx/flight-monitor.git
-cd flight-monitor/gemini-app
+cd flight-monitor-gemini-app
 uv sync
 
 .\fcli.ps1 doctor       # Windows PowerShell
 ./fcli.sh doctor        # macOS / Linux / Git Bash
 ```
 
-**启动独立调试端口的本机 Chrome（不碰日常标签页与个人配置）：**
+**2. 启动独立调试端口的本机 Chrome（不碰日常标签页与个人配置）：**
 
 ```powershell
 # Windows PowerShell
@@ -86,9 +88,9 @@ uv sync
 .\fcli.ps1 verify-cdp --probe-only
 ```
 
-在 **Gemini App** 中打开 `gemini-app/` 文件夹，随口发一句：*“我想去旅游，帮我找最低价机票！”*
+3. 在 **Gemini App** 中打开 `flight-monitor-gemini-app/` 文件夹，随口发一句：*“我想去旅游，帮我找最低价机票！”*
 
-*（如果你使用的是 **Google Antigravity**，请直接前往仓库根目录的 [Antigravity 适用版](../README.zh-CN.md)。）*
+*（如果你使用的是 **Google Antigravity**，请直接下载 **[`flight-monitor-antigravity.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** 或前往 [主项目页](../README.zh-CN.md)。）*
 
 ## 出票之前
 
