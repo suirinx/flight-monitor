@@ -2,7 +2,7 @@
 
 <img src="./docs/assets/flight-monitor-logo.svg" alt="Flight Monitor" width="80" height="80" />
 
-# Flight Monitor
+# Flight Monitor — AI Flight Finder
 
 Find genuinely cheap flights across whole regions — verified live before you book.
 
@@ -21,14 +21,14 @@ Find genuinely cheap flights across whole regions — verified live before you b
 
 ## Choose your edition
 
-Flight Monitor ships **two strictly isolated editions** for different AI tools (like iOS vs Android) — pick the directory that matches the app you use:
+Flight Monitor maintains **strictly isolated editions** for different AI agents (like iOS vs Android, with more agent editions to follow) — pick the directory that matches the tool you use:
 
 | Edition | Built For | Location | How Browser Verification Works | Key Highlights |
 | :--- | :--- | :--- | :--- | :--- |
 | **Antigravity Edition** *(v1.2.3 · Default)* | **Google Antigravity** (plus standalone `uvx` CLI & local MCP) | Repo root (`.`) | Built-in isolated `webview_browser` / `browser` subagent (up to 2 staggered workers) + optional Chrome DevTools MCP | Rev 26 Master-Detail Split-Pane HTML Workbench (5 boards incl. `All Searched`), Antigravity Sidecar `<automation-card>` & File Preview sidebar, `uvx` / wheel packaging (`38` test suites) |
 | **Gemini App Edition** | **Gemini App** (and local-Chrome CLI agents without Antigravity's browser subagent) | [`gemini-app/`](./gemini-app/README.md) | Zero-dependency local Chrome CDP verifier (`cdp_verifier.py` / `verify-cdp`, strict loopback `127.0.0.1` / `::1`) | Standalone `verify-cdp` + `evidence_compressor.py`, `--depart-after` 3-layer earliest-departure guard, `--gf-currency auto` fallback, Hidden-City (throwaway-ticket) audit, `flight-monitor-fare-viewer-v2` (`42` test suites) |
 
-> **Isolation guarantee**: The two editions live in separate trees and never interfere with each other. Open the **repo root** in Google Antigravity, or open **[`gemini-app/`](./gemini-app/README.md)** directly in Gemini App.
+> **Isolation guarantee**: Each agent edition lives in its own isolated tree and never interferes with others. Open the **repo root** in Google Antigravity, or open **[`gemini-app/`](./gemini-app/README.md)** directly in Gemini App. Future agent editions will follow the same isolated layout.
 
 ## Is that low fare still cheap once you check bags, transfers, and visas?
 

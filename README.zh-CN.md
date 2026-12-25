@@ -2,7 +2,7 @@
 
 <img src="./docs/assets/flight-monitor-logo.svg" alt="Flight Monitor" width="80" height="80" />
 
-# Flight Monitor
+# AI 机票比价助手
 
 在整片区域里找出真正买得到的低价机票，付款前替你核清托运、转机与签证。
 
@@ -13,22 +13,22 @@
 [![MIT 许可](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-10b981?style=flat-square)](./LICENSE)
 [![只查不订安全](https://img.shields.io/badge/%E5%AE%89%E5%85%A8-%E5%8F%AA%E6%9F%A5%E4%B8%8D%E8%AE%A2%20%C2%B7%20%E6%9C%AC%E5%9C%B0%E4%BC%98%E5%85%88-0f172a?style=flat-square)](./PRIVACY.md)
 
-**[选择适用版本](#选择适用版本双软件独立隔离) · [在线体验](https://suirinx.github.io/flight-monitor/?lang=zh) · [快速开始](#快速开始) · [更新记录](./CHANGELOG.md) · [English](./README.md)**
+**[选择适用版本](#选择适用版本各-agent-独立隔离) · [在线体验](https://suirinx.github.io/flight-monitor/?lang=zh) · [快速开始](#快速开始) · [更新记录](./CHANGELOG.md) · [English](./README.md)**
 
 <img src="./docs/images/zh/html-dashboard.webp" alt="Flight Monitor 离线交互机票看板" width="100%" />
 
 </div>
 
-## 选择适用版本（双软件独立隔离）
+## 选择适用版本（各 Agent 独立隔离）
 
-本仓库针对两种不同的 AI 软件分别维护**两套完全独立隔离的版本**（类似 iOS 与 Android，互不干扰），请按你使用的工具选择对应目录：
+本仓库针对不同 AI Agent / 软件分别维护**独立隔离的版本目录**（类似 iOS 与 Android，互不干扰，后续还将持续适配更多 Agent），请按你使用的工具选择对应目录：
 
 | 版本 | 适用工具 | 所在目录 | 浏览器双源核价方式 | 专属特性与测试 |
 | :--- | :--- | :--- | :--- | :--- |
 | **Antigravity 适用版** *（`v1.2.3` · 默认根目录）* | **Google Antigravity**（同时支持免克隆 `uvx` CLI 与本地 MCP 服务） | 仓库根目录（`.`） | 内置隔离 `webview_browser` / `browser` 子代理（双路错峰并发）+ 可选 Chrome DevTools MCP | Rev 26 分栏比价工作台（含「全部检索」5 榜、深青登机牌与 3 方案对比）、Sidecar `<automation-card>`、File Preview 侧栏预览、`uvx`/Wheel 发行（`38` 组测试） |
 | **Gemini App 适用版** | **Gemini App**（以及不带 Antigravity 内置浏览器的本地终端 + Chrome AI 工作流） | [`gemini-app/`](./gemini-app/README.zh-CN.md) | 零依赖本机 Chrome CDP 核验器（`cdp_verifier.py` / `verify-cdp`，严格仅连本机回环 `127.0.0.1` / `::1`） | 内置 `verify-cdp` 与 `evidence_compressor.py`、`--depart-after` 三层最早出发时刻拦截、`--gf-currency auto` 防 `"Oops"` 回退、甩尾/弃程票（Hidden-City）审计剥离、`flight-monitor-fare-viewer-v2`（`42` 组测试） |
 
-> **严格隔离说明**：两套版本各自拥有独立的规则、脚本、测试与样例，绝不混用。使用 **Google Antigravity** 请直接打开仓库根目录；使用 **Gemini App** 请直接进入并打开独立目录 **[`gemini-app/`](./gemini-app/README.zh-CN.md)**。
+> **严格隔离说明**：各 Agent 版本各自拥有独立的规则、脚本、测试与样例，互不干扰。使用 **Google Antigravity** 请直接打开仓库根目录；使用 **Gemini App** 请直接进入并打开独立目录 **[`gemini-app/`](./gemini-app/README.zh-CN.md)**；后续新增其他 Agent 版本也将按同样方式独立目录隔离。
 
 ## 那张看似超低的机票，加上托运、转机和签证，还真的便宜吗？
 
