@@ -1443,27 +1443,41 @@ def cmd_query(args: argparse.Namespace) -> int:
     payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
     if not cfg.get("legs") and isinstance(payload.get("query"), dict):
         pq = payload["query"]
+
+        def _join_spec(val: Any, fallback: str) -> str:
+            if isinstance(val, list):
+                s = ",".join(str(x).strip().upper() for x in val if str(x).strip())
+                return s or fallback
+            s = str(val or "").strip()
+            return s or fallback
+
+        orig_spec = _join_spec(pq.get("origins") or pq.get("origin"), "ORIGIN")
+        dest_spec = _join_spec(pq.get("destinations") or pq.get("destination"), "DEST")
         dep_s = str(pq.get("departure_date") or "").strip()
         dep_e = str(pq.get("departure_date_end") or dep_s).strip()
         dep_after_loc = str(pq.get("depart_after_local") or "").strip()
         dep_after_tz = str(pq.get("depart_after_tz") or "Asia/Shanghai").strip() or "Asia/Shanghai"
         synth_legs: list[dict[str, Any]] = []
         if dep_s:
+            dep_win_1: dict[str, Any] = {
+                "start": dep_after_loc if dep_after_loc else f"{dep_s}T00:00:00",
+                "end": f"{dep_e}T23:59:59",
+                "tz": "LOCAL",
+            }
+            if dep_after_loc:
+                dep_win_1["start_tz"] = dep_after_tz
+                dep_win_1["end_tz"] = "LOCAL"
             leg1: dict[str, Any] = {
                 "leg_index": 1,
-                "origin": pq.get("origins") or "ORIGIN",
-                "destination": pq.get("destinations") or "DEST",
-                "departure_windows": [{
-                    "start": dep_after_loc if dep_after_loc else f"{dep_s}T00:00:00",
-                    "end": f"{dep_e}T23:59:59",
-                    "tz": dep_after_tz,
-                }],
+                "origin": orig_spec,
+                "destination": dest_spec,
+                "departure_windows": [dep_win_1],
             }
             if pq.get("arrive_before_local") and not pq.get("return_date"):
                 leg1["arrival_window"] = {
-                    "start": f"{dep_s}T00:00:00",
                     "end": str(pq["arrive_before_local"]),
                     "tz": str(pq.get("arrive_before_tz") or "Asia/Shanghai"),
+                    "include_end": False,
                 }
             synth_legs.append(leg1)
         ret_s = str(pq.get("return_date") or "").strip()
@@ -1471,19 +1485,19 @@ def cmd_query(args: argparse.Namespace) -> int:
             ret_e = str(pq.get("return_date_end") or ret_s).strip()
             leg2: dict[str, Any] = {
                 "leg_index": 2,
-                "origin": pq.get("destinations") or "DEST",
-                "destination": pq.get("origins") or "ORIGIN",
+                "origin": dest_spec,
+                "destination": orig_spec,
                 "departure_windows": [{
                     "start": f"{ret_s}T00:00:00",
                     "end": f"{ret_e}T23:59:59",
-                    "tz": str(pq.get("arrive_before_tz") or "Asia/Shanghai"),
+                    "tz": "LOCAL",
                 }],
             }
             if pq.get("arrive_before_local"):
                 leg2["arrival_window"] = {
-                    "start": f"{ret_s}T00:00:00",
                     "end": str(pq["arrive_before_local"]),
                     "tz": str(pq.get("arrive_before_tz") or "Asia/Shanghai"),
+                    "include_end": False,
                 }
             synth_legs.append(leg2)
         if synth_legs:

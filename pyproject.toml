@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "flight-monitor"
-version = "1.0.0"
-description = "Antigravity Edition — Zero-API-key multi-airport flight search, Smart DIY3 open-jaw stitcher, 54-airline baggage estimates, 199-country multi-passport visa alerts, SQLite buy-timing advisor, bilingual Excel/HTML/ICS exports, and local MCP server."
+version = "1.1.0"
+description = "Antigravity Edition — Zero-API-key multi-airport flight search, --depart-after 3-layer guard, --gf-currency auto fallback, Smart DIY3 open-jaw stitcher, 54-airline baggage estimates, 199-country multi-passport visa alerts, unified v1.1 offline HTML workbench, SQLite buy-timing advisor, bilingual Excel/ICS exports, and local MCP server."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Flight Monitor Contributors" }]

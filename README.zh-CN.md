@@ -26,8 +26,8 @@
 
 | 你使用的工具 | 直接下载专用包（推荐 · 免 Git） | 仅包含核心能力 | 详细说明 |
 | :--- | :--- | :--- | :--- |
-| **Google Antigravity** | **[下载 Antigravity 专用包 (.zip) ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** *（约 380 KB）* | 内置隔离浏览器双源核价、L3 截图存证、分栏比价工作台（含「全部检索」5 榜）、Sidecar 定时任务与 File Preview 侧栏 | 见下方 [快速开始](#快速开始) |
-| **Gemini App** | **[下载 Gemini App 专用包 (.zip) ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** *（约 415 KB）* | 零依赖本机 Chrome CDP 双源核价（`verify-cdp`）、`--depart-after` 三层早班拦截、甩尾/弃程票审计剥离、Fare Viewer v2 看板 | [Gemini App 专页 →](./gemini-app/README.zh-CN.md) |
+| **Google Antigravity** | **[下载 Antigravity 专用包 (.zip) ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-antigravity.zip)** *（约 395 KB）* | 内置隔离浏览器双源核价、L3 截图存证、`--depart-after` 三层早班拦截、`--gf-currency auto` 防 `"Oops"` 回退、双版本统一离线 HTML 工作台、Sidecar 定时任务与 File Preview 侧栏 | 见下方 [快速开始](#快速开始) |
+| **Gemini App** | **[下载 Gemini App 专用包 (.zip) ⬇](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** *（约 430 KB）* | 零依赖本机 Chrome CDP 双源核价（`verify-cdp`）、`--depart-after` 三层早班拦截、`--gf-currency auto` 回退、甩尾/弃程票审计剥离、双版本统一离线 HTML 工作台 | [Gemini App 专页 →](./gemini-app/README.zh-CN.md) |
 
 > **零冗余承诺**：两个 Release 压缩包完全分离，下载任意一个都**不会**夹带另一个 Agent 版本、开发测试或仓库营销图。全部发行包与 SHA256 校验值见 [GitHub Releases](https://github.com/suirinx/flight-monitor/releases/latest)。
 
@@ -39,7 +39,7 @@
 
 ### 说一句“我想去旅游”，或者先打开在线演示看看
 
-1. **[直接打开在线交互看板](https://suirinx.github.io/flight-monitor/?lang=zh)**（免安装）：左侧航班列表、右侧登机牌式行程详情，支持 **主榜 TOP10 / 零待核过境签 TOP5 / 含托运行李 TOP5 / 分机场最优 TOP10 / 全部检索** 五榜切换，点任意航班看纵向时间轴，最多 3 条并排对比，或下载查看 [中文多表 Excel 样例](./docs/examples/sample-flight-deals-zh.xlsx)。
+1. **[直接打开在线交互看板](https://suirinx.github.io/flight-monitor/?lang=zh)**（免安装）：双版本统一的零依赖分栏比价工作台——左侧支持 **主榜 TOP10 / 零待核过境签 TOP5 / 含托运行李 TOP5 / 分机场最优 TOP10 / 全部检索 / 暂不推荐与超标** 六榜切换，点任意航班看右侧登机牌纵向时间轴、**同班多平台报价对比**与**浏览器双源待核直链**，最多 3 条并排对比，或下载查看 [中文多表 Excel 样例](./docs/examples/sample-flight-deals-zh.xlsx)。
 2. **像聊天一样告诉 AI 你想去哪**——在 **Antigravity** 打开本仓库（或把 `flight-monitor-mcp` 接入任意 MCP 客户端），随口说一句*“我明年 2 月想去欧洲玩一周，帮我找最便宜的飞法”*。AI 只会顺口确认几件小事（跳过不答就用最省心的默认值），随后对窗口内每一天并发扫完最多 **39 座欧洲枢纽**（同时内置日、英、东南亚、美西/美东、澳新与中东区域池），用真实浏览器在 **Google Flights** 与 **Trip.com** 交叉核价，并把入围方案一路核到付款前一步。
 3. **30 秒离线拍板**：拿到一份断网也能秒开的零依赖交互 HTML 看板、一份多币种自动核验 Excel（附全量检索底表与历史走势图）、一份标准 `.ics` 航班日历，以及冷静的 **`BUY_NOW` / `BOOK_SOON` / `WATCH_WAIT`** 购票时机建议。
 
@@ -56,7 +56,7 @@
 
 | 交到你手上的成品 | 为什么 30 秒就能拍板 | 样例 |
 | :--- | :--- | :--- |
-| **单文件离线比价工作台** | 零外部 CDN，断网秒开。左列表右详情：出发日最低价横条、含 **全部检索** 在内的五榜切换、筛选（**L3 实核** / **航司直出** / 中转次数 / 含托运）、按 **预估含托运** 或 **抵达余量** 排序、飞行与中转占比条、3 方案并排对比、价格走势与手机端底部抽屉。 | [在线体验 ↗](https://suirinx.github.io/flight-monitor/?lang=zh) · [本地中文 HTML](./docs/examples/sample-flight-deals-zh.html) |
+| **双版本统一离线比价工作台** | 零外部 CDN，断网秒开（Antigravity 与 Gemini App 完全统一）。左列表右详情：出发日最低价横条、含 **全部检索** 与 **暂不推荐/超标** 的六榜切换、筛选（**L3 实核** / **航司直出** / 隐藏甩尾票 / 中转 / 含托运）、按 **预估含托运** 或 **抵达余量** 排序、飞行与中转占比条、**同班多平台比价折叠**、**浏览器待核直链面板**、3 方案并排对比、价格走势与手机端底部抽屉。 | [在线体验 ↗](https://suirinx.github.io/flight-monitor/?lang=zh) · [本地中文 HTML](./docs/examples/sample-flight-deals-zh.html) |
 | **多币种自动核验 Excel** | 分色排版 **`精选方案速览`**（支持 `CNY / USD / EUR / GBP / JPY` 切换）、按名次展开 **`分票明细`**、永不截断的 **`全量检索底表`**，跑满 2 轮自动内嵌 **价格走势折线图**。 | [中文 `.xlsx` 样例](./docs/examples/sample-flight-deals-zh.xlsx) |
 | **`.ics` 航班日历与长期盯价** | 精准换算机场时区并带 24h / 3h 值机提醒的 `.ics` 日历、本地 SQLite 价格曲线、±3 天错峰扫描，以及可选的 **飞书 / Telegram / Discord / Bark** 脱敏降价提醒。 | 每次 `query` 与 `ingest` 一键生成 |
 
@@ -163,7 +163,7 @@ uv run python -B -X utf8 .github/scripts/build_release_zips.py --out-dir dist --
 .\fcli.ps1 buy-advice <task_key> --lang zh
 .\fcli.ps1 notify <task_key> --provider feishu --webhook-url <https_url> --dry-run
 
-# 运行 Antigravity 版全部 38 组跨平台单元与端到端测试
+# 运行 Antigravity 版全部 39 组跨平台单元与端到端测试
 uv run python -B -X utf8 -m unittest discover -s .agents/skills/flight-monitor/tests -p "test_*.py" -v
 
 # 运行独立隔离的 Gemini App 版全部 42 组测试
@@ -171,7 +171,7 @@ cd gemini-app; uv run python -B -X utf8 -m unittest discover -s .agents/skills/f
 ```
 
 ```text
-flight-monitor/                               # Google Antigravity 适用版（v1.0.0，默认根目录）
+flight-monitor/                               # Google Antigravity 适用版（v1.1.0，默认根目录）
 ├── README.md                                 # 英文首页
 ├── README.zh-CN.md                           # 简体中文首页（本文件）
 ├── CHANGELOG.md                              # 双语版本更新记录
@@ -192,13 +192,13 @@ flight-monitor/                               # Google Antigravity 适用版（v
 │   ├── SKILL.md                              # 5 阶段 Antigravity 执行流程
 │   ├── assets/                               # 405 机场库、54 航司托运库、全球 40+ 多护照与 199 国签证库
 │   ├── scripts/                              # CLI、大区与 Smart DIY3 引擎、HTML/Excel/ICS 导出器与 MCP Server
-│   └── tests/                                # 38 组单元与端到端测试套件
+│   └── tests/                                # 39 组单元与端到端测试套件
 └── gemini-app/                               # Gemini App 适用版（独立隔离目录，42 组测试）
     ├── README.md / README.zh-CN.md           # Gemini App 适用版中英文首页
     ├── AGENTS.md                             # Gemini App 适用版规则与本机 Chrome CDP 前置门禁
     ├── fcli.ps1 / fcli.sh / pyproject.toml   # 独立启动器与依赖锁文件
     ├── docs/                                 # Gemini App 版中英文规范与样例
-    └── .agents/skills/flight-monitor/        # 含 cdp_verifier.py、evidence_compressor.py 与 Fare Viewer v2
+    └── .agents/skills/flight-monitor/        # 含 cdp_verifier.py、evidence_compressor.py 与双版本统一 HTML 工作台
 ```
 
 *（运行时生成的 `monitors/` 与 `exports/` 目录已加入 `.gitignore`，个人查票记录、SQLite 账本、HTML 看板、Excel 和 L3 核价截图永远留在你本机。）*

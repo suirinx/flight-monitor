@@ -8643,6 +8643,26 @@ class TestCLISmoke(unittest.TestCase):
                     '2750', '2750', 'CNY', '2750', 'Trip.com', 'OTA', 'DISCOVERED', '', ?, ?)""",
                 (rid, now_u, json.dumps(raw_late)),
             )
+            conn.execute(
+                """INSERT INTO run_summary (
+                    run_id, task_key, run_utc, beijing_time, conditions_key, exec_status, fare_status,
+                    rank_mode, price_basis, lowest_cny, booking_checked_lowest_cny,
+                    days_remaining, excel_filename, analytics_json
+                ) VALUES ('run-v2-audit-0', 'audit-eu-sha', '2026-12-22T06:00:00+00:00', '2026-12-22 14:00', 'cond-v2', 'COMPLETE', 'OK',
+                    'ITINERARY_TOP10', 'TICKET_TOTAL', '3150', '3300', 49, 'audit_prev.xlsx', '{"search_mode":"hybrid"}')"""
+            )
+            conn.execute(
+                """INSERT INTO search_archive (
+                    run_id, record_key, record_type, search_mode, direction, origin_iata, dest_iata,
+                    route_overview, airlines, flight_nos, stops, dep_local, arr_local, schedule_detail,
+                    total_duration_text, layover_summary, currency, price_orig, total_cny, seller, source,
+                    verification_tier, status_note, baggage_summary, visa_note, booking_url
+                ) VALUES (?, 'arch-v11-1', 'OUTBOUND', 'hybrid', 'OUTBOUND', 'BUD', 'PVG', 'BUD->PVG', 'FM', 'FM870',
+                    0, '2027-02-11T11:30:00', '2027-02-12T05:25:00',
+                    'FM870 BUD 02-11 11:30 -> PVG 02-12 05:25 (10h55m)', '10h55m', 'Direct',
+                    'CNY', '2890', '2890', 'Kiwi.com', 'Kiwi', 'DISCOVERED', 'DIRECT', 'Carry-on only', '', 'https://kiwi.com/u/1a')""",
+                (rid,),
+            )
             conn.commit()
 
             cfg = {
@@ -8672,25 +8692,32 @@ class TestCLISmoke(unittest.TestCase):
                     browser_verification_plan=bvp,
                     config=cfg,
                 )
-                self.assertEqual(res["viewer_version"], "fare-viewer-v2")
+                self.assertEqual(res["viewer_version"], "unified-workbench-v1.1")
                 self.assertEqual(res["eligible_count"], 1)
                 self.assertEqual(res["held_count"], 1)
                 self.assertEqual(res["quotes_count"], 3)
+                self.assertGreaterEqual(res["archive_count"], 1)
+                self.assertTrue(res["has_trend_chart"])
                 self.assertTrue(res["verification_links_included"])
                 html_txt = Path(res["html_path"]).read_text(encoding="utf-8")
 
-                # 1. Strict offline CSP & generator
-                self.assertIn('name="generator" content="flight-monitor-fare-viewer-v2"', html_txt)
+                # 1. Strict offline CSP & unified generator + All Searched archive + Held + Trend + Verify Links
+                self.assertIn('name="generator" content="flight-monitor-workbench-v1.1"', html_txt)
                 self.assertIn("default-src 'none'", html_txt)
+                self.assertIn('data-board="archive"', html_txt)
+                self.assertIn('data-board="held"', html_txt)
+                self.assertIn('data-go="trend"', html_txt)
+                self.assertIn('data-go="verlinks"', html_txt)
                 self.assertNotRegex(html_txt, r'<script[^>]+src=|<link[^>]+href=["\']https?://')
                 if lang_code == "en":
-                    self.assertFalse(bool(re.search(r"[\u4e00-\u9fff]", html_txt)), "EN fare-viewer-v2 leaked CJK!")
+                    self.assertFalse(bool(re.search(r"[\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]", html_txt)), "EN unified workbench leaked CJK!")
 
                 # 2. Extract and parse #airdata JSON
                 m_json = re.search(r'<script type="application/json" id="airdata">(.*?)</script>', html_txt, re.S)
                 self.assertIsNotNone(m_json)
                 ad = json.loads(m_json.group(1))
                 self.assertEqual(len(ad["rows"]), 2)
+                self.assertGreaterEqual(len(ad["archive"]), 1)
                 elig_row = [r for r in ad["rows"] if not r["reasons"]][0]
                 held_row = [r for r in ad["rows"] if r["reasons"]][0]
                 self.assertEqual(len(elig_row["quotes"]), 2)

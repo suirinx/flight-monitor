@@ -56,7 +56,7 @@ uv sync
 
 3. 用 **Google Antigravity** 打开本文件夹，直接对 AI 说一句：**“我想去旅游，帮我找最低价机票”**。
    - AI 会自动用一轮简短引导反问确认日期、目的地、护照/已有签证与是否含托运行李（跳过即用省心默认值）。
-   - 自动并发扫完最多 39 座枢纽，调用 Antigravity 内置隔离浏览器交叉核价并走到付款前一步截图留证，最后交付离线分栏 HTML 比价工作台、多表 Excel 与 `.ics` 日历。
+   - 自动并发扫完最多 39 座枢纽（内置 `--depart-after` 三层早班拦截与 `--gf-currency auto` 防 `"Oops"` 兜底直链），调用 Antigravity 内置隔离浏览器交叉核价并走到付款前一步截图留证，最后交付统一版离线分栏 HTML 比价工作台（含「全部检索」、同班多平台比价、淘汰透视、走势图与待核直链面板）、多表 Excel 与 `.ics` 日历。
 
 ## 包含文件
 
@@ -88,7 +88,7 @@ uv sync
 ```
 
 3. Open this folder in **Google Antigravity** and say: *"I want to travel — help me find the cheapest flights."*
-   - Antigravity guides you through optional questions, sweeps whole regions, cross-checks Google Flights & Trip.com with its built-in isolated browser, captures pre-payment L3 proof, and generates an offline split-pane HTML workbench, verified Excel workbook, and `.ics` calendar.
+   - Antigravity guides you through optional questions, sweeps whole regions (with `--depart-after` 3-layer earliest-departure pruning and `--gf-currency auto` + `url_fallback` anti-`"Oops"` links), cross-checks Google Flights & Trip.com with its built-in isolated browser, captures pre-payment L3 proof, and generates the unified v1.1 offline split-pane HTML workbench (with All Searched, multi-seller comparison, Held/Excluded audit, price trends & quick-verify links), verified Excel workbook, and `.ics` calendar.
 
 ## Documentation & Safety
 
@@ -98,7 +98,7 @@ uv sync
 
 GEMINI_README_ZH = r"""# AI 机票比价助手 · Gemini App 专用包
 
-> 本压缩包**仅包含 Gemini App 适用版**（内置零依赖本机 Chrome CDP 核验器 `verify-cdp`、甩尾票审计与 Fare Viewer v2；已移除 Antigravity 版、CI、测试与营销图，解压即用，绝无多余文件）。
+> 本压缩包**仅包含 Gemini App 适用版**（内置零依赖本机 Chrome CDP 核验器 `verify-cdp`、甩尾票审计与双版本统一的 v1.1 离线 HTML 比价工作台；已移除 Antigravity 版、CI、测试与营销图，解压即用，绝无多余文件）。
 > 如果你使用的是 **Google Antigravity**，请前往 [Releases](https://github.com/suirinx/flight-monitor/releases/latest) 下载 `flight-monitor-antigravity.zip`。
 
 ## 3 步快速上手
@@ -126,12 +126,12 @@ uv sync
 ```
 
 4. 在 **Gemini App** 中打开本文件夹，直接说一句：**“我想去旅游，帮我找最低价机票”**。
-   - 自动完成全区海选、通过 `verify-cdp` 做 Google Flights & Trip.com 双源交叉核价与 L3 截图存证、拦截早班（`--depart-after`）、审计甩尾/弃程票，并输出离线双栏 Fare Viewer v2 HTML、多表 Excel 与 `.ics` 日历。
+   - 自动完成全区海选、通过 `verify-cdp` 做 Google Flights & Trip.com 双源交叉核价与 L3 截图存证、拦截早班（`--depart-after`）、审计甩尾/弃程票，并输出双版本统一的 v1.1 离线分栏 HTML 比价工作台（含「全部检索」、同班多平台比价、走势图与浏览器待核直链面板）、多表 Excel 与 `.ics` 日历。
 
 ## 包含文件
 
 - `AGENTS.md` / `.agents/skills/flight-monitor/SKILL.md` — Gemini App 协作规则、Chrome CDP 前置门禁与甩尾票红线
-- `.agents/skills/flight-monitor/scripts/` — 含 `cdp_verifier.py`、`evidence_compressor.py`、Fare Viewer v2、Excel/ICS 导出与 MCP Server
+- `.agents/skills/flight-monitor/scripts/` — 含 `cdp_verifier.py`、`evidence_compressor.py`、统一版 v1.1 离线 HTML 工作台、Excel/ICS 导出与 MCP Server
 - `.agents/skills/flight-monitor/assets/` — 405 机场、54 航司托运、全球 40+ 护照与 199 国签证静态库
 - `docs/机票比价监控规则_GeminiApp版_v1.0.md` / `docs/workflow-spec.en.md` — 完整中英文规范
 
@@ -140,7 +140,7 @@ uv sync
 
 GEMINI_README_EN = r"""# Flight Monitor — Gemini App Standalone Bundle
 
-> This archive contains **ONLY the Gemini App Edition** (with zero-dependency local Chrome CDP `verify-cdp`, Hidden-City throwaway-ticket audit, `--depart-after` 3-layer guard, and Fare Viewer v2; Antigravity files, CI workflows, test suites, and marketing images are excluded).
+> This archive contains **ONLY the Gemini App Edition** (with zero-dependency local Chrome CDP `verify-cdp`, Hidden-City throwaway-ticket audit, `--depart-after` 3-layer guard, and the unified v1.1 offline HTML workbench; Antigravity files, CI workflows, test suites, and marketing images are excluded).
 > Using **Google Antigravity** instead? Download `flight-monitor-antigravity.zip` from [GitHub Releases](https://github.com/suirinx/flight-monitor/releases/latest).
 
 ## 3-Step Quick Start

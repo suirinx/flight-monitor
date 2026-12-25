@@ -1,5 +1,13 @@
 # 更新记录 · What’s new
 
+## [1.1.0] · 2026-12-25
+
+- **双版本统一离线交互 HTML 比价工作台（`flight-monitor-workbench-v1.1`）**：完整吸收 Antigravity 版与 Gemini App 版两套看板的优势，合二为一并在双版本字节级共享同一份零依赖离线 HTML 引擎——保留 Antigravity 版的 **「全部检索」全量底表（`search_archive`）、交互式历史价格走势 SVG 弹窗、抵达截止红线 + 按余量排序、飞行/中转时间占比条与移动端底部抽屉**，同时全面融合 Gemini App 版的 **同班多平台报价折叠对比（`N 平台` 胶囊 + 右侧分平台比价列表）、`暂不推荐/超标` 淘汰方案与原因透视、一键直达 Google Flights（含无币种兜底）/ Trip.com 的「浏览器双源待核直链面板」（支持 `export-html --plan-json`），以及甩尾/弃程票红色徽章与一键隐藏筛选开关**（同时严格保证主卡片核验口径诚实度，绝不把同班他源 L3/直出标签虚标到低价 OTA 主卡）。
+- **Antigravity 版新增「最早出发时刻」三层硬拦截（`--depart-after` / `--depart-tz`）**：从 `search` 零 Key 海选（含正/反向周边高铁与洲际门户接驳与 `cutoff_audit` 审计）、`merge-quotes` 跨源合并兜底到 `query` 排榜合成时区窗口三层同步拦截早班机（修复 `cmd_query` 多时区合成边界，支持 `LOCAL` 与出发界独立时区，不误杀欧洲晚班返程），并同步暴露于本地 MCP `search_cheap_flights`。
+- **Antigravity 版新增 Google Flights 币种防 `"Oops"` 自动回退（`--gf-currency auto` + `url_fallback`）**：`search` 与 `browser_only` 模式及 MCP 默认采用 `--gf-currency auto`（省略 `&curr=`，避免海外/云端 IP 打开 Google Flights 报 `"Oops"`），显式指定币种（如 `CNY`/`USD`）时同步在所有批次、短窗逐日直链与 Explore 链接旁附带无币种 `url_fallback` 兜底链接。
+- **独立复审归零与双版本 81 组测试全绿**：经过两轮独立代码复审将 14 项问题全部清零，同步升级 Antigravity（39 组测试）与 Gemini App（42 组测试）独立精简 Release 压缩包与中英文交互样例页至 `v1.1.0`。
+- **v1.1.0 Summary (EN)**: Unifies both editions onto a single byte-identical zero-CDN offline interactive HTML workbench (`flight-monitor-workbench-v1.1`) combining **All Searched** (`search_archive`), interactive SVG price-trend modal, arrival-cutoff & buffer sorting, flight/layover ratio bars, same-flight multi-seller quote comparison, **Held / Excluded** visibility, one-click **Browser Cross-Check Direct Links** (`--plan-json`, incl. currency-free GF fallbacks), and Hidden-City badges/filtering with strict lead-offer verification honesty. Ports 3-layer `--depart-after`/`--depart-tz` earliest-departure pruning (with multi-timezone `cmd_query` window fix) and `--gf-currency auto` + currency-free `url_fallback` links into the Antigravity Edition, verified across 81 passing tests (39 Antigravity + 42 Gemini App) and a zero-finding Round-2 independent code audit.
+
 ## [1.0.0] · 2026-12-25
 
 - **双工具独立精简发行包（零多余文件）**：正式面向不同 AI Agent 推出严格隔离的独立 Release 压缩包——**Google Antigravity 适用版**（`flight-monitor-antigravity.zip`，约 380 KB）与 **Gemini App 适用版**（`flight-monitor-gemini-app.zip`，约 415 KB），各包仅含对应工具必需的运行文件、静态库与规则，一键下载解压即用，无需 `git clone` 全仓库。

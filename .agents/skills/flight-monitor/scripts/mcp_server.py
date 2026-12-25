@@ -16,7 +16,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-SERVER_INFO = {"name": "flight-monitor", "version": "1.0.0"}
+SERVER_INFO = {"name": "flight-monitor", "version": "1.1.0"}
 PROTOCOL_VERSION = "2025-06-18"
 
 TOOLS_SPEC: list[dict[str, Any]] = [
@@ -48,12 +48,15 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "expand_gateways": {"type": "boolean", "default": False, "description": "Opt-in bidirectional alias: automatically expands nearby intercontinental hubs on whichever side is the single-city metro end"},
                 "search_mode": {"type": "string", "enum": ["hybrid", "browser_only", "dual_compare"], "default": "hybrid", "description": "hybrid (Rule B default), browser_only (Rule A zero-API Explore+8-10 hub plan), or dual_compare (Rule A+B cross-check)"},
                 "checked_bags": {"type": "integer", "default": 0, "minimum": 0, "maximum": 2, "description": "Checked hold bags per adult (0 = extreme backpacker bare fare; 0-2)"},
+                "depart_after_local": {"type": "string", "description": "Optional earliest outbound departure cutoff YYYY-MM-DDTHH:MM:SS"},
+                "depart_after_tz": {"type": "string", "default": "Asia/Shanghai"},
                 "arrive_before_local": {"type": "string", "description": "Optional return arrival deadline YYYY-MM-DDTHH:MM:SS"},
                 "arrive_before_tz": {"type": "string", "default": "Asia/Shanghai"},
                 "providers": {"type": "string", "description": "Comma-separated: fast (kiwi,ryanair,wizzair — default; Google routed to browser), google, kiwi, ryanair, wizzair, or all"},
                 "cabin": {"type": "string", "enum": ["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"], "default": "ECONOMY"},
                 "adults": {"type": "integer", "default": 1, "minimum": 1},
                 "currency": {"type": "string", "default": "CNY"},
+                "gf_currency": {"type": "string", "default": "auto", "description": "Google Flights URL currency override ('auto'/'none' omits &curr= by default to avoid Oops on non-CN IPs; or explicit ISO code like CNY/USD)"},
                 "max_stops": {"type": "integer", "minimum": 0},
                 "airlines": {"type": "array", "items": {"type": "string"}},
                 "flex_days": {"type": "integer", "default": 0, "minimum": 0, "maximum": 3},
@@ -108,6 +111,7 @@ TOOLS_SPEC: list[dict[str, Any]] = [
                 "display_currency": {"type": "string", "default": "CNY", "description": "Display currency for Excel/HTML/Brief (e.g. CNY, USD, EUR, GBP, JPY); SQLite stays canonical CNY"},
                 "export_excel_dir": {"type": "string", "description": "Optional directory path to write verified .xlsx"},
                 "export_html_dir": {"type": "string", "description": "Optional directory path to write single-file interactive .html dashboard"},
+                "browser_verification_plan": {"type": "object", "description": "Optional browser_verification_plan dict to embed clickable Google Flights & Trip.com verification links in HTML"},
                 "export_ics_dir": {"type": "string", "description": "Optional directory path to write an RFC 5545 .ics calendar file for the #1 ranked itinerary"},
             },
             "required": ["config"],
@@ -163,6 +167,11 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 cabin=str(args.get("cabin") or "ECONOMY"),
                 adults=int(args.get("adults") or 1),
                 currency=str(args.get("currency") or "CNY"),
+                gf_currency=args.get("gf_currency") or "auto",
+                depart_after_local=args.get("depart_after_local"),
+                depart_after_tz=args.get("depart_after_tz") or "Asia/Shanghai",
+                arrive_before_local=args.get("arrive_before_local"),
+                arrive_before_tz=args.get("arrive_before_tz") or "Asia/Shanghai",
                 open_jaw=bool(args.get("open_jaw") or args.get("smart_diy3")),
                 expand_origin_gateways_opt=exp_gw,
                 expand_dest_gateways_opt=exp_dest_gw,
@@ -181,6 +190,7 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             or bool(args.get("return_date_end"))
             or (per_day_opt and int(args.get("flex_days") or 0) > 0)
             or bool(args.get("check_flex"))
+            or bool(args.get("depart_after_local"))
             or bool(args.get("arrive_before_local"))
         )
         if use_multi:
@@ -201,6 +211,8 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 expand_origin_gateways_opt=exp_gw,
                 expand_dest_gateways_opt=exp_dest_gw,
                 search_mode=s_mode,
+                depart_after_local=args.get("depart_after_local"),
+                depart_after_tz=args.get("depart_after_tz") or "Asia/Shanghai",
                 arrive_before_local=args.get("arrive_before_local"),
                 arrive_before_tz=args.get("arrive_before_tz") or "Asia/Shanghai",
                 providers=args.get("providers") or "fast",
@@ -208,6 +220,7 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                 adults=int(args.get("adults") or 1),
                 checked_bags=max(0, int(args.get("checked_bags") or 0)),
                 currency=str(args.get("currency") or "CNY"),
+                gf_currency=args.get("gf_currency") or "auto",
                 max_stops=args.get("max_stops"),
                 airlines=args.get("airlines"),
                 departure_flex_days=int(args.get("flex_days") or 0),
@@ -226,6 +239,7 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
             adults=int(args.get("adults") or 1),
             checked_bags=max(0, int(args.get("checked_bags") or 0)),
             currency=str(args.get("currency") or "CNY"),
+            gf_currency=args.get("gf_currency") or "auto",
             max_stops=args.get("max_stops"),
             airlines=args.get("airlines"),
             departure_flex_days=int(args.get("flex_days") or 0),
@@ -414,6 +428,8 @@ def dispatch_tool_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
                     conn, task_key=task_key, route_label=str(cfg.get("route_label") or task_key),
                     exports_dir=html_dir, run_id=run_id, now_utc=now_utc, lang=lang, advice=adv_m,
                     display_currency=display_currency,
+                    browser_verification_plan=args.get("browser_verification_plan") if isinstance(args.get("browser_verification_plan"), dict) else None,
+                    config=cfg,
                 )
             ics_res = None
             ics_dir = Path(str(args["export_ics_dir"])).resolve() if args.get("export_ics_dir") else None

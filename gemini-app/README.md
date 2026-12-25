@@ -6,7 +6,7 @@
 
 Find genuinely cheap flights across whole regions in **Gemini App** — verified live via local Chrome CDP before you book.
 
-[![Download Gemini App Bundle](https://img.shields.io/badge/Download%20Gemini%20App%20Bundle-.zip%20~415KB-1d4ed8?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)
+[![Download Gemini App Bundle](https://img.shields.io/badge/Download%20Gemini%20App%20Bundle-.zip%20~430KB-1d4ed8?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)
 [![Antigravity Edition](https://img.shields.io/badge/Antigravity%20Edition-Main%20Page-0f766e?style=flat-square)](../README.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](./LICENSE)
 [![Read-Only: Never Books](https://img.shields.io/badge/Safety-Read--Only%20%C2%B7%20Never%20Books-0f172a?style=flat-square)](./PRIVACY.md)
@@ -24,7 +24,7 @@ Find genuinely cheap flights across whole regions in **Gemini App** — verified
 - **Zero-dependency Local Chrome CDP Verifier (`cdp_verifier.py` / `verify-cdp`)**: Connects strictly to local loopback (`127.0.0.1` / `[::1]` with IPv6 fallback) on a user-launched isolated Chrome instance (`--remote-debugging-port=9222`), cross-checking Google Flights & Trip.com in isolated tabs, capturing L3 checkout screenshots, compressing WebP evidence via `evidence_compressor.py`, and stopping cleanly on CAPTCHAs or login walls.
 - **Hidden-City (Throwaway-Ticket) Audit**: Flags suspicious single-source fares (>45% and ≥¥1,500 lower) and Kiwi/L3 throwaway tickets (`hidden_city: true`), strips free checked-bag eligibility so they never pollute Checked-Bag TOP5, and renders a red badge + one-click hide toggle in HTML.
 - **3-Layer Earliest-Departure Filter (`--depart-after`) & Currency Auto-Fallback (`--gf-currency auto`)**: Enforces earliest departure cutoffs across `search`, `verify-cdp`, and `merge-quotes`, and automatically retries currency-free Google Flights `url_fallback` links if overseas/cloud IPs hit `"Oops"`.
-- **Offline Fare Viewer v2 (`flight-monitor-fare-viewer-v2`)**: Single-file zero-CDN split-pane HTML dashboard with date ribbon, 4 boards, Hidden-City filter, 3-way compare, boarding-pass timeline, and an embedded quick-verify links panel for Google Flights & Trip.com.
+- **Unified Offline HTML Workbench (`flight-monitor-workbench-v1.1`)**: Single-file zero-CDN split-pane HTML workbench shared identically with Antigravity — combining date ribbon, 6 boards (incl. **All Searched** `search_archive` & **Held / Excluded**), same-flight multi-seller quote comparison, Hidden-City badge & toggle, flight/layover ratio bars, interactive SVG price-trend modal, 3-way compare, boarding-pass timeline, and one-click **Browser Cross-Check Direct Links** (with currency-free Google Flights fallbacks).
 
 ## Is that low fare still cheap once you check bags, transfers, and visas?
 
@@ -51,7 +51,7 @@ Every search supports **open-jaw routes** (*fly into Madrid, home from Barcelona
 
 | Output | What it gives you | Sample |
 | :--- | :--- | :--- |
-| **Offline HTML Dashboard** | Single file, zero CDN, works offline. Switch between 4 boards, filter **L3 Verified** or **Direct Airline**, sort by **Est. +20kg Bag**, inspect every segment, and view price trends. | [Live Demo ↗](https://suirinx.github.io/flight-monitor/) · [Local HTML](./docs/examples/sample-flight-deals-en.html) |
+| **Unified Offline HTML Workbench** | Single file, zero CDN, works offline. Switch across 6 boards (incl. **All Searched** & **Held / Excluded**), compare multiple sellers per flight, open quick-verify links, hide Hidden-City fares, filter **L3 Verified / Direct Airline**, sort by **Est. +20kg Bag / Cutoff Buffer**, and view interactive price trends. | [Live Demo ↗](https://suirinx.github.io/flight-monitor/) · [Local HTML](./docs/examples/sample-flight-deals-en.html) |
 | **Verified Multi-Currency Excel** | Color-coded **Top Picks Overview** in `CNY`, `USD`, `EUR`, `GBP`, `JPY`, etc., rank-ordered **Ticket Details**, an untruncated **Full Search Archive**, and an embedded **Price History Chart** (`≥ 2` runs). | [Sample `.xlsx`](./docs/examples/sample-flight-deals-en.xlsx) |
 | **Calendar `.ics` & Price Watch** | Accurate airport-timezone `.ics` events with 24h & 3h check-in reminders, SQLite price-drop history, ±3-day flex scans, and optional sanitized **Telegram / Feishu / Discord / Bark** alerts. | Built into every `query` & `ingest` run |
 
@@ -67,7 +67,7 @@ Requires **Python 3.11+** and **[uv](https://docs.astral.sh/uv/)** *(3 tiny runt
 
 **1. Direct download & setup (no full-repo `git clone` needed):**
 
-1. Download **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** (~415 KB, Gemini App Edition only) and unzip it.
+1. Download **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)** (~430 KB, Gemini App Edition only) and unzip it.
 2. Run dependency setup & self-check inside `flight-monitor-gemini-app/`:
 
 ```bash
@@ -158,7 +158,7 @@ gemini-app/                                   # Isolated Gemini App Edition (sta
 └── .agents/skills/flight-monitor/
     ├── SKILL.md                              # 5-stage Gemini App execution workflow
     ├── assets/                               # 405 airports, 54 baggage fees, 40+ passport & 199-country visa DBs
-    ├── scripts/                              # CLI, cdp_verifier.py, evidence_compressor.py, Fare Viewer v2 & MCP
+    ├── scripts/                              # CLI, cdp_verifier.py, evidence_compressor.py, unified v1.1 HTML workbench & MCP
     └── tests/                                # 42 unit & end-to-end test suites
 ```
 

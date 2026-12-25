@@ -946,6 +946,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
             analytics["upstream_drift_alerts"] = payload["upstream_drift_alerts"]
         if isinstance(payload.get("nearby_gateway_summary"), list) and payload["nearby_gateway_summary"]:
             analytics["nearby_gateway_summary"] = payload["nearby_gateway_summary"]
+        if isinstance(payload.get("cutoff_audit"), dict) and payload["cutoff_audit"]:
+            analytics["cutoff_audit"] = payload["cutoff_audit"]
         if isinstance(payload.get("price_insights"), dict):
             analytics["price_insights"] = payload["price_insights"]
         cal_pts_in = payload.get("calendar_points")
@@ -1028,6 +1030,8 @@ def cmd_ingest(args: argparse.Namespace) -> int:
                 lang=eff_lang,
                 advice=adv_cur,
                 display_currency=eff_disp_ccy,
+                browser_verification_plan=payload.get("browser_verification_plan") if isinstance(payload, dict) else None,
+                config=cfg,
             )
         if getattr(args, "export_ics", False) and ranked:
             from ics_exporter import export_itinerary_ics_from_ledger
@@ -1280,6 +1284,11 @@ def cmd_export_html(args: argparse.Namespace) -> int:
                 "SELECT * FROM run_summary WHERE task_key = ? ORDER BY run_utc DESC LIMIT 1", (args.task_key,)
             ).fetchone()
         adv = _compute_buy_advice_for_run(conn, task_key=args.task_key, rs=rs, analytics=json.loads(rs["analytics_json"] or "{}")) if rs else None
+        plan_obj: dict[str, Any] | None = None
+        if getattr(args, "plan_json", None):
+            p_raw = json.loads(Path(args.plan_json).read_text(encoding="utf-8-sig"))
+            if isinstance(p_raw, dict):
+                plan_obj = p_raw.get("browser_verification_plan") if isinstance(p_raw.get("browser_verification_plan"), dict) else p_raw
         res = export_interactive_html(
             conn,
             task_key=args.task_key,
@@ -1290,6 +1299,8 @@ def cmd_export_html(args: argparse.Namespace) -> int:
             lang=eff_lang,
             advice=adv,
             display_currency=eff_disp_ccy,
+            browser_verification_plan=plan_obj,
+            config=cfg,
         )
     finally:
         conn.close()
@@ -1427,6 +1438,67 @@ def cmd_query(args: argparse.Namespace) -> int:
         cfg["visa_policy"] = "EXCLUDE_ONLY"
     task_key = str(cfg.get("task_key") or "ephemeral-query")
     payload = json.loads(Path(args.input).read_text(encoding="utf-8"))
+    if not cfg.get("legs") and isinstance(payload.get("query"), dict):
+        pq = payload["query"]
+
+        def _join_spec(val: Any, fallback: str) -> str:
+            if isinstance(val, list):
+                s = ",".join(str(x).strip().upper() for x in val if str(x).strip())
+                return s or fallback
+            s = str(val or "").strip()
+            return s or fallback
+
+        orig_spec = _join_spec(pq.get("origins") or pq.get("origin"), "ORIGIN")
+        dest_spec = _join_spec(pq.get("destinations") or pq.get("destination"), "DEST")
+        dep_s = str(pq.get("departure_date") or "").strip()
+        dep_e = str(pq.get("departure_date_end") or dep_s).strip()
+        dep_after_loc = str(pq.get("depart_after_local") or "").strip()
+        dep_after_tz = str(pq.get("depart_after_tz") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+        synth_legs: list[dict[str, Any]] = []
+        if dep_s:
+            dep_win_1: dict[str, Any] = {
+                "start": dep_after_loc if dep_after_loc else f"{dep_s}T00:00:00",
+                "end": f"{dep_e}T23:59:59",
+                "tz": "LOCAL",
+            }
+            if dep_after_loc:
+                dep_win_1["start_tz"] = dep_after_tz
+                dep_win_1["end_tz"] = "LOCAL"
+            leg1: dict[str, Any] = {
+                "leg_index": 1,
+                "origin": orig_spec,
+                "destination": dest_spec,
+                "departure_windows": [dep_win_1],
+            }
+            if pq.get("arrive_before_local") and not pq.get("return_date"):
+                leg1["arrival_window"] = {
+                    "end": str(pq["arrive_before_local"]),
+                    "tz": str(pq.get("arrive_before_tz") or "Asia/Shanghai"),
+                    "include_end": False,
+                }
+            synth_legs.append(leg1)
+        ret_s = str(pq.get("return_date") or "").strip()
+        if ret_s:
+            ret_e = str(pq.get("return_date_end") or ret_s).strip()
+            leg2: dict[str, Any] = {
+                "leg_index": 2,
+                "origin": dest_spec,
+                "destination": orig_spec,
+                "departure_windows": [{
+                    "start": f"{ret_s}T00:00:00",
+                    "end": f"{ret_e}T23:59:59",
+                    "tz": "LOCAL",
+                }],
+            }
+            if pq.get("arrive_before_local"):
+                leg2["arrival_window"] = {
+                    "end": str(pq["arrive_before_local"]),
+                    "tz": str(pq.get("arrive_before_tz") or "Asia/Shanghai"),
+                    "include_end": False,
+                }
+            synth_legs.append(leg2)
+        if synth_legs:
+            cfg["legs"] = synth_legs
     eff_search_mode_q = _resolve_search_mode(args, cfg, payload)
     cfg["search_mode"] = eff_search_mode_q
     now_utc = _parse_now(payload.get("run_utc") or args.now)
@@ -1544,6 +1616,8 @@ def cmd_query(args: argparse.Namespace) -> int:
             analytics["upstream_drift_alerts"] = payload["upstream_drift_alerts"]
         if isinstance(payload.get("nearby_gateway_summary"), list) and payload["nearby_gateway_summary"]:
             analytics["nearby_gateway_summary"] = payload["nearby_gateway_summary"]
+        if isinstance(payload.get("cutoff_audit"), dict) and payload["cutoff_audit"]:
+            analytics["cutoff_audit"] = payload["cutoff_audit"]
         cal_pts_q = payload.get("calendar_points")
         if isinstance(cal_pts_q, list) and cal_pts_q and cur_low is not None:
             from search_engine import compute_flex_date_savings
@@ -1617,6 +1691,8 @@ def cmd_query(args: argparse.Namespace) -> int:
                 lang=eff_lang,
                 advice=adv_q,
                 display_currency=eff_disp_ccy_q,
+                browser_verification_plan=payload.get("browser_verification_plan") if isinstance(payload, dict) else None,
+                config=cfg,
             )
         ics_export_dir = Path(args.export_ics_dir).resolve() if getattr(args, "export_ics_dir", None) else None
         ics_res_q: dict[str, Any] | None = None
@@ -2516,6 +2592,7 @@ def cmd_search(args: argparse.Namespace) -> int:
     dep_end = getattr(args, "depart_end", None)
     ret_end = getattr(args, "return_end", None)
     per_day_opt = bool(getattr(args, "per_day", True))
+    gf_curr_opt = getattr(args, "gf_currency", "auto")
     if norm_mode == "browser_only":
         res = build_browser_only_plan(
             origins=args.origin,
@@ -2529,6 +2606,11 @@ def cmd_search(args: argparse.Namespace) -> int:
             cabin=args.cabin,
             adults=int(args.adults),
             currency=args.currency,
+            gf_currency=gf_curr_opt,
+            depart_after_local=getattr(args, "depart_after", None),
+            depart_after_tz=getattr(args, "depart_tz", None),
+            arrive_before_local=getattr(args, "arrive_before", None),
+            arrive_before_tz=getattr(args, "arrive_tz", None),
             open_jaw=bool(is_oj or use_diy3),
             expand_origin_gateways_opt=exp_gw,
             expand_dest_gateways_opt=exp_dest_gw,
@@ -2557,6 +2639,7 @@ def cmd_search(args: argparse.Namespace) -> int:
         or bool(ret_end)
         or (per_day_opt and int(getattr(args, "flex_days", 0) or 0) > 0)
         or bool(getattr(args, "check_flex", False))
+        or bool(getattr(args, "depart_after", None))
         or bool(getattr(args, "arrive_before", None))
     )
     if use_multi:
@@ -2578,12 +2661,15 @@ def cmd_search(args: argparse.Namespace) -> int:
             expand_dest_gateways_opt=exp_dest_gw,
             search_mode=norm_mode,
             checked_bags=checked_bags,
+            depart_after_local=getattr(args, "depart_after", None),
+            depart_after_tz=getattr(args, "depart_tz", None),
             arrive_before_local=getattr(args, "arrive_before", None),
             arrive_before_tz=getattr(args, "arrive_tz", None),
             providers=args.providers or "fast",
             cabin=args.cabin,
             adults=int(args.adults),
             currency=args.currency,
+            gf_currency=gf_curr_opt,
             max_stops=args.max_stops,
             airlines=airlines,
             departure_flex_days=int(args.flex_days),
@@ -2604,6 +2690,7 @@ def cmd_search(args: argparse.Namespace) -> int:
             cabin=args.cabin,
             adults=int(args.adults),
             currency=args.currency,
+            gf_currency=gf_curr_opt,
             max_stops=args.max_stops,
             airlines=airlines,
             departure_flex_days=int(args.flex_days),
@@ -3279,6 +3366,11 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
     notes_parts: list[str] = [str(base_data.get("notes") or "").strip()]
     price_insights = base_data.get("price_insights")
     mode_comparison = base_data.get("mode_comparison")
+    query_meta = base_data.get("query")
+    browser_verification_plan = base_data.get("browser_verification_plan")
+    browser_only_plan = base_data.get("browser_only_plan")
+    flex_date_savings = base_data.get("flex_date_savings")
+    cutoff_audit = base_data.get("cutoff_audit")
     nearby_gateway_summary = list(base_data.get("nearby_gateway_summary") or [])
     upstream_drift_alerts = list(base_data.get("upstream_drift_alerts") or [])
     calendar_points = list(base_data.get("calendar_points") or [])
@@ -3737,6 +3829,16 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             price_insights = ex_data["price_insights"]
         if ex_data.get("mode_comparison") and mode_comparison is None:
             mode_comparison = ex_data["mode_comparison"]
+        if ex_data.get("query") and query_meta is None:
+            query_meta = ex_data["query"]
+        if ex_data.get("browser_verification_plan") and browser_verification_plan is None:
+            browser_verification_plan = ex_data["browser_verification_plan"]
+        if ex_data.get("browser_only_plan") and browser_only_plan is None:
+            browser_only_plan = ex_data["browser_only_plan"]
+        if ex_data.get("flex_date_savings") and flex_date_savings is None:
+            flex_date_savings = ex_data["flex_date_savings"]
+        if ex_data.get("cutoff_audit") and cutoff_audit is None:
+            cutoff_audit = ex_data["cutoff_audit"]
         if isinstance(ex_data.get("nearby_gateway_summary"), list) and ex_data["nearby_gateway_summary"]:
             nearby_gateway_summary = _merge_nearby_gateways(nearby_gateway_summary, ex_data["nearby_gateway_summary"])
         if ex_data.get("upstream_drift_alerts"):
@@ -3777,6 +3879,39 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 c_lbl = str(c.get("unit_key") or f"row#{c_idx}")
                 schema_warnings.append(f"coverage:{c_lbl}:NON_UNIT_PLANNED({raw_p})_MUST_BE_0_OR_1")
 
+    # Defense-in-depth: enforce query.depart_after_local across merged base+extra itineraries
+    _dep_after_m = str((query_meta or {}).get("depart_after_local") or "").strip() if isinstance(query_meta, dict) else ""
+    _dep_after_tz_m = str((query_meta or {}).get("depart_after_tz") or "Asia/Shanghai").strip() if isinstance(query_meta, dict) else "Asia/Shanghai"
+    depart_after_pruned_count = 0
+    if _dep_after_m:
+        try:
+            from time_gate import airport_tz as _m_ap_tz, parse_dt_to_utc as _m_parse_utc
+
+            _dep_cut_utc_m = _m_parse_utc(_dep_after_m, _dep_after_tz_m or "Asia/Shanghai")
+            _kept_m: list[dict[str, Any]] = []
+            for _mit in itineraries:
+                _m_segs = ((_mit.get("legs") or [{}])[0].get("segments") or [])
+                if _m_segs and _m_segs[0].get("dep_local"):
+                    try:
+                        _m_ap = str(_m_segs[0].get("dep_iata") or "").strip().upper()
+                        _m_tz = _m_segs[0].get("dep_tz") or (_m_ap_tz(_m_ap) if _m_ap else None) or _dep_after_tz_m
+                        if _m_parse_utc(str(_m_segs[0]["dep_local"]), _m_tz) < _dep_cut_utc_m:
+                            depart_after_pruned_count += 1
+                            continue
+                    except Exception:
+                        pass
+                _kept_m.append(_mit)
+            itineraries = _kept_m
+        except Exception:
+            pass
+    if isinstance(cutoff_audit, dict):
+        cutoff_audit = dict(cutoff_audit)
+        cutoff_audit["total_itineraries"] = len(itineraries)
+        if depart_after_pruned_count > 0:
+            cutoff_audit["before_depart_cutoff_pruned_count"] = (
+                int(cutoff_audit.get("before_depart_cutoff_pruned_count") or 0) + depart_after_pruned_count
+            )
+
     merged_payload: dict[str, Any] = {
         "run_utc": run_utc,
         "search_mode": search_mode,
@@ -3787,6 +3922,16 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         "coverage": dedup_cov,
         "raw_search_records": raw_records,
     }
+    if isinstance(query_meta, dict) and query_meta:
+        merged_payload["query"] = query_meta
+    if isinstance(browser_verification_plan, dict) and browser_verification_plan:
+        merged_payload["browser_verification_plan"] = browser_verification_plan
+    if isinstance(browser_only_plan, dict) and browser_only_plan:
+        merged_payload["browser_only_plan"] = browser_only_plan
+    if isinstance(flex_date_savings, dict) and flex_date_savings:
+        merged_payload["flex_date_savings"] = flex_date_savings
+    if isinstance(cutoff_audit, dict) and cutoff_audit:
+        merged_payload["cutoff_audit"] = cutoff_audit
     if nearby_gateway_summary:
         merged_payload["nearby_gateway_summary"] = nearby_gateway_summary
     if mode_comparison:
@@ -3811,6 +3956,7 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         "aligned_count": aligned_count,
         "alignment_warnings": alignment_warnings,
         "schema_warnings": schema_warnings,
+        "depart_after_pruned_count": depart_after_pruned_count,
         "missing_evidence_count": len(missing_evidence),
         "missing_evidence": missing_evidence,
     }
@@ -3907,12 +4053,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_s.add_argument("--expand-gateways", action="store_true", help="Opt-in bidirectional alias: automatically expands nearby intercontinental hubs on whichever side is the single-city metro end")
     p_s.add_argument("--search-mode", choices=["hybrid", "browser_only", "dual_compare"], default="hybrid", help="hybrid (Rule B default), browser_only (Rule A zero-API Explore+8-10 hub plan), or dual_compare (Rule A+B)")
     p_s.add_argument("--checked-bags", type=int, default=0, choices=[0, 1, 2], help="Checked hold bags per adult for Kiwi native filter (default: 0 for backpacker bare fares)")
+    p_s.add_argument("--depart-after", default=None, help="Optional hard earliest outbound departure cutoff YYYY-MM-DDTHH:MM:SS (prunes earlier departures)")
+    p_s.add_argument("--depart-tz", default="Asia/Shanghai", help="IANA timezone for --depart-after (default: Asia/Shanghai)")
     p_s.add_argument("--arrive-before", default=None, help="Optional hard return arrival cutoff YYYY-MM-DDTHH:MM:SS (prunes late return legs)")
     p_s.add_argument("--arrive-tz", default="Asia/Shanghai", help="IANA timezone for --arrive-before (default: Asia/Shanghai)")
     p_s.add_argument("--providers", default="fast", help="Comma-separated providers: fast (kiwi,ryanair,wizzair — default; Google Flights routed to browser subagent), google, kiwi, ryanair, wizzair, or all")
     p_s.add_argument("--cabin", default="ECONOMY", choices=["ECONOMY", "PREMIUM_ECONOMY", "BUSINESS", "FIRST"])
     p_s.add_argument("--adults", type=int, default=1)
     p_s.add_argument("--currency", default="CNY")
+    p_s.add_argument("--gf-currency", dest="gf_currency", default="auto", help="Google Flights URL currency override: 'auto'/'none' omits &curr= by default to avoid Oops on non-CN IPs, or explicit ISO code e.g. CNY/USD")
     p_s.add_argument("--max-stops", type=int, default=None)
     p_s.add_argument("--airlines", default="", help="Optional comma-separated airline IATA filter (e.g. MU,CA)")
     p_s.add_argument("--flex-days", type=int, default=0, help="Flexible +/- days for Kiwi/Ryanair (0-3)")
@@ -4110,6 +4259,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ht.add_argument("--keep-latest", type=int, default=None, help="Optional retention cap for old .html files in exports/")
     p_ht.add_argument("--lang", choices=["zh", "en"], default=None, help="Dashboard language (zh or en)")
     p_ht.add_argument("--display-currency", default=None, help="Display currency (CNY/USD/EUR/GBP/JPY/HKD/SGD)")
+    p_ht.add_argument("--plan-json", dest="plan_json", default=None, help="Optional search/payload JSON containing browser_verification_plan for embedded direct verify links")
     p_ht.set_defaults(func=cmd_export_html)
 
     p_ics = sub.add_parser("export-ics", help="Export RFC 5545 (.ics) flight calendar with exact UTC times and check-in reminders")

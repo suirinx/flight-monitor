@@ -6,7 +6,7 @@
 
 专为 **Gemini App** 打造的离线优先 AI 机票比价工作流——通过本机 Chrome CDP 实核票价、托运、转机、签证与甩尾票风险。
 
-[![下载 Gemini App 专用包](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%20Gemini%20App%20%E4%B8%93%E7%94%A8%E5%8C%85-.zip%20%E7%BA%A6%20415KB-1d4ed8?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)
+[![下载 Gemini App 专用包](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD%20Gemini%20App%20%E4%B8%93%E7%94%A8%E5%8C%85-.zip%20%E7%BA%A6%20430KB-1d4ed8?style=flat-square)](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)
 [![Antigravity 适用版](https://img.shields.io/badge/Antigravity%20%E9%80%82%E7%94%A8%E7%89%88-%E5%89%8D%E5%BE%80%E4%B8%BB%E9%A1%B5-0f766e?style=flat-square)](../README.zh-CN.md)
 [![MIT 许可](https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF-MIT-10b981?style=flat-square)](./LICENSE)
 [![只查不订安全](https://img.shields.io/badge/%E5%AE%89%E5%85%A8-%E5%8F%AA%E6%9F%A5%E4%B8%8D%E8%AE%A2%20%C2%B7%20%E6%9C%AC%E5%9C%B0%E4%BC%98%E5%85%88-0f172a?style=flat-square)](./PRIVACY.md)
@@ -24,7 +24,7 @@
 - **零依赖本机 Chrome CDP 双源核价器（`cdp_verifier.py` / `verify-cdp`）**：纯 Python 标准库实现（无需 Playwright / Selenium），严格仅连接本机回环地址（`127.0.0.1` / `[::1]` 自动回退），隔离标签页完成 Google Flights & Trip.com 卡片级双源核价、L3 付款前截图存证与 `evidence_compressor.py` WebP 压缩，遇 CAPTCHA 或登录墙立即熔断。
 - **甩尾/弃程票（Hidden-City）强制审计**：自动识别单源离群低价（较他源低 `>45%` 且差价 `≥¥1,500`）与 Kiwi/L3 检出的甩尾票（`hidden_city: true`），强制剥离免费托运资格以防污染「含托运行李 TOP5」，并在 HTML 看板打红色 `甩尾禁托运` 徽章与一键隐藏开关。
 - **最早出发时刻三层拦截（`--depart-after`）与 Google Flights 防 `"Oops"` 币种回退**：在 `search`、`verify-cdp`、`merge-quotes` 三层同步拦截早班机；默认 `--gf-currency auto` 并自动附带无 `&curr=` 的 `url_fallback` 兜底链接。
-- **离线双栏 Fare Viewer v2（`flight-monitor-fare-viewer-v2`）**：严格离线 CSP 单文件看板，提供日期丝带、四榜单、多维筛选、最多 3 方案并排对比、登机牌时间轴，以及一键直达 Google Flights / Trip.com 的「浏览器双源待核直链面板」。
+- **双版本统一离线分栏 HTML 比价工作台（`flight-monitor-workbench-v1.1`）**：严格离线 CSP 单文件看板，融合双版本全部优势——日期丝带、六榜单（含 **全部检索** `search_archive` 与 **暂不推荐/超标** 淘汰透视）、同班多平台比价折叠、红色 `甩尾禁托运` 徽章与隐藏开关、飞行/中转占比条、交互式历史价格走势图、最多 3 方案并排对比、登机牌时间轴，以及一键直达 Google Flights（含无币种兜底）/ Trip.com 的「浏览器双源待核直链面板」。
 
 ## 那张看似超低的机票，加上托运、转机和签证，还真的便宜吗？
 
@@ -51,7 +51,7 @@
 
 | 交到你手上的成品 | 为什么 30 秒就能拍板 | 样例 |
 | :--- | :--- | :--- |
-| **单文件离线 HTML 看板** | 零外部 CDN，断网秒开。支持四榜单切换、筛选 **仅看 L3 实核** 或 **仅看航司直出**、按 **预估含托运** 重排、关键词秒搜与走势图浏览。 | [在线体验 ↗](https://suirinx.github.io/flight-monitor/?lang=zh) · [本地中文 HTML](./docs/examples/sample-flight-deals-zh.html) |
+| **双版本统一离线 HTML 看板** | 零外部 CDN，断网秒开。支持含 **全部检索** 与 **暂不推荐/超标** 的六榜切换、同班多平台报价对比、浏览器待核直链面板、隐藏甩尾票、筛选 **L3 实核/航司直出**、按 **预估含托运/抵达余量** 排序与走势图浏览。 | [在线体验 ↗](https://suirinx.github.io/flight-monitor/?lang=zh) · [本地中文 HTML](./docs/examples/sample-flight-deals-zh.html) |
 | **多币种自动核验 Excel** | 分色排版 **`精选方案速览`**（支持 `CNY / USD / EUR / GBP / JPY` 切换）、按名次展开 **`分票明细`**、永不截断的 **`全量检索底表`**，跑满 2 轮自动内嵌 **价格走势折线图**。 | [中文 `.xlsx` 样例](./docs/examples/sample-flight-deals-zh.xlsx) |
 | **`.ics` 航班日历与长期盯价** | 精准换算机场时区并带 24h / 3h 值机提醒的 `.ics` 日历、本地 SQLite 价格曲线、±3 天错峰扫描，以及可选的 **飞书 / Telegram / Discord / Bark** 脱敏降价提醒。 | 每次 `query` 与 `ingest` 一键生成 |
 
@@ -67,7 +67,7 @@
 
 **1. 直接下载并初始化（无需 `git clone` 全仓库）：**
 
-1. 点击下载 **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)**（仅约 415 KB，不含 Antigravity 版与开发测试文件）并解压。
+1. 点击下载 **[`flight-monitor-gemini-app.zip`](https://github.com/suirinx/flight-monitor/releases/latest/download/flight-monitor-gemini-app.zip)**（仅约 430 KB，不含 Antigravity 版与开发测试文件）并解压。
 2. 在解压后的 `flight-monitor-gemini-app/` 文件夹内运行：
 
 ```bash
@@ -158,7 +158,7 @@ gemini-app/                                  # Gemini App 适用版（独立隔�
 └── .agents/skills/flight-monitor/
     ├── SKILL.md                              # 5 阶段 Gemini App 执行流程
     ├── assets/                               # 405 机场库、54 航司托运库、全球 40+ 多护照与 199 国签证库
-    ├── scripts/                              # CLI、cdp_verifier.py、evidence_compressor.py、Fare Viewer v2 与 MCP
+    ├── scripts/                              # CLI、cdp_verifier.py、evidence_compressor.py、统一 v1.1 HTML 工作台与 MCP
     └── tests/                                # 42 组单元与端到端测试套件
 ```
 

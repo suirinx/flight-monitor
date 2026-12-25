@@ -115,20 +115,24 @@ def check_time_window(
 ) -> bool:
     """Strictly check dt_utc against a window with include_start/include_end flags.
 
-    Supports tz='LOCAL' / 'AIRPORT_LOCAL' to evaluate boundaries in the actual airport's IANA timezone.
+    Supports tz='LOCAL' / 'AIRPORT_LOCAL' to evaluate boundaries in the actual airport's IANA timezone,
+    plus optional per-bound `start_tz` / `end_tz` overrides.
     """
+    def _resolve_bound_tz(raw_tz: Any) -> str | None:
+        if not raw_tz or str(raw_tz).upper() in ("LOCAL", "AIRPORT_LOCAL"):
+            return local_tz
+        return str(raw_tz)
+
     tz_raw = window.get("tz")
-    if not tz_raw or str(tz_raw).upper() in ("LOCAL", "AIRPORT_LOCAL"):
-        tz_name = local_tz
-    else:
-        tz_name = str(tz_raw)
+    start_tz_name = _resolve_bound_tz(window.get("start_tz") if window.get("start_tz") is not None else tz_raw)
+    end_tz_name = _resolve_bound_tz(window.get("end_tz") if window.get("end_tz") is not None else tz_raw)
     start_s = window.get("start")
     end_s = window.get("end")
     include_start = bool(window.get("include_start", True))
     include_end = bool(window.get("include_end", True))
 
     if start_s:
-        start_utc = parse_dt_to_utc(str(start_s), tz_name)
+        start_utc = parse_dt_to_utc(str(start_s), start_tz_name)
         if include_start:
             if dt_utc < start_utc:
                 return False
@@ -137,7 +141,7 @@ def check_time_window(
                 return False
 
     if end_s:
-        end_utc = parse_dt_to_utc(str(end_s), tz_name)
+        end_utc = parse_dt_to_utc(str(end_s), end_tz_name)
         if include_end:
             if dt_utc > end_utc:
                 return False
