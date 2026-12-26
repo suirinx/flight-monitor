@@ -7,11 +7,11 @@
 ## 1. 安全与合规红线
 - **只查不订不付款**：仅查核、落盘与汇报；严禁下单、填证件/护照/银行卡/支付密码或付款。
 - **CAPTCHA 熔断（禁绕过）**：Google Flights/Trip.com/Kiwi/Skyscanner/航司官网遇 Turnstile、reCAPTCHA、PerimeterX、滑块/点选或登录墙，**严禁破解、绕过或死循环重试**；记 `BLOCKED_BY_CAPTCHA`，靠其余源完成并如实披露缺口、人工直链及前轮只读参考（旧价禁入榜）。
-- **浏览器前置探活门禁与三模式查票（仅本项目生效）**：每次启动含浏览器的查票前，**必须先由 1 路 `browser` 子代理完成前置探活**（内置隔离 `webview_browser` 直接验活并经 `BROWSER_HOST_FACTS` 校验；外部 Chrome DevTools MCP 先 `list_pages` 等待用户点击“Allow”），严禁跳过 Google Flights 或 Trip.com。支持 3 种模式（默认 **`hybrid` 规则 B**）：
-  1. **`hybrid`（规则 B · 默认）**：`.\fcli.ps1 search --providers fast`（39 城 `EUROPE` + 精确多日窗 `--per-day` + `--gf-currency auto` + 可选 `--expand-gateways` / `--depart-after`）生成 `browser_verification_plan`，再由 `≤2` 路 Antigravity `browser` 子代理（禁无头 `agent-browser` 跑三家聚合站）按 GF 批次 + Trip.com 微波次交替广度核价，TOP 方案按 **`航司官网 → Kiwi 原生短链 → 全新/冷却 Trip.com`** 进 L3 终核。
+- **浏览器前置探活门禁、短波次重置与三模式查票（仅本项目生效）**：每次启动含浏览器的查票前，**必须先由 1 路 `browser` 子代理完成前置探活**（内置隔离 `webview_browser` 直接验活并经 `BROWSER_HOST_FACTS` 校验；外部 Chrome DevTools MCP 先 `list_pages` 等待用户点击“Allow”），严禁跳过 Google Flights 或 Trip.com。长流程强制按**短波次重置 `browser` 子代理对话上下文**（防滚到 511K 触发漏抄/忘复位筛选/漏补饿死机场；每波 **GF 2–3 批**、**Trip.com 1–2 微波次 3–6 城**、**L3 1–2 条**），每波原始 JSON + `wave_audit` 由主代理立即 `write_file` 落盘为 `wave_<N>.json` 并经 `merge-quotes --require-wave-audit --strict-wave-gate` 校验零阻断缺口（未满 5 条硬门禁宁可不切波）。支持 3 种模式（默认 **`hybrid` 规则 B**）：
+  1. **`hybrid`（规则 B · 默认）**：`.\fcli.ps1 search --providers fast`（39 城 `EUROPE` + 精确多日窗 `--per-day` + `--gf-currency auto` + 可选 `--expand-gateways` / `--depart-after`）生成 `browser_verification_plan`，再由 `≤2` 路 Antigravity `browser` 子代理（禁无头 `agent-browser` 跑三家聚合站）按 GF 批次 + Trip.com 微波次短波次交替广度核价，TOP 方案按 **`航司官网 → Kiwi 原生短链 → 全新/冷却 Trip.com`** 独立分波进 L3 终核。
   2. **`browser_only`（规则 A · 纯浏览器兜底）**：`.\fcli.ps1 search --search-mode browser_only` 零 API 生成计划，真实 Chrome 跑 Google Flights Explore 往返+单程双地图（15–25 城）+ 深钻 Top 8–10 枢纽 + Trip.com 6–8 城 + L3（约 12–18 分钟）。
   3. **`dual_compare`（A+B 双模式对照）**：连续执行 A+B 合并输出 1 份总账并设「规则 A vs 规则 B 对照」板块。
-  > 完整浏览器防漏细则（300 卡近饿死补漏、Trip.com 筛选复位/≤4 天全点/禁学生价/单会话 >24 次与 L3 解耦、Akamai 冷却、Valid-vs-Valid 分支定界、截图落盘与 `compress-evidence` 安全留存）见 [详细参考手册](.agents/skills/flight-monitor/references/workflow-reference.md)。
+  > 完整浏览器防漏细则与 **5 条短波次硬门禁**（单城多日窗原子不拆、`wave_audit` 缺口闭环、保留次优候选、L3 即时收图核验、防冷启/严禁换波绕过 CAPTCHA）见 [详细参考手册 §2](.agents/skills/flight-monitor/references/workflow-reference.md#2-浏览器双源核价与-l3-终核防漏细则)。
 - **浏览器隔离**：不碰用户标签页，仅操作自身 `new_page` `pageId` 白名单；禁对 `busy`/报错页截屏，单页超时 >30s 快跳；L3 复用单页并即关弹出结算页；结束按白名单关自身页并按精确 ID 清对应 `browser` 子代理（禁 `kill_all`）。生产 `8h/24h`，测试 `≥20–30m`（`min_cooldown_minutes` 由 `gate` 拦截）。
 - **上游接口漂移确认门禁**：① 查票前在反问中询问（不回复默认跳过，仅明确要求时跑 `watch-upstream --check-github`）；② 查票中自动捕获 `upstream_drift_alerts` 或页面改版须在本轮主动告知并询问是否更新适配；③ **严禁未经用户明确确认修改代码或覆盖基线**。
 - **Sidecar 默认 `DISABLED`**：严禁改 `config.json` 或调 RPC 强启；须展示 `<automation-card>` 由用户亲自 Enable 后再用只读 RPC 核验。

@@ -9720,6 +9720,513 @@ class TestCLISmoke(unittest.TestCase):
             rs_l1 = conn.execute("SELECT dual_intersection FROM run_summary WHERE run_id = 'run-l1-norm'").fetchone()
             self.assertEqual(int(rs_l1["dual_intersection"]), 1)
 
+    def test_short_wave_session_protocol_and_wave_audit_gate(self) -> None:
+        """TDD: Short-wave browser context reset protocol, wave_audit gap gate, and cross-wave resolution (Gemini App core parity)."""
+        import search_engine as se
+
+        bvp = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"],
+            destinations=["BUD", "VIE", "PRG", "WAW", "MAD", "BCN"],
+            departure_date="2027-02-11",
+            departure_date_end="2027-02-13",
+            return_date=None,
+            cabin="ECONOMY",
+            adults=1,
+            currency="CNY",
+            top_itineraries=[],
+            outbound_oneways=[],
+            inbound_oneways=[],
+        )
+        rules_h = bvp.get("browser_execution_rules") or {}
+        self.assertTrue(rules_h.get("short_wave_session_reset_guard"))
+        proto_h = rules_h.get("short_wave_session_protocol") or {}
+        self.assertTrue(proto_h.get("enabled"))
+        self.assertEqual(proto_h.get("max_gf_batches_per_wave"), 3)
+        self.assertEqual(proto_h.get("max_trip_hubs_per_wave"), 6)
+        self.assertEqual(proto_h.get("max_l3_candidates_per_wave"), 2)
+        self.assertTrue(proto_h.get("atomic_hub_date_window"))
+        self.assertTrue(proto_h.get("forbid_wave_reset_captcha_retry"))
+
+        bo = se.build_browser_only_plan(
+            origins=["PVG"],
+            destinations=["BUD", "VIE", "PRG", "WAW"],
+            departure_date="2027-02-11",
+            departure_date_end="2027-02-13",
+        )
+        self.assertTrue(((bo.get("stage2_deep_dive") or {}).get("short_wave_session_protocol") or {}).get("enabled"))
+        self.assertEqual((bo.get("stage3_l3_verification") or {}).get("max_candidates_per_wave"), 2)
+
+        cli_path = Path(__file__).resolve().parents[1] / "scripts" / "flight_cli.py"
+
+        def _mk_it(iid: str, dep: str, arr: str, fno: str, dep_dt: str, arr_dt: str, price: int, seller: str) -> dict:
+            return {
+                "itinerary_id": iid,
+                "purchase_structure": "SINGLE",
+                "legs": [{"leg_id": "out", "segments": [{"dep_iata": dep, "arr_iata": arr, "operating_flight_no": fno, "dep_local": dep_dt, "arr_local": arr_dt}]}],
+                "tickets": [{"ticket_no": 1, "seller": seller, "price_orig": price, "currency": "CNY", "verification_tier": "DISCOVERED"}],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_p = root / "base.json"
+            base_p.write_text(json.dumps({
+                "run_utc": "2026-12-27T01:00:00+00:00",
+                "search_mode": "hybrid",
+                "itineraries": [_mk_it("kiwi-1", "PVG", "BUD", "FM869", "2027-02-11T00:55:00", "2027-02-11T06:10:00", 2800, "Kiwi")],
+                "coverage": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_bad = root / "wave_bad.json"
+            w_bad.write_text(json.dumps({
+                "itineraries": [_mk_it("gf-1", "PVG", "PRG", "MU707", "2027-02-11T01:20:00", "2027-02-11T07:30:00", 2400, "Google Flights")],
+                "wave_audit": {
+                    "wave_id": "wave_01_gf",
+                    "phase": "GF_L1",
+                    "planned_units": ["gf:b1:2027-02-11", "gf:b2:2027-02-11"],
+                    "checked_units": ["gf:b1:2027-02-11"],
+                    "gf_batch_card_counts": [
+                        {"batch_id": "b1", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 300, "card_counts_by_hub": {"BUD": 190, "PRG": 5}},
+                    ],
+                    "multi_day_window_complete": False,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            out_bad = root / "merged_bad.json"
+            p_bad = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_p), "--extra", str(w_bad), "--require-wave-audit", "--strict-wave-gate", "--output", str(out_bad)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_bad.returncode, 2, p_bad.stdout + p_bad.stderr)
+            sum_bad = json.loads(p_bad.stdout)
+            self.assertEqual(sum_bad["status"], "WARN_WAVE_AUDIT_GAPS")
+            bg = "\n".join(sum_bad["wave_audit_summary"]["blocking_gaps"])
+            self.assertIn("UNCHECKED_PLANNED_UNIT(gf:b2:2027-02-11)", bg)
+            self.assertIn("UNRESOLVED_GF_STARVED_HUB(PRG@2027-02-11/OUTBOUND)", bg)
+            self.assertIn("MULTI_DAY_WINDOW_INCOMPLETE(wave_01_gf)", bg)
+
+            w_fix = root / "wave_fix.json"
+            w_fix.write_text(json.dumps({
+                "itineraries": [_mk_it("gf-1", "PVG", "PRG", "MU707", "2027-02-11T01:20:00", "2027-02-11T07:30:00", 2290, "Google Flights")],
+                "wave_audit": {
+                    "wave_id": "wave_02_followup",
+                    "phase": "GF_FOLLOWUP",
+                    "planned_units": ["gf:b2:2027-02-11", "gf:PRG:2027-02-11"],
+                    "checked_units": ["gf:b2:2027-02-11", "gf:PRG:2027-02-11"],
+                    "gf_batch_card_counts": [
+                        {"batch_id": "b1_prg", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 48, "card_counts_by_hub": {"PRG": 48}},
+                    ],
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Clean pass when Wave 1 itself has multi_day_window_complete=True and Wave 2 resolves planned + starvation
+            w_ok1 = root / "wave_ok1.json"
+            w_ok1.write_text(json.dumps({
+                "itineraries": [_mk_it("gf-1", "PVG", "BUD", "FM869", "2027-02-11T00:55:00", "2027-02-11T06:10:00", 2350, "Google Flights")],
+                "wave_audit": {
+                    "wave_id": "wave_01_gf",
+                    "phase": "GF_L1",
+                    "planned_units": ["gf:b1:2027-02-11", "gf:b2:2027-02-11"],
+                    "checked_units": ["gf:b1:2027-02-11"],
+                    "gf_batch_card_counts": [
+                        {"batch_id": "b1", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 300, "card_counts_by_hub": {"BUD": 190, "PRG": 5}},
+                    ],
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            out_ok = root / "merged_ok.json"
+            p_ok = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_p), "--extra", str(w_ok1), "--extra", str(w_fix), "--require-wave-audit", "--strict-wave-gate", "--output", str(out_ok)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            sum_ok = json.loads(p_ok.stdout)
+            self.assertEqual(sum_ok["status"], "OK")
+            self.assertEqual(sum_ok["wave_audit_summary"]["gate_status"], "PASS")
+
+    def test_short_wave_audit_adversarial_regressions(self) -> None:
+        """TDD: Full adversarial regression suite parity for Gemini App core (P0-1..P0-6, P1-1..P1-6, P2-1..P2-4)."""
+        import search_engine as se
+
+        bo_short = se.build_browser_only_plan(
+            origins=["PVG"], destinations=["BUD", "VIE"], departure_date="2027-02-11", departure_date_end="2027-02-13",
+        )
+        mfr_a = bo_short.get("multi_day_fallback_rule") or {}
+        self.assertTrue(mfr_a.get("trip_com_force_all_dates_short_window"))
+        self.assertIn("<=4 days", mfr_a.get("procedure") or "")
+
+        cli_path = Path(__file__).resolve().parents[1] / "scripts" / "flight_cli.py"
+
+        def _mk_it(iid: str, dep: str, arr: str, fno: str, dep_dt: str, arr_dt: str, price: int, seller: str, tier: str = "DISCOVERED", ev: str | None = None) -> dict:
+            tk = {"ticket_no": 1, "seller": seller, "price_orig": price, "currency": "CNY", "verification_tier": tier}
+            if ev is not None:
+                tk["evidence_path"] = ev
+            return {
+                "itinerary_id": iid,
+                "purchase_structure": "SINGLE",
+                "legs": [{"leg_id": "out", "segments": [{"dep_iata": dep, "arr_iata": arr, "operating_flight_no": fno, "dep_local": dep_dt, "arr_local": arr_dt}]}],
+                "tickets": [tk],
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_md = root / "base_md.json"
+            base_md.write_text(json.dumps({
+                "run_utc": "2026-12-27T01:00:00+00:00",
+                "search_mode": "hybrid",
+                "query": {
+                    "origins": ["PVG"],
+                    "destinations": ["BUD", "VIE", "PRG", "WAW"],
+                    "departure_date": "2027-02-11",
+                    "departure_date_end": "2027-02-13",
+                    "return_date": None,
+                    "depart_after_local": "2027-02-11T08:00:00",
+                    "depart_after_tz": "Asia/Shanghai",
+                },
+                "browser_verification_plan": {
+                    "google_flights_batches": [
+                        {"batch_no": 1, "batch_id": "b1", "origins": ["PVG"], "destinations": ["BUD", "VIE", "PRG", "WAW"]},
+                    ],
+                },
+                "cutoff_audit": {"total_itineraries": 1, "before_depart_cutoff_pruned_count": 0},
+                "itineraries": [
+                    _mk_it("survive-id", "PVG", "BUD", "FM869", "2027-02-11T00:55:00", "2027-02-11T06:10:00", 2800, "Kiwi"),
+                ],
+                "coverage": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # P0-1, P0-2, P1-1, P1-3, P0-5
+            w_p01 = root / "w_p01.json"
+            w_p01.write_text(json.dumps({
+                "itineraries": [_mk_it("it1", "PVG", "BUD", "MU707", "2027-02-11T10:00:00", "2027-02-11T16:00:00", 2400, "Google Flights")],
+                "wave_audit": {
+                    "wave_id": "wave_01_gf",
+                    "phase": "GF_L1",
+                    "planned_units": ["gf:b1:2027-02-11"],
+                    "checked_units": ["gf:b1:2027-02-11"],
+                    "gf_batch_card_counts": [
+                        {"batch_id": "b1", "batch_hubs": ["BUD", "VIE", "PRG", "WAW"], "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 300, "card_counts_by_hub": {"BUD": 140, "VIE": 100, "PRG": 60}},
+                        {"batch_id": "b1_blank_zero", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 0, "card_counts_by_hub": {"WAW": 0}},
+                        {"batch_id": "b1_nodate", "total_cards": 300, "card_counts_by_hub": {"BUD": 295, "VIE": 5}},
+                    ],
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_p02 = root / "w_p02.json"
+            w_p02.write_text(json.dumps({
+                "itineraries": [_mk_it("it2", "PVG", "PRG", "MU707", "2027-02-12T10:00:00", "2027-02-12T16:00:00", 2450, "Google Flights")],
+                "wave_audit": {
+                    "wave_id": "wave_02_gf_no_counts",
+                    "phase": "GF_L1",
+                    "planned_units": "gf:b2:2027-02-12",
+                    "checked_units": ["gf:b2:2027-02-12"],
+                    "gf_batch_card_counts": ["b2:300"],
+                    "multi_day_window_complete": "false",
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            p1 = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_md), "--extra", str(w_p01), "--extra", str(w_p02), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m1.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p1.returncode, 2, p1.stdout + p1.stderr)
+            bg1 = "\n".join(json.loads(p1.stdout)["wave_audit_summary"]["blocking_gaps"])
+            self.assertIn("UNRESOLVED_GF_STARVED_HUB(WAW@2027-02-11/OUTBOUND)", bg1)
+            self.assertIn("GF_BATCH_MISSING_DATE_ON_MULTIDAY(wave_01_gf:b1_nodate)", bg1)
+            self.assertIn("MULTI_DAY_WINDOW_UNCONFIRMED(wave_01_gf)", bg1)
+            self.assertIn("WAVE_AUDIT_INVALID_FIELD(wave_02_gf_no_counts:planned_units)", bg1)
+            self.assertIn("GF_BATCH_CARD_COUNTS_INVALID(wave_02_gf_no_counts)", bg1)
+            self.assertIn("GF_BATCH_CARD_COUNTS_MISSING(wave_02_gf_no_counts)", bg1)
+            self.assertIn("MULTI_DAY_WINDOW_INCOMPLETE(wave_02_gf_no_counts)", bg1)
+
+            # P0-3, P1-5, P2-1, P2-3, P0-5 closure
+            w_clean1 = root / "w_clean1.json"
+            w_clean1.write_text(json.dumps({
+                "itineraries": [_mk_it("survive-id", "PVG", "BUD", "MU707", "2027-02-11T10:00:00", "2027-02-11T16:00:00", 2300, "Google Flights")],
+                "wave_audit": {
+                    "wave_id": "wave_01_gf",
+                    "phase": "GF_ROUND_TRIP_L1",
+                    "planned_units": ["gf:round_trip:BUD:2027-02-11"],
+                    "checked_units": ["gf:round_trip:BUD:2027-02-11"],
+                    "gf_batch_card_counts": [
+                        {"batch_id": "b1", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 300, "card_counts_by_hub": {"BUD": 170, "VIE": 105, "PRG": 5, "WAW": 20}},
+                        {"batch_id": "b1", "date": "2027-02-12", "direction": "OUTBOUND", "total_cards": 120, "card_counts_by_hub": {"BUD": 60, "VIE": 40, "PRG": 20}},
+                        {"batch_id": "b1", "date": "2027-02-13", "direction": "OUTBOUND", "total_cards": 110, "card_counts_by_hub": {"BUD": 50, "VIE": 40, "PRG": 20}},
+                        {"batch_id": "b1", "date": "2027-02-14", "direction": "OUTBOUND", "total_cards": 100, "card_counts_by_hub": {"BUD": 50, "VIE": 30, "PRG": 20}},
+                    ],
+                    "trip_filter_reset_confirmed": None,
+                    "trip_standard_adult_confirmed": None,
+                    "multi_day_window_complete": False,
+                    "uninspected_dates_below_vbest": ["gf:round_trip:VIE:2027-02-13"],
+                    "hub_windows_checked": [{"hub": "BUD", "direction": "OUTBOUND", "window_complete": False}],
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_clean2 = root / "w_clean2.json"
+            w_clean2.write_text(json.dumps({
+                "itineraries": [_mk_it("gf-2", "PVG", "PRG", "MU707", "2027-02-11T11:00:00", "2027-02-11T17:00:00", 2250, "Google Flights")],
+                "wave_audit": {
+                    "wave_id": "wave_02_gf_followup",
+                    "phase": "GF_FOLLOWUP",
+                    "planned_units": ["GF:ROUND_TRIP:VIE:2027-02-13"],
+                    "checked_units": ["GF:ROUND_TRIP:VIE:2027-02-13"],
+                    "gf_batch_card_counts": [
+                        {"batch_id": "b1_prg_solo", "date": "2027-02-11T00:00:00", "total_cards": 35, "card_counts_by_hub": {"PRG": 35}},
+                    ],
+                    "multi_day_window_complete": True,
+                    "hub_windows_checked": [{"hub": "BUD", "direction": "OUT", "window_complete": True}],
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            out_c = root / "m_clean.json"
+            p_c = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_md), "--extra", str(w_clean1), "--extra", str(w_clean2), "--require-wave-audit", "--strict-wave-gate", "--output", str(out_c)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_c.returncode, 0, p_c.stdout + p_c.stderr)
+            sc = json.loads(p_c.stdout)
+            self.assertEqual(sc["status"], "OK")
+            self.assertEqual(sc["wave_audit_summary"]["gate_status"], "PASS")
+            self.assertEqual(sc["wave_audit_summary"]["hygiene_warnings"], [])
+            self.assertEqual(sc["itinerary_ids_disambiguated"], 0)
+            self.assertEqual(sc["depart_after_pruned_count"], 1)
+            merged_c = json.loads(out_c.read_text(encoding="utf-8"))
+            self.assertEqual(merged_c["cutoff_audit"]["before_depart_cutoff_pruned_count"], 1)
+
+            # P0-4 + P0-5 + P1-2 + P0-6 + P1-4
+            w_cap1 = root / "w_cap1.json"
+            w_cap1.write_text(json.dumps({
+                "itineraries": [_mk_it("t-multi", "PVG", "MAD", "CA907", "2027-02-11T12:00:00", "2027-02-11T19:00:00", 2600, "Trip.com")],
+                "wave_audits": [
+                    {
+                        "wave_id": "wave_01_cap",
+                        "phase": "GF_L1",
+                        "planned_units": ["trip:LHR:2027-02-11", "trip:CDG:2027-02-11"],
+                        "checked_units": [],
+                        "blocked_or_failed_units": [
+                            "trip:LHR:2027-02-11:BLOCKED_BY_CAPTCHA",
+                            {"unit": "trip:CDG:2027-02-11", "status": "CLOUDFLARE_TURNSTILE"},
+                        ],
+                        "dynamic_leads": [{"lead_id": "trip:AMS:2027-02-11", "status": "BLOCKED_BY_CAPTCHA"}],
+                        "hub_windows_checked": [
+                            {"hub": "BUD", "source": "GF", "direction": "OUTBOUND", "window_complete": True},
+                            {"hub": "BUD", "source": "GF", "direction": "OUTBOUND", "window_complete": False},
+                        ],
+                        "multi_day_window_complete": True,
+                    },
+                    {
+                        "wave_id": "wave_01b_other",
+                        "phase": "GF_L1",
+                        "planned_units": ["gf:b9:2027-02-11"],
+                        "checked_units": ["gf:b9:2027-02-11"],
+                        "gf_batch_card_counts": [{"batch_id": "b9", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 10, "card_counts_by_hub": {"MAD": 10}}],
+                        "multi_day_window_complete": True,
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_cap2 = root / "w_cap2.json"
+            w_cap2.write_text(json.dumps({
+                "itineraries": [],
+                "wave_audit": {
+                    "wave_id": "wave_02_retry",
+                    "phase": "TRIP_L1",
+                    "planned_units": ["TRIP:LHR:2027-02-11", "trip:cdg:2027-02-11", "trip:ams:2027-02-11"],
+                    "checked_units": ["TRIP:LHR:2027-02-11", "trip:cdg:2027-02-11", "trip:ams:2027-02-11"],
+                    "trip_filter_reset_confirmed": True,
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            p_cap = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_md), "--extra", str(w_cap2), "--extra", str(w_cap1), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_cap.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_cap.returncode, 2, p_cap.stdout + p_cap.stderr)
+            bg_cap = "\n".join(json.loads(p_cap.stdout)["wave_audit_summary"]["blocking_gaps"])
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:TRIP:LHR:2027-02-11)", bg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:cdg:2027-02-11)", bg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:ams:2027-02-11)", bg_cap)
+            self.assertIn("SPLIT_HUB_WINDOW_INCOMPLETE(GF:BUD/OUTBOUND)", bg_cap)
+            self.assertIn("TRIP_FILTER_RESET_UNCONFIRMED(w_cap1.json)", bg_cap)
+
+            zero_img = root / "empty_l3.png"
+            zero_img.write_bytes(b"")
+            w_fatal = root / "w_fatal.json"
+            w_fatal.write_text(json.dumps({
+                "itineraries": [
+                    {
+                        "itinerary_id": "bad-ts",
+                        "purchase_structure": "SINGLE",
+                        "legs": [{"leg_id": "out", "segments": [{"dep_iata": "PVG", "arr_iata": "MAD"}]}],
+                        "tickets": [{"ticket_no": 1, "seller": "Google Flights", "price_orig": 2100, "currency": "CNY", "verification_tier": "DISCOVERED"}],
+                    },
+                    _mk_it("zero-ev-l3", "PVG", "BUD", "FM869", "2027-02-11T10:00:00", "2027-02-11T16:00:00", 2300, "Shanghai Airlines", tier="BOOKING_CHECKED", ev=str(zero_img)),
+                ],
+                "wave_audit": {
+                    "wave_id": "wave_l3_zero",
+                    "phase": "L3_CHECKOUT",
+                    "planned_units": ["l3:FM869"],
+                    "checked_units": ["l3:FM869"],
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            out_f = root / "m_fatal.json"
+            p_f = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_md), "--extra", str(w_fatal), "--strict-wave-gate", "--output", str(out_f)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_f.returncode, 2, p_f.stdout + p_f.stderr)
+            sf = json.loads(p_f.stdout)
+            self.assertTrue(any("MISSING_SEGMENT_TIMESTAMPS" in x for x in sf.get("fatal_schema_errors") or []))
+            self.assertEqual(sf["wave_audit_summary"]["gate_status"], "BLOCKED_BY_GAPS")
+            self.assertEqual(json.loads(out_f.read_text(encoding="utf-8"))["wave_audit_summary"]["gate_status"], "BLOCKED_BY_GAPS")
+
+            # Round-2 Adversarial Regressions parity (R2-P0-1, R2-P0-2, R2-P1-1..4, R2-P2-1..2)
+            base_r2 = root / "base_r2.json"
+            base_r2.write_text(json.dumps({
+                "run_utc": "2026-12-27T01:00:00+00:00",
+                "search_mode": "hybrid",
+                "query": {"origins": ["PVG", "SHA", "HGH"], "destinations": ["BUD", "VIE", "PRG", "WAW", "MAD", "FCO", "MXP"], "departure_date": "2027-02-11", "return_date": None},
+                "browser_verification_plan": {
+                    "google_flights_batches": [
+                        {"batch_no": 1, "origins": ["PVG", "SHA", "HGH"], "destinations": ["BUD", "VIE", "PRG", "WAW"]},
+                        {"batch_no": 2, "origins": ["PVG", "SHA"], "destinations": ["MAD"]},
+                        {"batch_no": 3, "origins": ["PVG", "SHA", "HGH"], "destinations": ["FCO", "MXP"]},
+                    ],
+                },
+                "itineraries": [],
+                "coverage": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_r2_ok1 = root / "w_r2_ok1.json"
+            w_r2_ok1.write_text(json.dumps({
+                "itineraries": [],
+                "wave_audit": {
+                    "wave_id": "wave_01_gf",
+                    "phase": "GF_L1",
+                    "planned_units": ["gf:b2:2027-02-11"],
+                    "checked_units": ["gf:b2:2027-02-11"],
+                    "gf_batch_card_counts": [
+                        {"batch_id": "b2_d1", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 300, "card_counts_by_hub": {"MAD": 300}},
+                        {"batch_id": "b2_d2", "date": "2027-02-12", "direction": "OUTBOUND", "total_cards": 120, "card_counts_by_hub": {"MAD": 120}},
+                        {"batch_id": "b2_d3", "date": "2027-02-13", "direction": "OUTBOUND", "total_cards": 110, "card_counts_by_hub": {"MAD": 110}},
+                        {"batch_id": "b2_d4", "date": "2027-02-14", "direction": "OUTBOUND", "total_cards": 100, "card_counts_by_hub": {"MAD": 100}},
+                    ],
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_r2_ok2 = root / "w_r2_ok2.json"
+            w_r2_ok2.write_text(json.dumps({
+                "itineraries": [],
+                "wave_audit": {
+                    "wave_id": "wave_02_trip_blocked",
+                    "phase": "TRIP_L1",
+                    "planned_units": ["trip:LHR:2027-02-11"],
+                    "checked_units": [],
+                    "blocked_or_failed_units": [{"unit": "trip:LHR:2027-02-11", "reason": "BLOCKED_BY_CAPTCHA"}],
+                    "trip_filter_reset_confirmed": False,
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_r2_ok3 = root / "w_r2_ok3.json"
+            w_r2_ok3.write_text(json.dumps({
+                "itineraries": [],
+                "wave_audit": {
+                    "wave_id": "wave_03_trip_gulfair",
+                    "phase": "TRIP_L1",
+                    "planned_units": ["trip:GF-124:2027-02-11"],
+                    "checked_units": ["trip:GF-124:2027-02-11"],
+                    "trip_filter_reset_confirmed": True,
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            p_r2_ok = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_r2), "--extra", str(w_r2_ok1), "--extra", str(w_r2_ok2), "--extra", str(w_r2_ok3), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_r2_ok.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_r2_ok.returncode, 0, p_r2_ok.stdout + p_r2_ok.stderr)
+            s_r2_ok = json.loads(p_r2_ok.stdout)
+            self.assertEqual(s_r2_ok["wave_audit_summary"]["gate_status"], "PASS_WITH_DISCLOSED_GAPS")
+            self.assertEqual(s_r2_ok["wave_audit_summary"]["hygiene_warnings"], [])
+
+            w_r2_bad1 = root / "w_r2_bad1.json"
+            w_r2_bad1.write_text(json.dumps({
+                "itineraries": [],
+                "wave_audit": {
+                    "wave_id": "wave_01_a",
+                    "phase": "GF_L1",
+                    "planned_units": ["gf:b1:2027-02-11", "trip:CDG:2027-02-11"],
+                    "checked_units": ["gf:b1:2027-02-11"],
+                    "blocked_or_failed_units": [{"unit": "trip:CDG:2027-02-11", "reason": "BLOCKED_BY_CAPTCHA"}],
+                    "gf_batch_card_counts": [
+                        {"batch_id": "b1_d1", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 300, "card_counts_by_hub": {"BUD": 140, "VIE": 100, "PRG": 60}},
+                        {"batch_id": "b3", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 300, "card_counts_by_hub": {"FCO": 300}},
+                        {"batch_id": "custom_b", "origins": ["PVG", "SHA"], "destinations": ["ZRH", "GVA"], "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 300, "card_counts_by_hub": {"ZRH": 300}},
+                    ],
+                    "multi_day_window_complete": "maybe",
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_r2_bad2 = root / "w_r2_bad2.json"
+            w_r2_bad2.write_text(json.dumps({
+                "itineraries": [],
+                "wave_audit": {
+                    "wave_id": "wave_01b_retry",
+                    "phase": "TRIP_L1",
+                    "planned_units": ["trip:CDG:2027-02-11"],
+                    "checked_units": [],
+                    "blocked_or_failed_units": [{"unit": "trip:CDG:2027-02-11", "reason": "TIMEOUT_RETRY_EXHAUSTED"}],
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            p_r2_b = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_r2), "--extra", str(w_r2_bad1), "--extra", str(w_r2_bad2), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_r2_bad.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_r2_b.returncode, 2, p_r2_b.stdout + p_r2_b.stderr)
+            bg_r2 = "\n".join(json.loads(p_r2_b.stdout)["wave_audit_summary"]["blocking_gaps"])
+            self.assertIn("UNRESOLVED_GF_STARVED_HUB(WAW@2027-02-11/OUTBOUND)", bg_r2)
+            self.assertIn("UNRESOLVED_GF_STARVED_HUB(MXP@2027-02-11/OUTBOUND)", bg_r2)
+            self.assertNotIn("PVG@2027-02-11", bg_r2)
+            self.assertIn("UNRESOLVED_GF_STARVED_HUB(GVA@2027-02-11/OUTBOUND)", bg_r2)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_01b_retry:trip:CDG:2027-02-11)", bg_r2)
+            self.assertIn("WAVE_AUDIT_INVALID_FIELD(wave_01_a:multi_day_window_complete)", bg_r2)
+
+            w_r2_fatal_only = root / "w_r2_fatal_only.json"
+            w_r2_fatal_only.write_text(json.dumps({
+                "itineraries": [
+                    {
+                        "itinerary_id": "fatal-only-1",
+                        "purchase_structure": "SINGLE",
+                        "legs": [{"leg_id": "out", "segments": [{"dep_iata": "PVG", "arr_iata": "MAD"}]}],
+                        "tickets": [{"ticket_no": 1, "seller": "Google Flights", "price_orig": 2100, "currency": "CNY", "verification_tier": "DISCOVERED"}],
+                    },
+                ],
+                "wave_audit": {
+                    "wave_id": "wave_fatal_clean_wa",
+                    "phase": "GF_L1",
+                    "planned_units": ["gf:b2:2027-02-11"],
+                    "checked_units": ["gf:b2:2027-02-11"],
+                    "gf_batch_card_counts": [{"batch_id": "b2", "date": "2027-02-11", "direction": "OUTBOUND", "total_cards": 25, "card_counts_by_hub": {"MAD": 25}}],
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+            out_r2_fo = root / "m_r2_fo.json"
+            p_r2_fo = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_r2), "--extra", str(w_r2_fatal_only), "--require-wave-audit", "--strict-wave-gate", "--output", str(out_r2_fo)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_r2_fo.returncode, 2, p_r2_fo.stdout + p_r2_fo.stderr)
+            self.assertEqual(json.loads(out_r2_fo.read_text(encoding="utf-8"))["wave_audit_summary"]["gate_status"], "BLOCKED_BY_GAPS")
+            self.assertTrue(any("FATAL_SCHEMA_ERROR" in g for g in json.loads(p_r2_fo.stdout)["wave_audit_summary"]["blocking_gaps"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -41,13 +41,13 @@ function fcli { .\fcli.ps1 @args }
    - **`dual_compare`**：`fcli search --search-mode dual_compare ...` 连续完成 A+B 排查并在最终总账填写 `mode_comparison`。
 4. **本地 Chrome CDP 双源核价 + L3 甩尾票审计**（详规必读 [参考手册 §2](references/workflow-reference.md#2-浏览器双源核价甩尾票审计与-l3-终核细则)）：
    - 推荐命令：`fcli verify-cdp --plan <search.json> --output <extra.json> --evidence-dir <ev_dir> [--verify-l3 --max-l3 6] [--compress-evidence] [--launch-chrome] [--probe-only]`（仅连回环 `127.0.0.1`/`[::1]`、1:1 交替 GF/Trip.com、300 卡近饿死补漏、Trip.com 自动清筛选并剔除 `Student/Youth` 与置顶卡、自动审计 >45%/¥1,500 离群与 Kiwi 甩尾票并传播至关联拼接票）。
-   - 手动/浏览器子代理核价同守并发 `≤2`、不碰用户页、单页 >30s 快跳、L1/L2 与 L3 会话解耦（>24 次）、L3 顺位（**航司官网 → Kiwi 原生短链 → 全新/冷却 Trip.com**）、Valid-vs-Valid 分支定界与非直挂标 `baggage_recheck_required: true`；收尾按精确 ID 清理子代理（禁 `kill_all`）。
+   - 手动/浏览器子代理回退核价同守并发 `≤2`、不碰用户页、单页 >30s 快跳、L1/L2 与 L3 会话解耦（>24 次）、L3 顺位（**航司官网 → Kiwi 原生短链 → 全新/冷却 Trip.com**）、Valid-vs-Valid 分支定界与非直挂标 `baggage_recheck_required: true`，并按**短波次重置子代理上下文**（GF 2–3 批 / Trip.com 3–6 城 / L3 1–2 条，单城多日窗原子不拆、每波原始 JSON + `wave_audit` 立即落盘 `wave_<N>.json`、禁换波绕过 CAPTCHA）再经 `merge-quotes --require-wave-audit --strict-wave-gate` 校验零阻断缺口；收尾按精确 ID 清理子代理（禁 `kill_all`）。
    - 截图校验非空落盘 `evidence/<run_id>/` 后执行 `fcli compress-evidence <run_dir> --in-place`（旧轮清理用 `--keep-latest N`），方可标 `BOOKING_CHECKED`（秒查仅标 `DISCOVERED`）。
 5. **CAPTCHA 熔断与静态资产**：遇反爬/登录墙严禁绕过，记 `BLOCKED_BY_CAPTCHA` 并靠其余源完成；内置 `airports.min.json`（405 机场）、`airline_baggage_fees.min.json`（54 航司托运估算）、`cn_passport_visa_policy.json`（199 国）与 `multi_passport_visa_policy.min.json`（40+ 护照）。禁 FlightFinder/Skypicker；静态起价与缓存仅作 `INDICATIVE`，禁入榜。
 
 ### Stage 3 · 合并、单进程落库、Excel / 离线 HTML / ICS 与简报
 1. **单次查询 / 跨源合并 / 快照重排**：
-   - `fcli merge-quotes --base <search.json> --extra <extra.json> --evidence-dir <ev_dir> --align-schedule-from-base --output <payload.json>`
+   - `fcli merge-quotes --base <search.json> --extra <extra.json> [--extra <wave_N.json> ...] --evidence-dir <ev_dir> --align-schedule-from-base [--require-wave-audit --strict-wave-gate] --output <payload.json>`（使用短波次浏览器子代理回退时必开 `--require-wave-audit --strict-wave-gate`，遇阻断缺口退出码 `2` 须先补漏再出榜）
    - `fcli query --config <cfg.yaml> --input <payload.json> --export-excel-dir exports --export-html-dir exports --export-ics-dir exports [--lang zh|en] [--display-currency CNY]`（统一 `flight-monitor-workbench-v1.1` 离线双栏 HTML 工作台为每次查价**默认必出产物**）。
    - 临时排除中转国/机场直接 `fcli rerank --config <cfg.yaml> --input <payload.json> --exclude-countries <CC> --exclude-airports <IATA> ...`。
 2. **监控单进程快路径**：`fcli ingest <task_key> --run-id <run_id> --input <payload.json> --export-excel --export-html --export-ics --render-brief [--lang zh|en] [--display-currency CNY] [--plan-json <search.json>] [--partial-retry] [--keep-latest N]`（单进程完成校验、汇率、签证、主榜 TOP10 + 双专题 TOP5、SQLite 11 表、`buy-advice`、双语 `.xlsx`、统一 `flight-monitor-workbench-v1.1` 离线 HTML、`.ics` 日历与简报；独立命令仍保留）。

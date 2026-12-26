@@ -17,8 +17,8 @@
   - 常用参数：`--plan <search.json> --output <extra.json> --evidence-dir <ev_dir> [--verify-l3 --max-l3 6] [--compress-evidence] [--launch-chrome] [--probe-only] [--cdp-url http://127.0.0.1:9222]`。
   - 稳定性与安全约束：严格仅连本机回环 `127.0.0.1` / `[::1]`（兼容 IPv6 Host 与端口冲突提示）；`--launch-chrome` 超时自动终止已启动进程防孤儿 Chrome；遇 CAPTCHA / 登录墙立即熔断。
   - 核验能力：自动展开短窗 `google_flights_urls_by_date` 并 1:1 交替穿插 GF/Trip.com；300 卡片顶格且单机场 ≤10 卡自动单机场 `tfs=` 补漏；Trip.com 自动清空预勾 `Nonstop/Checked baggage`、切 `Cheapest` 并剔除 `Student/Youth` 学生价与跨机场置顶卡；按 `(dep_iata, arr_iata, dep_date, dep_hm, arr_hm)` ±5m 精确挂接物理同班并完整保留未入底表新低价的中转航段；`--verify-l3` 自动审计跨源低 `>45%` 且 `≥¥1,500` 异常低价与 Kiwi 甩尾/弃程票（Hidden-City）并传播至同主干航班。
-- **确定性跨源合并（`.\fcli.ps1 merge-quotes`）与快照重排（`.\fcli.ps1 rerank`）**：
-  - `merge-quotes` 支持 `--align-schedule-from-base`、`--keep-base-timestamp`，含扁平 `legs` 归一、`CHECKOUT_SCREENSHOT→BOOKING_CHECKED`、`FRU→BSZ`/`TSE→NQZ`、`SINGLE` 多票告警、`NON_UNIT_PLANNED` 预警、`nearby_gateway_summary` 去重合并。
+- **确定性跨源合并与波次缺口门禁（`.\fcli.ps1 merge-quotes`）与快照重排（`.\fcli.ps1 rerank`）**：
+  - `merge-quotes` 支持 `--align-schedule-from-base`、`--keep-base-timestamp`、**`--require-wave-audit`** 与 **`--strict-wave-gate`**（回退至短波次浏览器子代理时校验每波 `wave_audit` 零阻断缺口，遇阻断缺口、L3 缺图/0 字节或致命 schema 错漏返回退出码 `2`，跨波自动核销同 `(hub, date, direction)` GF 300 卡饿死机场〔含 `batch_hubs` 漏抄 0 卡检测〕与动态线索、自动消歧跨波重名 `itinerary_id` 并同步 `depart_after_pruned_count`），含扁平 `legs` 归一、`CHECKOUT_SCREENSHOT→BOOKING_CHECKED`、`FRU→BSZ`/`TSE→NQZ`、`SINGLE` 多票告警、`NON_UNIT_PLANNED` 预警、`nearby_gateway_summary` 去重合并。
   - `rerank` 免重拉网支持 `--exclude-countries` / `--exclude-airports`（自动启 `EXCLUDE_ONLY`）、`--lang`、`--display-currency`。
 - **证据截图压缩与安全留存（`.\fcli.ps1 compress-evidence`）**：
   - `--keep-latest N` 按修改时间保留最近 N 个子目录，自动跳过软链接/目录联接与含 `.git`/`pyproject.toml`/`package.json`/`config.yaml`/`ledger.sqlite` 的项目根目录防误删（输出于 `skipped_protected_dirs`）。
@@ -36,6 +36,7 @@
 - **L3 顺位与防 WAF**：优先 **`航司官网直查 → Kiwi 原生短链 → 全新/冷却后的 Trip.com 会话`**。航司官网交替穿插且同航司间隔 ≥8–10s（防 Akamai WAF）；遇国内站强登录改切国际站（`en-ww`/`global.*`）并如实换算外币 POS（禁绕过登录墙）。
 - **Hidden-City 强制审计**：凡单源较同物理航班他源低 **>45% 且差价 ≥¥1,500**，或 Kiwi/L3 检出 `Hidden-City / Throwaway ticketing`，自动打标 `hidden_city: true`、强制剥离免费托运资格（防污染「含托运行李最优 TOP5」）、看板渲染红色 `甩尾禁托运` 徽章并提供「隐藏甩尾/弃程票」开关，并自动传播至同日期同主干航班关联拼接票。
 - **代码共享、非直挂与截图留证**：引擎自动对齐跨航司代码共享物理同机（如 `FM870` ≈ `MU8640`）并做两级跨源离群预警；预订页明示需提取重挂行李标 `baggage_recheck_required: true`；L3 前关闭中间搜索页、单页复用并及时关闭弹出结算页；校验截图非空落盘 `evidence/<run_id>/` 后跑 `compress-evidence <run_dir> --in-place` 压 WebP。
+- **浏览器子代理回退时的短波次与 `wave_audit` 硬门禁**：默认 `verify-cdp` 本地脚本不累积 LLM 上下文；若回退使用浏览器子代理，必须按短波次重置子代理 LLM 上下文（每波 GF ≤3 批 / Trip.com ≤6 城 / L3 ≤2 条、单城多日窗原子不拆、保留次优候选、L3 即时收图核验、严禁换波绕过 CAPTCHA），每波原始 JSON + `wave_audit` 立即落盘为 `wave_<N>.json` 并经 `merge-quotes --require-wave-audit --strict-wave-gate` 校验零阻断缺口后方可排榜。
 
 ## 3. 共享核心与宿主适配边界（架构约定）
 

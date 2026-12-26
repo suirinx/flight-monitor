@@ -7,7 +7,7 @@
 ## 1. 安全与合规红线
 - **只查不订不付款**：仅查核、落盘与汇报；严禁下单、填证件/护照/银行卡/支付密码或付款。
 - **CAPTCHA 熔断（禁绕过）**：Google Flights/Trip.com/Kiwi/Skyscanner/航司官网遇 Turnstile、reCAPTCHA、PerimeterX、滑块/点选或登录墙，**严禁破解、绕过或死循环重试**；记 `BLOCKED_BY_CAPTCHA`，靠其余源完成并如实披露缺口、人工直链及前轮只读参考（旧价禁入榜）。
-- **本机 Chrome CDP 前置确认与三模式查票（仅本项目生效）**：每次启动含浏览器的查票前，**默认先提示用户在本机启动独立调试端口 Chrome**（`--remote-debugging-port=9222 --user-data-dir=...`）并待用户确认后再开查与跑 `.\fcli.ps1 verify-cdp`（仅连本机回环 `127.0.0.1`/`[::1]`）；若改用浏览器子代理则须先完成 1 路探活（内置 `webview_browser` 经 `BROWSER_HOST_FACTS` 校验；外部 Chrome DevTools MCP 先 `list_pages` 等待允许）。支持 3 种模式（默认 **`hybrid` 规则 B**）：
+- **本机 Chrome CDP 前置确认与三模式查票（仅本项目生效）**：每次启动含浏览器的查票前，**默认先提示用户在本机启动独立调试端口 Chrome**（`--remote-debugging-port=9222 --user-data-dir=...`）并待用户确认后再开查与跑 `.\fcli.ps1 verify-cdp`（仅连本机回环 `127.0.0.1`/`[::1]`）；若改用浏览器子代理则须先完成 1 路探活（内置 `webview_browser` 经 `BROWSER_HOST_FACTS` 校验；外部 Chrome DevTools MCP 先 `list_pages` 等待允许），并按短波次重置子代理上下文 + 每波 `wave_<N>.json` 落盘与 `merge-quotes --require-wave-audit --strict-wave-gate` 零漏价门禁执行。支持 3 种模式（默认 **`hybrid` 规则 B**）：
   1. **`hybrid`（规则 B · 默认）**：`.\fcli.ps1 search --providers fast`（39 城 `EUROPE` + `--per-day` + `--gf-currency auto` + 可选 `--merge-city-outbound` / `--expand-gateways` / `--depart-after`）生成 `browser_verification_plan`，再经 `.\fcli.ps1 verify-cdp`（或 `≤2` 路真实浏览器，禁无头 `agent-browser` 跑三家聚合站）完成 GF/Trip.com 交替广度核价，TOP 方案按 **`航司官网 → Kiwi 原生短链 → 全新/冷却 Trip.com`** 进 L3 终核。
   2. **`browser_only`（规则 A · 纯浏览器兜底）**：`.\fcli.ps1 search --search-mode browser_only` 零 API 生成计划，真实 Chrome 跑 Explore 往返+单程双地图（15–25 城）+ 深钻 Top 8–10 枢纽 + Trip.com 6–8 城 + L3（约 12–18 分钟）。
   3. **`dual_compare`（A+B 双模式对照）**：连续执行 A+B 合并输出 1 份总账并设「规则 A vs 规则 B 对照」板块。

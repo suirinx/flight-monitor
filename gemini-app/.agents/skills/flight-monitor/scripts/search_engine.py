@@ -3089,6 +3089,44 @@ def build_trip_com_search_url(
     return "https://www.trip.com/flights/showfarefirst?" + "&".join(params)
 
 
+def _build_short_wave_session_protocol() -> dict[str, Any]:
+    """Return the standardized short-wave browser subagent reset & wave_audit zero-omission gate contract."""
+    return {
+        "enabled": True,
+        "reset_scope": "BROWSER_SUBAGENT_LLM_CONTEXT_PER_WAVE",
+        "max_gf_batches_per_wave": 3,
+        "max_trip_hubs_per_wave": 6,
+        "max_l3_candidates_per_wave": 2,
+        "atomic_hub_date_window": True,
+        "persist_each_wave_json_immediately": True,
+        "require_wave_audit_block": True,
+        "required_wave_audit_fields": [
+            "wave_id",
+            "phase",
+            "planned_units",
+            "checked_units",
+            "blocked_or_failed_units",
+            "multi_day_window_complete",
+            "dynamic_leads",
+        ],
+        "phase_conditional_wave_audit_fields": {
+            "GF_L1_AND_FOLLOWUP": [
+                "gf_batch_card_counts (each item: batch_id, batch_hubs, date, direction, total_cards, card_counts_by_hub; optional no_flights_confirmed on 0-card solo requery)",
+            ],
+            "TRIP_L1_L2": [
+                "trip_filter_reset_confirmed (MUST be true)",
+                "trip_standard_adult_confirmed (recommended true; false is rejected)",
+                "trip_hubs_checked",
+            ],
+        },
+        "preserve_runner_up_candidates_per_hub_date": True,
+        "pass_v_best_between_waves": True,
+        "forbid_wave_reset_captcha_retry": True,
+        "l3_separate_wave_with_immediate_screenshot_handoff": True,
+        "parent_tracks_airline_l3_cooldown_seconds": 10,
+    }
+
+
 def build_browser_verification_plan(
     *,
     origins: list[str],
@@ -3857,6 +3895,8 @@ def build_browser_verification_plan(
         "l3_airline_same_domain_cooldown_seconds": 10,
         "l3_interleave_different_airlines": True,
         "l3_cn_login_wall_fallback_global_pos": True,
+        "short_wave_session_reset_guard": True,
+        "short_wave_session_protocol": _build_short_wave_session_protocol(),
         "browser_driver_modes": {
             "builtin_webview": "Primary isolated Antigravity browser subagent (webview_browser): fast page-load probe (no Allow popup), screenshots auto-saved under browser_evidence/<subagent_id>/final_step_<N>.png and host-verified via BROWSER_HOST_FACTS.",
             "external_chrome_devtools": "Fallback external Chrome DevTools MCP: call list_pages first and wait for user to click 'Allow' on Chrome remote debugging prompt; screenshots under Temp\\chrome-devtools-mcp-*\\screenshot.png or .system_generated/steps/<N>/media_0.png.",
@@ -3887,7 +3927,13 @@ def build_browser_verification_plan(
             "NEVER call take_screenshot on busy/loading or network-error pages — "
             "if a page exceeds 30s timeout, immediately reload or switch/skip instead of hanging 3 minutes; "
             "NEVER click Google Flights /travel/clk/f redirects — use Airline Direct URLs, direct Kiwi shortlinks, "
-            "or fresh/cooled Trip.com midpolicyid links for final TOP L3 verification."
+            "or fresh/cooled Trip.com midpolicyid links for final TOP L3 verification; "
+            "SHORT-WAVE SESSION RESET + WAVE_AUDIT ZERO-OMISSION GATE: when executing via browser subagents, reset subagent LLM context per short wave "
+            "(<=3 GF batches, <=6 Trip.com hubs / 1-2 micro-waves, <=2 L3 items per wave) to prevent 511K context-rot omissions; "
+            "keep each hub's full multi-day Branch-and-Bound window atomic within one wave, preserve runner-up candidates per hub/date, "
+            "persist each wave's raw JSON + wave_audit block to disk (wave_<N>.json) and gate with merge-quotes --require-wave-audit --strict-wave-gate "
+            "(resolving any GF 300-card starved hub or open dynamic lead via a follow-up wave, handing off L3 screenshots immediately, "
+            "and NEVER spawning a fresh wave to retry/bypass a BLOCKED_BY_CAPTCHA source)."
         ),
     }
 
@@ -4210,16 +4256,21 @@ def build_browser_only_plan(
             {
                 "rule": "BRANCH_AND_BOUND_VALID_VS_VALID",
                 "trip_com_zero_omission_guard": True,
+                "trip_com_force_all_dates_short_window": bool(dep_win_b["span_days"] <= 4),
                 "departure_dates": sorted(dep_win_b["allowed_dates"]),
                 "return_dates": sorted(ret_win_b["allowed_dates"]) if ret_win_b else [],
                 "procedure": (
-                    "1. Open 1 tab on the center date and read Google Flights Date Grid / Trip.com 7-day price bar headline H(day) for EVERY date inside the allowed window. "
-                    "2. TRIP.COM ZERO-OMISSION GUARD: When Trip.com shows 'View' (no headline price) on any window date OR pinned cross-airport cards inflate the 7-day price strip (e.g., MXP pinned above BGY), NEVER skip dates based on the top price bar alone — MUST click each date in the window and scroll the main flight list to confirm the true airport-specific lowest fare. "
+                    "1. Open 1 tab on the center date (on Trip.com FIRST clear/uncheck BOTH 'Nonstop' and 'Checked baggage' filters) and read Google Flights Date Grid / Trip.com 7-day price bar headline H(day) for EVERY date inside the allowed window. "
+                    "2. TRIP.COM ZERO-OMISSION GUARD: On short windows (<=4 days), ALWAYS click EVERY date inside the window on Trip.com without pruning by the 7-day strip (live audits proved stale numeric strip prices can be CNY 480-720 above real fares); on longer windows, when Trip.com shows 'View' (no headline price) on any window date OR pinned cross-airport cards inflate the 7-day price strip (e.g., MXP pinned above BGY), NEVER skip dates based on the top price bar alone — MUST click each date in the window and scroll the main flight list to confirm the true airport-specific lowest fare. "
                     "3. Inspect dates in ascending order of H(day) and apply ALL hard constraints (arrival cutoff, excluded transit/visa rules, stop limits) to get current cheapest VALID fare V_best. "
-                    "4. ZERO-MISS FALLBACK: While ANY uninspected date inside the window has H(other) < V_best (or unpriced 'View'/pinned-inflated Trip.com cell), switch to and inspect that date too (compare valid-vs-valid). "
-                    "5. Stop ONLY when all uninspected dates inside the window have confirmed non-View, non-pinned-inflated H(other) >= V_best."
+                    "4. ZERO-MISS FALLBACK: While ANY uninspected date inside the window has H(other) < V_best (or unpriced 'View'/pinned-inflated Trip.com cell or short-window <=4d Trip.com date), switch to and inspect that date too (compare valid-vs-valid). "
+                    "5. Stop ONLY when all uninspected dates inside the window have confirmed non-View, non-pinned-inflated H(other) >= V_best (and every date in <=4d Trip.com windows has been clicked)."
                 ),
-                "stop_condition": "all(H(uninspected_day) >= V_best for uninspected_day in window) and no_unverified_trip_view_or_pinned_cards",
+                "stop_condition": (
+                    "all_short_window_trip_dates_clicked_and_all(H(uninspected_day) >= V_best)"
+                    if dep_win_b["span_days"] <= 4
+                    else "all(H(uninspected_day) >= V_best for uninspected_day in window) and no_unverified_trip_view_or_pinned_cards"
+                ),
             }
             if is_multi_day_b
             else None
@@ -4233,7 +4284,8 @@ def build_browser_only_plan(
             "stagger_dual_worker_domains": True,
             "forbid_screenshot_on_busy_or_error_page": True,
             "page_load_timeout_seconds": 30,
-            "pacing": "Slow-paced real Chrome session (stagger dual workers across Trip.com vs Google Flights to avoid same-domain cold-start collisions; 2-3s between navigations; NEVER call take_screenshot on busy/error pages; reload or switch/skip after 30s timeout; strict 0 CAPTCHA bypass).",
+            "short_wave_session_protocol": _build_short_wave_session_protocol(),
+            "pacing": "Slow-paced real Chrome session (stagger dual workers across Trip.com vs Google Flights to avoid same-domain cold-start collisions; when using browser subagents, reset LLM context per short wave <=3 GF batches / <=6 Trip.com hubs with immediate wave_<N>.json persistence and wave_audit gap gating; 2-3s between navigations; NEVER call take_screenshot on busy/error pages; reload or switch/skip after 30s timeout; strict 0 CAPTCHA bypass).",
             "target_hub_count": len(deep_hubs),
             "deep_dive_hubs": deep_hubs,
             "trip_com_focus_hubs": deep_hubs[:trip_cap],
@@ -4243,6 +4295,8 @@ def build_browser_only_plan(
         "stage3_l3_verification": {
             "decouple_trip_com_l1_l2_from_l3": True,
             "trip_com_l1_l2_max_continuous_queries_before_l3": 24,
+            "max_candidates_per_wave": 2,
+            "immediate_screenshot_handoff": True,
             "l3_priority_order": ["Airline_Direct", "Kiwi_Native_Shortlink", "Trip_Com_Fresh_Or_Cooled_Session"],
             "l3_airline_same_domain_cooldown_seconds": 10,
             "l3_interleave_different_airlines": True,

@@ -39,15 +39,16 @@ function fcli { .\fcli.ps1 @args }
    - **`hybrid`（默认）**：`fcli search --from <ORIG> --to <DEST> --depart <DATE> [--depart-end <DATE>] [--return <DATE>] [--return-end <DATE>] [--per-day|--no-per-day] [--open-jaw] [--include-roundtrip] [--smart-diy3] [--expand-gateways] [--checked-bags 0] [--depart-after <ISO> --depart-tz <IANA>] [--arrive-before <ISO> --arrive-tz <IANA>] [--gf-currency auto] [--max-concurrency N] [--providers fast] --output <search.json>`（完整参数见 [参考手册 §1](references/workflow-reference.md#1-核心-cli-参数与能力速查)）。弹性日期可用 `fcli calendar` 或 `--check-flex`。
    - **`browser_only`**：`fcli search --search-mode browser_only ...` 零 API 生成 Explore 双地图 + Top 8–10 枢纽执行计划。
    - **`dual_compare`**：`fcli search --search-mode dual_compare ...` 连续完成 A+B 排查并在最终总账填写 `mode_comparison`。
-4. **浏览器双源交叉认证 + L3 终核**（详规必读 [参考手册 §2](references/workflow-reference.md#2-浏览器双源核价与-l3-终核防漏细则)）：
+4. **短波次浏览器双源交叉认证 + `wave_audit` 缺口门禁 + L3 终核**（详规与 5 条硬门禁必读 [参考手册 §2](references/workflow-reference.md#2-浏览器双源核价与-l3-终核防漏细则)）：
    - 仅用 Antigravity `browser` 子代理（并发 `≤2` 错峰启动，禁无头 `agent-browser` 跑三家聚合站），仅操作自身 `new_page` `pageId` 白名单；单页超时 >30s 快跳，禁对 `busy`/报错页截屏。
+   - **短波次重置上下文 + 立即落盘（防 511K 上下文隐性漏票）**：按 **GF 2–3 批**、**Trip.com 1–2 微波次（3–6 城）**、**L3 1–2 条**切分短波次，每波使用全新 `browser` 子代理对话上下文；**同一机场完整多日窗口原子不拆**、每城/每日保留前 N 条不同航班结构候选（不擅自只留表面第 1 名）、跨波透传当前合规 `V_best`。因 `browser` 子代理无工作区写盘/shell 权限，每波必须返回原始结构化 JSON + `wave_audit` 审计块，**由主代理立即 `write_file` 落盘为 `wave_<N>.json`**，并先查缺口（饿死机场 / 黑马线索 / 未查计划单元）再决定是否插入补漏波；**严禁用换波重置绕过 `BLOCKED_BY_CAPTCHA`**。
    - 严格落实：Google Flights `tfs=` 直链（≤4 机场/批 + 300 卡近饿死 ≤10 卡补查、禁 `/travel/clk/f`）；Trip.com 筛选全复位 + ≤4 天全点 + 成人标准价（禁 `Student/Youth`）+ 核心枢纽保底与单干线接驳 ≤3 + >24 次 L1/L2 与 L3 会话解耦；多日窗口 Valid-vs-Valid 分支定界回退。
-   - **L3 终核**：TOP3、跨源离群价（≥35% 且 ≥¥1,500）与全部分票按 **`航司官网（同航司 ≥8–10s，国内站强登切国际站 POS）→ Kiwi 原生短链 → 全新/冷却 Trip.com`** 进入付款前页确认含税总价与行李（非直挂标 `baggage_recheck_required: true`），复用单页并即关弹出结算页；校验非空截图拷贝至 `evidence/<run_id>/` 后运行 `fcli compress-evidence <run_dir> --in-place`（旧轮清理用 `--keep-latest N`），方可标 `BOOKING_CHECKED`。收尾按白名单关页并按精确 ID 清子代理（禁 `kill_all`）。
+   - **L3 独立超小波次终核**：TOP3、跨源离群价（≥35% 且 ≥¥1,500）与全部分票按 **`航司官网（主代理跟踪跨波同航司 ≥8–10s 冷却与域名穿插，国内站强登切国际站 POS）→ Kiwi 原生短链 → 全新/冷却 Trip.com`** 进入付款前页确认含税总价与行李（非直挂标 `baggage_recheck_required: true`），每波仅核 **1–2 条**，复用单页并即关弹出结算页；每条完成后立即校验 `BROWSER_HOST_FACTS` 截图非空并拷贝至 `evidence/<run_id>/`，全量落盘后运行 `fcli compress-evidence <run_dir> --in-place`（旧轮清理用 `--keep-latest N`），方可标 `BOOKING_CHECKED`。收尾按白名单关页并按精确 ID 清子代理（禁 `kill_all`）。
 5. **CAPTCHA 熔断与静态资产**：遇反爬/登录墙严禁绕过，记 `BLOCKED_BY_CAPTCHA` 并靠其余源完成；内置 `airports.min.json`（405 机场）、`airline_baggage_fees.min.json`（54 航司托运估算）、`cn_passport_visa_policy.json`（199 国）与 `multi_passport_visa_policy.min.json`（40+ 护照）。禁 FlightFinder/Skypicker；静态起价与缓存仅作 `INDICATIVE`，禁入榜。
 
 ### Stage 3 · 合并、单进程落库、Excel / 离线 HTML / ICS 与简报
-1. **单次查询 / 跨源合并 / 快照重排**：
-   - `fcli merge-quotes --base <search.json> --extra <browser.json> --evidence-dir <ev_dir> --align-schedule-from-base --output <payload.json>`
+1. **单次查询 / 多波次确定性合并与缺口门禁 / 快照重排**：
+   - `fcli merge-quotes --base <search.json> --extra <wave_01.json> --extra <wave_02.json> ... --evidence-dir <ev_dir> --align-schedule-from-base --require-wave-audit --strict-wave-gate --output <payload.json>`（若返回退出码 `2` / `WARN_WAVE_AUDIT_GAPS`，须先按 `wave_audit_summary.blocking_gaps` 跑补漏波并重新合账，严禁带未闭环阻断缺口出榜）
    - `fcli query --config <cfg.yaml> --input <payload.json> --export-excel-dir exports --export-html-dir exports --export-ics-dir exports [--lang zh|en] [--display-currency CNY]`
    - 临时排除中转国/机场直接 `fcli rerank --config <cfg.yaml> --input <payload.json> --exclude-countries <CC> --exclude-airports <IATA> ...`（3 秒重排，免重搜）。
 2. **监控单进程快路径**：`fcli ingest <task_key> --run-id <run_id> --input <payload.json> --export-excel --export-html --export-ics --render-brief [--lang zh|en] [--display-currency CNY] [--plan-json <search.json>] [--partial-retry] [--keep-latest N]`（单进程完成校验、汇率、签证、主榜 TOP10 + 双专题 TOP5、SQLite 11 表、`buy-advice`、双语 `.xlsx`、统一 `flight-monitor-workbench-v1.1` 离线交互 HTML 工作台、`.ics` 日历与简报；独立命令仍保留）。
