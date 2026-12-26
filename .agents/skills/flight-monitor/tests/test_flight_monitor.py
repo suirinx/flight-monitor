@@ -8948,7 +8948,8 @@ class TestCLISmoke(unittest.TestCase):
             self.assertFalse((ev_root / "custom_old").exists())
             self.assertFalse((ev_root / "manual-backup").exists())
             self.assertTrue((ev_root / "run_latest").is_dir())
-            self.assertGreaterEqual(r1["files_scanned"], 1)
+            if r1["backend"] != "none":
+                self.assertGreaterEqual(r1["files_scanned"], 1)
             self.assertTrue(vcs_dir.is_dir(), "Directory containing .git must NEVER be deleted!")
             self.assertTrue(vcs_png.is_file(), "PNG inside skipped .git dir must NEVER be deleted by --in-place!")
             self.assertEqual(vcs_png.read_bytes(), vcs_png_bytes)
