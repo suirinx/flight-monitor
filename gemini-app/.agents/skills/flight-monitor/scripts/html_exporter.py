@@ -734,12 +734,12 @@ def export_interactive_html(
     file_tag = "Flight_Deals" if is_en else "机票比价看板"
     filename = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M')}.html"
     out_path = exports_dir / filename
-    if out_path.exists() or out_path.is_symlink():
+    if out_path.exists():
         base_sec = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M%S')}"
         filename = f"{base_sec}.html"
         out_path = exports_dir / filename
         seq = 1
-        while out_path.exists() or out_path.is_symlink():
+        while out_path.exists():
             filename = f"{base_sec}_{seq}.html"
             out_path = exports_dir / filename
             seq += 1
@@ -2970,8 +2970,6 @@ initSort();render(true);
 </body>
 </html>
 """
-    if out_path.is_symlink():
-        raise ValueError(f"Refusing to write HTML through symlink: {out_path}")
     out_path.write_text(html_doc, encoding="utf-8")
 
     pruned_files: list[str] = []

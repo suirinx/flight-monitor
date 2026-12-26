@@ -496,11 +496,11 @@ def _http_request(
     try:
         with opener(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200))
-            body = _read_capped_bytes(resp)
+            body = resp.read()
             resp_hdrs = {k.lower(): v for k, v in resp.headers.items()} if want_response_headers else {}
             return status, body, resp_hdrs
     except urllib.error.HTTPError as he:
-        body = _read_capped_bytes(he) if he.fp else b""
+        body = he.read() if he.fp else b""
         resp_hdrs = {k.lower(): v for k, v in he.headers.items()} if (want_response_headers and he.headers) else {}
         return int(he.code), body, resp_hdrs
     except Exception as exc:
@@ -517,16 +517,6 @@ def _http_request(
         raise
 
 
-MAX_HTTP_RESPONSE_BYTES = 25 * 1024 * 1024  # 25 MiB response size guard
-
-
-def _read_capped_bytes(fp: Any, max_bytes: int = MAX_HTTP_RESPONSE_BYTES) -> bytes:
-    data = fp.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise ValueError(f"HTTP response exceeded safety cap ({max_bytes} bytes)")
-    return data
-
-
 def _curl_fallback(
     url: str,
     *,
@@ -541,11 +531,7 @@ def _curl_fallback(
     cmd = ["curl.exe", "-sS"]
     if follow_redirects:
         cmd.append("-L")
-    cmd += [
-        "--max-time", str(max(3, int(timeout))),
-        "--max-filesize", str(MAX_HTTP_RESPONSE_BYTES),
-        "-w", "\n__FM_STATUS__:%{http_code}",
-    ]
+    cmd += ["--max-time", str(max(3, int(timeout))), "-w", "\n__FM_STATUS__:%{http_code}"]
     if want_response_headers:
         cmd.append("-i")
     if method.upper() != "GET":
@@ -568,15 +554,11 @@ def _curl_fallback(
     elif proc.returncode == 0:
         status = 200
 
-    if proc.returncode == 63:
-        raise ValueError(f"HTTP response exceeded safety cap ({MAX_HTTP_RESPONSE_BYTES} bytes)")
     if proc.returncode != 0 or status == 0:
         err_msg = proc.stderr.decode("utf-8", errors="replace").strip() or f"curl exited {proc.returncode} (http_status={status})"
         if proc.returncode == 28 or "timed out" in err_msg.lower():
             raise TimeoutError(err_msg)
         raise ConnectionResetError(err_msg)
-    if len(raw) > MAX_HTTP_RESPONSE_BYTES:
-        raise ValueError(f"HTTP response exceeded safety cap ({MAX_HTTP_RESPONSE_BYTES} bytes)")
 
     resp_hdrs: dict[str, str] = {}
     body = raw

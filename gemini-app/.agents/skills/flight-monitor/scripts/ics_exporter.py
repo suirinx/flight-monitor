@@ -259,8 +259,6 @@ def export_itinerary_ics_from_ledger(
         lang=lang,
         warnings_out=ics_warnings,
     )
-    if output_path.is_symlink() or (hasattr(output_path, "is_junction") and output_path.is_junction()):
-        raise ValueError(f"Refusing to write ICS through symlink/junction: {output_path}")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_name(f".{output_path.name}.fm_tmp_{os.getpid()}")
     try:

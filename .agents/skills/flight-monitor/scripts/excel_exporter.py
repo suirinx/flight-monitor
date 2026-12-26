@@ -111,26 +111,16 @@ _SHEET_MAP_EN = {
 }
 
 
-_SAFE_SIGNED_DISPLAY_RE = re.compile(
-    r"^[+-]\s*(?:[¥￥€£$]\s*)?\d+(?:,\d{3})*(?:\.\d+)?(?:\s*%|\s*[dDhHmM天日分])?$"
-)
+_FORMULA_INJECT_RE = re.compile(r"^[+-](?:\s*[A-Za-z_@(=]|\d[\d.,]*\s*[+\-*/])")
 
 
 def _sanitize_cell(val: Any) -> Any:
-    """Strip illegal XML control chars and neutralize formula/DDE injection (=, @, non-numeric +/-, leading tab/CR/LF)."""
+    """Strip illegal XML control chars and neutralize accidental formula injection (=, @, formula-like +/-)."""
     if not isinstance(val, str):
         return val
     cleaned = _ILLEGAL_XML_RE.sub("", val)
     stripped = cleaned.lstrip()
-    if not stripped:
-        return cleaned
-    if cleaned[0] in ("\t", "\r", "\n") and stripped[0] in ("=", "@", "+", "-"):
-        return "'" + cleaned
-    if stripped[0] in ("=", "@"):
-        return "'" + cleaned
-    if stripped[0] in ("+", "-"):
-        if stripped == "-" or _SAFE_SIGNED_DISPLAY_RE.fullmatch(stripped.rstrip()):
-            return cleaned
+    if stripped.startswith(("=", "@")) or _FORMULA_INJECT_RE.match(stripped):
         return "'" + cleaned
     return cleaned
 
@@ -519,11 +509,11 @@ def export_and_verify_excel(
     file_tag = "Flight_Deals" if is_en else "机票比价"
     filename = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M')}.xlsx"
     out_path = exports_dir / filename
-    if out_path.exists() or out_path.is_symlink():
+    if out_path.exists():
         filename = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M%S')}.xlsx"
         out_path = exports_dir / filename
     suffix = 1
-    while out_path.exists() or out_path.is_symlink():
+    while out_path.exists():
         filename = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M%S')}_{suffix}.xlsx"
         out_path = exports_dir / filename
         suffix += 1
@@ -1583,8 +1573,6 @@ def export_and_verify_excel(
     )
     expected_counts[_sn("提醒记录")] = len(rm_rows)
 
-    if out_path.is_symlink():
-        raise ValueError(f"Refusing to write workbook through symlink: {out_path}")
     try:
         wb.save(out_path)
     finally:

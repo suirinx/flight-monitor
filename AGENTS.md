@@ -15,7 +15,7 @@
 - **浏览器隔离**：不碰用户标签页，仅操作自身 `new_page` `pageId` 白名单；禁对 `busy`/报错页截屏，单页超时 >30s 快跳；L3 复用单页并即关弹出结算页；结束按白名单关自身页并按精确 ID 清对应 `browser` 子代理（禁 `kill_all`）。生产 `8h/24h`，测试 `≥20–30m`（`min_cooldown_minutes` 由 `gate` 拦截）。
 - **上游接口漂移确认门禁**：① 查票前在反问中询问（不回复默认跳过，仅明确要求时跑 `watch-upstream --check-github`）；② 查票中自动捕获 `upstream_drift_alerts` 或页面改版须在本轮主动告知并询问是否更新适配；③ **严禁未经用户明确确认修改代码或覆盖基线**。
 - **Sidecar 默认 `DISABLED`**：严禁改 `config.json` 或调 RPC 强启；须展示 `<automation-card>` 由用户亲自 Enable 后再用只读 RPC 核验。
-- **隐私与导出路径边界**：严禁外发本地路径树、私有凭据、PNR/票号/证件号；MCP 导出路径严格限定在 `exports/`、`FLIGHT_MONITOR_DATA_DIR` 或显式 `FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS`。
+- **隐私边界**：严禁外发本地路径树、私有凭据、PNR/票号/证件号。
 
 ## 2. 工程分权与低价/签证策略
 - **确定性核心归 `.\fcli.ps1` / `./fcli.sh`（或 `flight-monitor` CLI / `flight-monitor-mcp`）**：多机场并发搜索、`merge-quotes` 确定性合并、`rerank` 快照重排、`D`/90 天切频/冷却、IANA/UTC、权威汇率/`Decimal`、`conditions_key`、54 航司托运估算、全球 40+ 护照 / 199 国签证库、代码共享去重、主榜 `TOP10` + 三专题、SQLite 11 表 + `buy-advice`、双语多币种 `.xlsx`、统一 `flight-monitor-workbench-v1.1` 离线单文件 HTML 工作台、`.ics` 日历、`watch-upstream`、`notify` 与生命周期管理全归脚本，禁 LLM 心算或手拼 Excel。监控轮优先单进程 `ingest ... --export-excel --export-html --export-ics --render-brief`。
@@ -24,7 +24,7 @@
 
 ## 3. 票源优先级与核验诚实度
 - **票源定位**：Kiwi（零 Key 广域海选与开口程雷达，禁单独定案）｜Ryanair/Wizz Air（欧/地中海/中东廉航与 Smart DIY3）｜Google Flights（传统航司直出基准线与双源主力；Explore 仅扩池不缩池）｜Trip.com（亚洲/中国出发压价与免费托运主力）｜航司官网（L3 终核第一顺位）｜Skyscanner（仅人工参考直链）。
-- **双源认证与 L3 诚实度**：TOP5 入围班次力争 ≥2 独立源交叉认证（引擎自动对齐代码共享并预警 ≥35%/¥1,500 跨源离群价）；TOP3、异常低价及全部分票须进真实预订页（停付款前）校验非空截图落盘并 WebP 压缩后方可标 `BOOKING_CHECKED`（秒查仅标 `DISCOVERED`，无图禁虚标）。禁 FlightFinder/Skypicker 与静态起价入榜。
+- **双源认证与 L3 诚实度**：TOP5 入围班次力争 ≥2 独立源交叉认证（引擎自动对齐代码共享并预警 ≥35%/¥1,500 跨源离群价）；TOP3、异常低价及全部分票须进真实预订页（停付款前）校验非空截图落盘并 WebP 压缩后方可标 `BOOKING_CHECKED`（秒查仅标 `DISCOVERED`，无图禁虚标）。禁 FlightFinder/Skypicker；静态起价与缓存仅作 `INDICATIVE`，禁入榜。
 
 ## 4. 单一事实源、架构边界与 `travel` 单向桥接
 - 航线隔离于 `monitors/<task_key>/`：`config.yaml` + `ledger.sqlite`（规范 `CNY` 底座，唯一事实源），`exports/`（`--keep-latest` 按航线前缀隔离清理）与可选 Sheets 为派生输出。

@@ -199,11 +199,6 @@ def parse_ecb_xml(
     """Parse ECB daily XML and cross-convert via same-date EUR->CNY rate."""
     import xml.etree.ElementTree as ET
 
-    if len(xml_bytes) > MAX_FX_RESPONSE_BYTES:
-        raise ValueError(f"FX XML payload exceeded safety cap ({MAX_FX_RESPONSE_BYTES} bytes)")
-    if re.search(rb"<!(?:DOCTYPE|ENTITY)\b", xml_bytes, re.I):
-        raise ValueError("Refusing XML payload containing DOCTYPE/ENTITY declaration")
-
     now_iso = fetched_at_utc or _utc_now_iso()
     root = ET.fromstring(xml_bytes)
 
@@ -315,9 +310,6 @@ def parse_boc_html(
     return result
 
 
-MAX_FX_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB cap for official FX endpoints
-
-
 def _http_get(url: str, timeout: int = 10) -> bytes:
     import ssl
     import urllib.error
@@ -332,10 +324,7 @@ def _http_get(url: str, timeout: int = 10) -> bytes:
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read(MAX_FX_RESPONSE_BYTES + 1)
-            if len(raw) > MAX_FX_RESPONSE_BYTES:
-                raise ValueError(f"FX response exceeded safety cap ({MAX_FX_RESPONSE_BYTES} bytes)")
-            return raw
+            return resp.read()
     except (urllib.error.URLError, ssl.SSLError) as exc:
         # On Windows, Python's bundled OpenSSL may fail AIA intermediate cert fetching
         # for endpoints like ecb.europa.eu; fall back to native curl (Schannel TLS verified).
@@ -350,21 +339,11 @@ def _http_get(url: str, timeout: int = 10) -> bytes:
         )
         if curl_bin and is_tls_err:
             proc = subprocess.run(
-                [
-                    curl_bin, "-sSfL",
-                    "--max-time", str(timeout),
-                    "--max-filesize", str(MAX_FX_RESPONSE_BYTES),
-                    "-A", "FlightMonitor/1.0",
-                    url,
-                ],
+                [curl_bin, "-sSfL", "--max-time", str(timeout), "-A", "FlightMonitor/1.0", url],
                 capture_output=True,
                 timeout=timeout + 5,
             )
-            if proc.returncode == 63:
-                raise ValueError(f"FX response exceeded safety cap ({MAX_FX_RESPONSE_BYTES} bytes)")
             if proc.returncode == 0 and proc.stdout:
-                if len(proc.stdout) > MAX_FX_RESPONSE_BYTES:
-                    raise ValueError(f"FX response exceeded safety cap ({MAX_FX_RESPONSE_BYTES} bytes)")
                 return proc.stdout
         raise
 

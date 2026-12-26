@@ -12,7 +12,7 @@
   - 最早出发 / 最晚抵达硬截止：传 `--depart-after <ISO> --depart-tz <IANA>` 与 `--arrive-before <ISO> --arrive-tz <IANA>`，在 `search` / `merge-quotes` / `query` 三层同步拦截并记录 `cutoff_audit`。
   - Google Flights 币种容错：默认 `--gf-currency auto`（省略 `&curr=` 防海外/云端 IP 触发 `"Oops"`，同步生成无 `&curr=` 的 `url_fallback`）。
   - Kiwi 稳健性：支持无状态会话复用（`stateless`，遇 400/404 自动回退）、纯传输层瞬断（SSL EOF/连接重置/读超时，**绝不重试 403/429/CAPTCHA**）最多 1 次退避重试、自适应令牌桶节流与 403/429 共享熔断器。
-  - 开口程与三段拼接：`--open-jaw`、`--include-roundtrip`、`--smart-diy3`、`compose-openjaw`、`compose-diy3`、`calendar`、`--check-flex`（±3 天错峰省钱）。
+  - 开口程与三段拼接：`--open-jaw`、`--include-roundtrip`、`--smart-diy3`、`--max-concurrency`、`compose-openjaw`、`compose-diy3`、`calendar`、`--check-flex`（±3 天错峰省钱）。
 - **确定性跨源合并（`.\fcli.ps1 merge-quotes`）**：
   - 支持 `--base`、`--extra`（可重复）、`--evidence-dir`、`--align-schedule-from-base`（仅在底表精确航班号或唯一候选匹配时自动补全时刻，歧义写入 `alignment_warnings` 绝不瞎猜）、`--keep-base-timestamp`（有 `--extra` 时默认刷新 `run_utc` 为成稿 UTC）。
   - 安全兼容层：扁平 `legs` 转 `legs[].segments[]`；`CHECKOUT_SCREENSHOT` → `BOOKING_CHECKED`；历史机场码规范化（`FRU→BSZ`、`TSE→NQZ`）；`baggage_note` → `baggage_summary`、`evidence/screenshot_path` → `evidence_path` 容错；`SINGLE` 传入 ≥2 票输出 `schema_warnings`；`coverage` 存在 `planned != 0/1` 聚合行报 `NON_UNIT_PLANNED`；`nearby_gateway_summary` 按 `(gateway, direction)` 择优去重合并。
@@ -20,10 +20,9 @@
   - 免重新拉网，支持 `--exclude-countries`、`--exclude-airports`（自动启 `EXCLUDE_ONLY` 保留其余签证提醒）、`--visa-policy`、`--lang zh|en`、`--display-currency`。
 - **证据截图压缩与安全留存（`.\fcli.ps1 compress-evidence`）**：
   - 支持 `--in-place`（校验非空且更小才删原图）、`--format webp|jpg`、`--max-width`、`--quality`。
-  - `--keep-latest N` **严格所有权校验**：仅清理带 `.flight_monitor_evidence` 标记或标准运行目录命名（如 `run_*`、`evidence_*`、`*_YYYYMMDDTHHMMSSZ`）的目录；自动跳过软链接/目录联接、含 `.git`/`pyproject.toml`/`package.json`/`config.yaml`/`ledger.sqlite` 的目录及未归属目录（输出于 `skipped_unowned_dirs`）；可用 `--owner-prefix <前缀>` 限定单任务清理范围。
+  - `--keep-latest N` 按修改时间保留最近 N 个子目录，自动跳过软链接/目录联接与含 `.git`/`pyproject.toml`/`package.json`/`config.yaml`/`ledger.sqlite` 的项目根目录防误删（输出于 `skipped_protected_dirs`）。
 - **本地 MCP Server（`scripts/mcp_server.py` / `flight-monitor-mcp`）**：
-  - 导出路径白名单：仅允许 `exports/`、`FLIGHT_MONITOR_DATA_DIR`（`monitors/`）或显式 `FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS`，拒绝 `..`、逃逸软链接、`.git`/`.agents`。
-  - 响应 Token 预算保护：默认紧凑 JSON，单次返回上限 `100` 行 / `120,000` 字符（大区多日/开口往返重度档；可通过 `FLIGHT_MONITOR_MCP_MAX_ROWS` / `FLIGHT_MONITOR_MCP_MAX_CHARS` 调整），超限时先剥离冗余辅助数组再按比例平滑递减（~0.8x 步长，优先保住核心航班与 `browser_verification_plan`），同时自动落盘完整 JSON 至 `_mcp_cache/` 并返回 `truncated: true` 与 `full_result_path`。
+  - 本地 JSON-RPC stdio 服务，输出无损紧凑 JSON（不截断航班结果，避免遗漏任何低价候选），支持并发搜索、排榜导出（Excel/HTML/ICS）与监控任务管理。
 
 ## 2. 浏览器双源核价与 L3 终核防漏细则
 

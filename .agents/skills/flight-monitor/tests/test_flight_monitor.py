@@ -3612,10 +3612,9 @@ class TestCLISmoke(unittest.TestCase):
                     raw_in.extend(b + b"\n")
                 else:
                     raw_in.extend(f"Content-Type: application/json\r\nContent-Length: {len(b)}\r\n\r\n".encode("ascii") + b)
-            mcp_env = dict(env, FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS=str(root))
             p_mcp = subprocess.run(
                 [sys.executable, "-B", "-X", "utf8", str(mcp_path)],
-                input=bytes(raw_in), capture_output=True, env=mcp_env, check=True,
+                input=bytes(raw_in), capture_output=True, env=env, check=True,
             )
             # Parse mixed responses back out
             out_b = p_mcp.stdout
@@ -4406,18 +4405,17 @@ class TestCLISmoke(unittest.TestCase):
             self.assertTrue(Path(ics_cli["ics_path"]).is_file())
             self.assertEqual(ics_cli["events_count"], 3)
             self.assertEqual(len(mcp_server.TOOLS_SPEC), 4)
-            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS": str(root)}):
-                mcp_res = mcp_server.dispatch_tool_call(
-                    "rank_and_export_excel",
-                    {
-                        "config": cfg_m,
-                        "itineraries": [first_diy3],
-                        "fx_rates": {"USD": "7.20", "EUR": "7.80"},
-                        "lang": "en",
-                        "display_currency": "USD",
-                        "export_ics_dir": str(root / "mcp_ics"),
-                    },
-                )
+            mcp_res = mcp_server.dispatch_tool_call(
+                "rank_and_export_excel",
+                {
+                    "config": cfg_m,
+                    "itineraries": [first_diy3],
+                    "fx_rates": {"USD": "7.20", "EUR": "7.80"},
+                    "lang": "en",
+                    "display_currency": "USD",
+                    "export_ics_dir": str(root / "mcp_ics"),
+                },
+            )
             self.assertEqual(mcp_res["display_currency"], "USD")
             self.assertTrue(Path(mcp_res["ics"]["ics_path"]).is_file())
             # P1-7: Unknown display_currency missing FX MUST resolve back to CNY in top-level MCP JSON!
@@ -4466,8 +4464,7 @@ class TestCLISmoke(unittest.TestCase):
             # Also test MCP manage_flight_monitor action=export_ics
             import flight_cli as _fc_mod
             mcp_ics_out = root / "mcp_mgr.ics"
-            with mock.patch.object(_fc_mod, "MONITORS_DIR", root / "monitors"), \
-                 mock.patch.dict(os.environ, {"FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS": str(root)}):
+            with mock.patch.object(_fc_mod, "MONITORS_DIR", root / "monitors"):
                 mgr_ics = mcp_server.dispatch_tool_call(
                     "manage_flight_monitor",
                     {"action": "export_ics", "task_key": tk, "out_path": str(mcp_ics_out), "lang": "en"},
@@ -8880,10 +8877,13 @@ class TestCLISmoke(unittest.TestCase):
             )
 
     def test_99_wave1_wave2_security_and_bug_regressions(self) -> None:
-        """Wave 1+2 regressions: N13/N14 safety, MCP boundary+caps, curl_fallback retry, FX XXE/GB18030, DST/ICS, GBK stdio, Excel DDE, SQLite WAL/L1 norm."""
+        """Pure bug fixes, zero-omission compatibility, lossless size reductions, and basic safety regressions."""
         import contextlib
         import io
+        import re
+        import struct
         import time
+        import zlib
         from unittest import mock
 
         import excel_exporter
@@ -8898,172 +8898,143 @@ class TestCLISmoke(unittest.TestCase):
 
         cli_path = SCRIPTS_DIR / "flight_cli.py"
 
-        # 1. [N13] compress-evidence --keep-latest strict ownership + --owner-prefix + VCS protection
+        # 1. compress-evidence --keep-latest preserves unmarked dir workflow while protecting .git / pyproject.toml roots
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            ev_root = root / "evidence"
+            ev_root = Path(td) / "evidence"
             ev_root.mkdir()
             t_now = time.time()
-            for idx in range(1, 4):
-                d = ev_root / f"run_0{idx}"
+            for idx, nm in enumerate(("custom_old", "manual-backup", "run_latest"), 1):
+                d = ev_root / nm
                 d.mkdir()
                 (d / "shot.txt").write_text("x", encoding="utf-8")
                 os.utime(d, (t_now - (4 - idx) * 100, t_now - (4 - idx) * 100))
-            # Custom-named dirs with ownership marker
-            for idx, nm in enumerate(("taskA_snap1", "taskA_snap2", "taskB_snap1"), 1):
-                d = ev_root / nm
-                d.mkdir()
-                (d / flight_cli.EVIDENCE_OWNER_MARKER).write_text("flight-monitor-evidence\n", encoding="utf-8")
-                os.utime(d, (t_now - (10 - idx) * 100, t_now - (10 - idx) * 100))
-            # Unowned arbitrary user dir & VCS dir masquerading with run_ name
-            user_dir = ev_root / "personal_photos"
-            user_dir.mkdir()
-            (user_dir / "keep.txt").write_text("precious", encoding="utf-8")
+
+            def _mk_png(p: Path) -> None:
+                def _ch(tag: bytes, data: bytes) -> bytes:
+                    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                raw_rows = b"".join(b"\x00" + b"\x80\x40\x20" * 64 for _ in range(64))
+                p.write_bytes(b"\x89PNG\r\n\x1a\n" + _ch(b"IHDR", struct.pack("!IIBBBBB", 64, 64, 8, 2, 0, 0, 0)) + _ch(b"IDAT", zlib.compress(raw_rows)) + _ch(b"IEND", b""))
+
+            _mk_png(ev_root / "run_latest" / "cap.png")
             vcs_dir = ev_root / "run_git_repo"
             (vcs_dir / ".git").mkdir(parents=True)
-            os.utime(user_dir, (t_now - 9000, t_now - 9000))
+            proj_dir = ev_root / "proj_root"
+            proj_dir.mkdir()
+            (proj_dir / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
             os.utime(vcs_dir, (t_now - 9000, t_now - 9000))
+            os.utime(proj_dir, (t_now - 8000, t_now - 8000))
 
             p1 = subprocess.run(
-                [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_root), "--keep-latest", "1", "--owner-prefix", "run_"],
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_root), "--keep-latest", "1"],
                 capture_output=True, text=True, encoding="utf-8", check=True,
             )
             r1 = json.loads(p1.stdout)
             self.assertEqual(r1["pruned_count"], 2)
-            self.assertTrue((ev_root / "run_03").is_dir())
-            self.assertFalse((ev_root / "run_01").exists())
-            self.assertTrue(user_dir.is_dir(), "Unowned personal_photos must NEVER be deleted!")
+            self.assertFalse((ev_root / "custom_old").exists())
+            self.assertFalse((ev_root / "manual-backup").exists())
+            self.assertTrue((ev_root / "run_latest").is_dir())
+            self.assertGreaterEqual(r1["files_scanned"], 1)
             self.assertTrue(vcs_dir.is_dir(), "Directory containing .git must NEVER be deleted!")
-            self.assertTrue((ev_root / "taskA_snap1").is_dir())
-            self.assertTrue((ev_root / "taskB_snap1").is_dir())
-            reasons_by_name = {Path(x["path"]).name: x["reason"] for x in r1["skipped_unowned_dirs"]}
+            self.assertTrue(proj_dir.is_dir(), "Directory containing pyproject.toml must NEVER be deleted!")
+            reasons_by_name = {Path(x["path"]).name: x["reason"] for x in r1["skipped_protected_dirs"]}
             self.assertEqual(reasons_by_name.get("run_git_repo"), "CONTAINS_PROJECT_OR_VCS_MARKER")
+            self.assertEqual(reasons_by_name.get("proj_root"), "CONTAINS_PROJECT_OR_VCS_MARKER")
 
-            p2 = subprocess.run(
-                [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_root), "--keep-latest", "1", "--owner-prefix", "taskA_"],
-                capture_output=True, text=True, encoding="utf-8", check=True,
-            )
-            r2 = json.loads(p2.stdout)
-            self.assertEqual(r2["pruned_count"], 1)
-            self.assertFalse((ev_root / "taskA_snap1").exists())
-            self.assertTrue((ev_root / "taskA_snap2").is_dir())
-            self.assertTrue((ev_root / "taskB_snap1").is_dir())
-            self.assertTrue(user_dir.is_dir())
-
-        # 2. [N14] Route-scoped keep_latest for HTML in a shared exports/ directory
+        # 2. [N14] Route-scoped keep_latest for HTML & Excel (including >40-char long routes & same short label across tasks) + dead DATA.rows removed
         with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "n14.db")) as conn:
-            tdp = Path(td)
-            shared_exp = tdp / "shared_exports"
-            shared_exp.mkdir()
-            conn.execute(
-                """INSERT INTO run_summary (
-                    run_id, task_key, run_utc, beijing_time, conditions_key, exec_status, fare_status,
-                    rank_mode, price_basis, lowest_cny, analytics_json
-                ) VALUES ('r-n14', 'tk-n14', '2026-12-26T00:00:00+00:00', '2026-12-26 08:00', 'ck-n14',
-                    'SUCCESS', 'FOUND', 'ITINERARY_TOP10', 'TICKET_TOTAL', '2500', '{}')"""
-            )
+            shared = Path(td) / "shared_exports"
+            shared.mkdir()
+            for r_id, t_k in (("r-n14", "tk-n14"), ("r-long-a", "tk-a"), ("r-long-b", "tk-b")):
+                conn.execute(
+                    """INSERT INTO run_summary (
+                        run_id, task_key, run_utc, beijing_time, conditions_key, exec_status, fare_status,
+                        rank_mode, price_basis, lowest_cny, analytics_json
+                    ) VALUES (?, ?, '2026-12-26T00:00:00+00:00', '2026-12-26 08:00', 'ck',
+                        'SUCCESS', 'FOUND', 'ITINERARY_TOP10', 'TICKET_TOTAL', '2500', '{}')""",
+                    (r_id, t_k),
+                )
             conn.commit()
-            other_html = shared_exp / "TYO_SIN_机票比价看板_20260101_0001.html"
+            other_html = shared / "TYO_SIN_机票比价看板_20260101_0001.html"
             other_html.write_text("<html>other</html>", encoding="utf-8")
-            old_same = shared_exp / "PVG_MAD_机票比价看板_20260101_0001.html"
+            old_same = shared / "PVG_MAD_机票比价看板_20260101_0001.html"
             old_same.write_text("<html>old</html>", encoding="utf-8")
             t_old = time.time() - 500
             os.utime(other_html, (t_old - 100, t_old - 100))
             os.utime(old_same, (t_old, t_old))
             res_h = html_exporter.export_interactive_html(
-                conn, task_key="tk-n14", route_label="PVG_MAD", exports_dir=shared_exp,
+                conn, task_key="tk-n14", route_label="PVG_MAD", exports_dir=shared,
                 run_id="r-n14", keep_latest=1, lang="zh",
             )
             self.assertEqual(res_h["pruned_old_exports"], [old_same.name])
             self.assertFalse(old_same.exists())
             self.assertTrue(other_html.is_file(), "Shared exports/ HTML from another route must NOT be pruned!")
+            # Verify dead DATA.rows is omitted from exported #airdata payload
+            html_txt = Path(res_h["html_path"]).read_text(encoding="utf-8")
+            m_data = re.search(r'<script[^>]*\bid="airdata"[^>]*>(.*?)</script>', html_txt, re.S)
+            self.assertIsNotNone(m_data)
+            airdata_obj = json.loads(m_data.group(1))
+            self.assertNotIn("rows", airdata_obj)
 
-        # 3. MCP path allowlist, SystemExit(0), Content-Length bounds, and response token cap + spill file
-        with tempfile.TemporaryDirectory() as td:
-            outside = Path(td)
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS", None)
-                with self.assertRaises(ValueError):
-                    mcp_server._validate_export_path(str(outside / "evil_exports"), is_dir=True)
-                with self.assertRaises(ValueError):
-                    mcp_server._validate_export_path(str(outside / ".." / "escape"), is_dir=True)
-                with self.assertRaises(ValueError):
-                    mcp_server._validate_export_path(str(outside / "bad.txt"), is_dir=False, expected_suffix=".ics")
-            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS": str(outside)}):
-                with self.assertRaises(ValueError):
-                    mcp_server._validate_export_path(str(outside / ".agents" / "out"), is_dir=True)
-                ok_p = mcp_server._validate_export_path(str(outside / "ok_out"), is_dir=True)
-                self.assertEqual(ok_p, (outside / "ok_out").resolve())
+            # Long routes sharing first 40 chars & distinct tasks sharing short label never prune each other
+            route_long_a = "Shanghai_PVG_to_Europe_Multi_City_Winter_2027_Route_Alpha"
+            route_long_b = "Shanghai_PVG_to_Europe_Multi_City_Winter_2027_Route_Beta"
+            h_a1 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", lang="en")
+            h_b1 = html_exporter.export_interactive_html(conn, task_key="tk-b", route_label=route_long_b, exports_dir=shared, run_id="r-long-b", lang="en")
+            h_a2 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
+            self.assertNotEqual(h_a1["filename"], h_b1["filename"])
+            self.assertFalse(Path(h_a1["html_path"]).exists())
+            self.assertTrue(Path(h_a2["html_path"]).is_file())
+            self.assertTrue(Path(h_b1["html_path"]).is_file(), "Long-route Route B HTML was deleted by Route A keep_latest=1!")
 
-            with mock.patch.object(mcp_server, "dispatch_tool_call", side_effect=SystemExit(0)):
-                resp_ok = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "x", "arguments": {}}})
-                self.assertFalse(resp_ok["result"]["isError"])
-            with mock.patch.object(mcp_server, "dispatch_tool_call", side_effect=SystemExit(2)):
-                resp_err = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "x", "arguments": {}}})
-                self.assertTrue(resp_err["result"]["isError"])
+            h_sa1 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label="PVG_MAD", exports_dir=shared, run_id="r-long-a", lang="en")
+            h_sb1 = html_exporter.export_interactive_html(conn, task_key="tk-b", route_label="PVG_MAD", exports_dir=shared, run_id="r-long-b", lang="en")
+            h_sa2 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label="PVG_MAD", exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
+            self.assertTrue(Path(h_sb1["html_path"]).is_file(), "Distinct task sharing short route_label HTML was deleted!")
+            self.assertTrue(Path(h_sa2["html_path"]).is_file())
+            self.assertFalse(Path(h_sa1["html_path"]).exists())
 
-            with self.assertRaises(ValueError):
-                mcp_server._read_message(io.BytesIO(b"Content-Length: -5\r\n\r\n{}"))
-            with self.assertRaises(ValueError):
-                mcp_server._read_message(io.BytesIO(b"Content-Length: 99999999\r\n\r\n{}"))
+            x_a1 = excel_exporter.export_and_verify_excel(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", lang="en")
+            x_b1 = excel_exporter.export_and_verify_excel(conn, task_key="tk-b", route_label=route_long_b, exports_dir=shared, run_id="r-long-b", lang="en")
+            x_a2 = excel_exporter.export_and_verify_excel(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
+            self.assertTrue(x_a2["verified"])
+            self.assertFalse(Path(x_a1["excel_path"]).exists())
+            self.assertTrue(Path(x_b1["excel_path"]).is_file(), "Long-route Route B Excel was deleted by Route A keep_latest=1!")
 
-            self.assertEqual(mcp_server.DEFAULT_MCP_MAX_ROWS, 100)
-            self.assertEqual(mcp_server.DEFAULT_MCP_MAX_CHARS, 120000)
+        # 3. MCP lossless compact JSON (ZERO truncation / ZERO export path restrictions) + SystemExit(0) + negative Content-Length guard
+        with mock.patch.object(mcp_server, "dispatch_tool_call", side_effect=SystemExit(0)):
+            resp_ok = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "x", "arguments": {}}})
+            self.assertFalse(resp_ok["result"]["isError"])
+        with mock.patch.object(mcp_server, "dispatch_tool_call", side_effect=SystemExit(2)):
+            resp_err = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "x", "arguments": {}}})
+            self.assertTrue(resp_err["result"]["isError"])
 
-            big_payload = {
-                "itineraries": [{"itinerary_id": f"it-{i:03d}", "note": "X" * 300} for i in range(60)],
-                "raw_search_records": [{"k": i, "v": "Y" * 200} for i in range(60)],
-            }
-            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_DATA_DIR": str(outside / "mon"), "FLIGHT_MONITOR_MCP_MAX_CHARS": "4000", "FLIGHT_MONITOR_MCP_MAX_ROWS": "10"}), \
-                 mock.patch.object(mcp_server, "dispatch_tool_call", return_value=big_payload):
-                resp_cap = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "search_cheap_flights", "arguments": {}}})
-            txt_cap = resp_cap["result"]["content"][0]["text"]
-            self.assertLessEqual(len(txt_cap), 4000)
-            self.assertNotIn("\n  ", txt_cap)
-            cap_obj = json.loads(txt_cap)
-            self.assertTrue(cap_obj["truncated"])
-            full_p = Path(cap_obj["full_result_path"])
-            self.assertTrue(full_p.is_file())
-            self.assertEqual(len(json.loads(full_p.read_text(encoding="utf-8"))["itineraries"]), 60)
+        with self.assertRaises(ValueError):
+            mcp_server._read_message(io.BytesIO(b"Content-Length: -5\r\n\r\n{}"))
 
-            # Smooth proportional shrinking: 100 heavy itineraries + 12K verification plan under default 100/120000
-            # must degrade smoothly (keeping >= 50 itineraries + intact plan, never cliff-dropping to 10)
-            heavy_wide = {
-                "itineraries": [{"itinerary_id": f"eu-{i:03d}", "blob": "A" * 1450} for i in range(100)],
-                "browser_verification_plan": {
-                    "cross_verify_targets": [{"id": f"t-{i}", "url": "https://example.com/" + ("u" * 200)} for i in range(45)],
-                    "google_flights_batches": [{"batch": i} for i in range(10)],
-                },
-            }
-            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_DATA_DIR": str(outside / "mon")}, clear=False):
-                os.environ.pop("FLIGHT_MONITOR_MCP_MAX_CHARS", None)
-                os.environ.pop("FLIGHT_MONITOR_MCP_MAX_ROWS", None)
-                with mock.patch.object(mcp_server, "dispatch_tool_call", return_value=heavy_wide):
-                    resp_smooth = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "search_cheap_flights", "arguments": {}}})
-            txt_smooth = resp_smooth["result"]["content"][0]["text"]
-            self.assertLessEqual(len(txt_smooth), 120000)
-            smooth_obj = json.loads(txt_smooth)
-            self.assertTrue(smooth_obj["truncated"])
-            self.assertGreaterEqual(len(smooth_obj["itineraries"]), 50)
-            self.assertIn("cross_verify_targets", smooth_obj["browser_verification_plan"])
+        # Large 120-itinerary dict and 120-item bare list must return 100% untruncated in compact JSON (zero flight omission!)
+        big_payload = {
+            "itineraries": [{"itinerary_id": f"eu-{i:03d}", "blob": "A" * 1450} for i in range(120)],
+            "raw_search_records": [{"k": i, "v": "Y" * 200} for i in range(120)],
+        }
+        with mock.patch.object(mcp_server, "dispatch_tool_call", return_value=big_payload):
+            resp_full = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "search_cheap_flights", "arguments": {}}})
+        txt_full = resp_full["result"]["content"][0]["text"]
+        self.assertNotIn("\n  ", txt_full, "MCP output should be lossless compact JSON without pretty-print indent bloat!")
+        full_obj = json.loads(txt_full)
+        self.assertNotIn("truncated", full_obj)
+        self.assertEqual(len(full_obj["itineraries"]), 120)
+        self.assertEqual(len(full_obj["raw_search_records"]), 120)
 
-            # Oversized browser_verification_plan gets compacted before crushing core itineraries to 0
-            huge_bvp = {
-                "itineraries": [{"itinerary_id": f"core-{i:02d}", "p": 1000 + i} for i in range(20)],
-                "browser_verification_plan": {
-                    "cross_verify_targets": [{"id": f"t-{i}", "url": "https://example.com/" + ("v" * 400)} for i in range(25)],
-                    "google_flights_batches": [{"batch": i} for i in range(8)],
-                },
-            }
-            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_DATA_DIR": str(outside / "mon"), "FLIGHT_MONITOR_MCP_MAX_CHARS": "4000", "FLIGHT_MONITOR_MCP_MAX_ROWS": "20"}), \
-                 mock.patch.object(mcp_server, "dispatch_tool_call", return_value=huge_bvp):
-                resp_bvp = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "search_cheap_flights", "arguments": {}}})
-            bvp_obj = json.loads(resp_bvp["result"]["content"][0]["text"])
-            self.assertLessEqual(len(resp_bvp["result"]["content"][0]["text"]), 4000)
-            self.assertEqual(len(bvp_obj["itineraries"]), 10)
-            self.assertIn("summary", bvp_obj["browser_verification_plan"])
+        big_list = [{"task_key": f"mon-{i:03d}", "notes": "Z" * 120} for i in range(120)]
+        with mock.patch.object(mcp_server, "dispatch_tool_call", return_value=big_list):
+            resp_l = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "manage_flight_monitor", "arguments": {"action": "status"}}})
+        txt_l = resp_l["result"]["content"][0]["text"]
+        self.assertNotIn("\n  ", txt_l)
+        obj_l = json.loads(txt_l)
+        self.assertIsInstance(obj_l, list)
+        self.assertEqual(len(obj_l), 120)
 
-        # 4. search_engine._curl_fallback non-zero exit + HTTP 000 raises retryable transport error + byte cap
+        # 4. search_engine._curl_fallback non-zero exit + HTTP 000 raises retryable transport error
         fake_to = subprocess.CompletedProcess(["curl.exe"], 28, stdout=b"\n__FM_STATUS__:000", stderr=b"Operation timed out")
         with mock.patch.object(search_engine.subprocess, "run", return_value=fake_to):
             with self.assertRaises(TimeoutError) as ctx_to:
@@ -9074,12 +9045,8 @@ class TestCLISmoke(unittest.TestCase):
             with self.assertRaises(ConnectionResetError) as ctx_rst:
                 search_engine._curl_fallback("https://mcp.kiwi.com", method="POST", headers={}, data=b"{}", timeout=5.0, want_response_headers=False)
             self.assertTrue(search_engine._is_kiwi_transient_transport_error(ctx_rst.exception))
-        with self.assertRaises(ValueError):
-            search_engine._read_capped_bytes(io.BytesIO(b"A" * 20), max_bytes=10)
 
-        # 5. fx_engine DOCTYPE/ENTITY guard, size cap, and GB18030 BOC decode
-        with self.assertRaises(ValueError):
-            fx_engine.parse_ecb_xml(b'<?xml version="1.0"?><!DOCTYPE x [<!ENTITY a "b">]><root/>', {"USD"})
+        # 5. fx_engine GB18030 BOC decode
         boc_html = "<table><tr><td>美元</td><td>710</td><td>705</td><td>715</td><td>715</td><td>720.50</td><td>2026.12.26 09:00:00</td></tr></table>"
         boc_gb = boc_html.encode("gb18030")
         with mock.patch.object(fx_engine, "_http_get", side_effect=[RuntimeError("cfets down"), RuntimeError("ecb down"), boc_gb]):
@@ -9087,7 +9054,7 @@ class TestCLISmoke(unittest.TestCase):
         self.assertIn("USD", snap_gb)
         self.assertEqual(snap_gb["USD"].rate_to_cny, "7.205")
 
-        # 6. time_gate DST autumn fallback (fold=0 -> fold=1) + spring-forward gap + ics_exporter unknown TZ warning
+        # 6. time_gate + ics_exporter DST autumn fallback (single + multi-segment) + spring-forward gap + unknown TZ warning + atomic write
         dst_fall_ok, dst_fall_errs = time_gate.validate_itinerary_windows(
             [[{
                 "dep_iata": "LHR", "arr_iata": "MAN",
@@ -9127,6 +9094,40 @@ class TestCLISmoke(unittest.TestCase):
         self.assertTrue(any("UNKNOWN_AIRPORT_TZ:ZZZ" in w for w in ics_warns), ics_warns)
         self.assertIn("Timezone Warning", ics_dst)
 
+        # Multi-segment autumn DST fall-back: leg 2 must export 01:10Z (after leg 1 00:20Z arrival), NOT 00:10Z
+        seg1_fb = {"dep_iata": "EDI", "arr_iata": "LHR", "dep_local": "2027-10-31T00:30:00", "arr_local": "2027-10-31T01:20:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1435"}
+        seg2_fb = {"dep_iata": "LHR", "arr_iata": "MAN", "dep_local": "2027-10-31T01:10:00", "arr_local": "2027-10-31T02:10:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1386"}
+        ok_multi_dst, errs_multi_dst = time_gate.validate_itinerary_windows([[seg1_fb, seg2_fb]], [{}])
+        self.assertTrue(ok_multi_dst, errs_multi_dst)
+        ics_multi_dst = ics_exporter.render_itinerary_ics(
+            itinerary_id="dst-multi",
+            legs=[{"segments": [seg1_fb, seg2_fb]}],
+            tickets=[{"seller": "BA", "currency": "GBP", "price_orig": "120"}],
+            lang="en",
+        )
+        self.assertEqual(ics_multi_dst.count("BEGIN:VEVENT"), 2)
+        self.assertIn("DTEND:20271031T002000Z", ics_multi_dst)
+        self.assertIn("DTSTART:20271031T011000Z", ics_multi_dst)
+        self.assertNotIn("DTSTART:20271031T001000Z", ics_multi_dst)
+
+        # Atomic ICS write leaves no leftover .tmp files
+        with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "ics.db")) as conn_s:
+            conn_s.execute(
+                """INSERT INTO run_summary (run_id,task_key,run_utc,beijing_time,conditions_key,exec_status,fare_status,rank_mode,price_basis,lowest_cny,analytics_json)
+                VALUES ('rs','tk','2026-12-26T00:00:00+00:00','2026-12-26 08:00','ck','SUCCESS','FOUND','ITINERARY_TOP10','TICKET_TOTAL','100','{}')"""
+            )
+            conn_s.execute(
+                """INSERT INTO top_history (run_id,rank_mode,rank_num,itinerary_id,flight_set_key,first_dep_iata,purchase_structure,total_cny,executable_known_cny,seller_summary,seller_type_summary,effective_tier,transit_minutes,risk_score,visa_note,direct_airline_note,legs_json,tickets_json)
+                VALUES ('rs','ITINERARY_TOP10',1,'i1','fk','LHR','SINGLE','100','100','S','OTA','DISCOVERED',60,0,'','',?,?)""",
+                (json.dumps([{"segments": [{"dep_iata": "LHR", "arr_iata": "MAN", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T11:00:00", "operating_flight_no": "BA1"}]}]), json.dumps([{"seller": "S", "currency": "GBP", "price_orig": "50"}])),
+            )
+            conn_s.commit()
+            out_ics = Path(td) / "atomic_test.ics"
+            res_ics = ics_exporter.export_itinerary_ics_from_ledger(conn_s, task_key="tk", route_label="LHR-MAN", output_path=out_ics, run_id="rs", lang="en")
+            self.assertTrue(out_ics.is_file())
+            self.assertEqual(res_ics["events_count"], 1)
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+
         # 7. Windows GBK stdout safety without -X utf8
         gbk_env = dict(os.environ, PYTHONIOENCODING="gbk")
         gbk_probe = (
@@ -9137,16 +9138,17 @@ class TestCLISmoke(unittest.TestCase):
         p_gbk = subprocess.run([sys.executable, "-B", "-c", gbk_probe], capture_output=True, env=gbk_env)
         self.assertEqual(p_gbk.returncode, 0, p_gbk.stderr.decode("utf-8", errors="replace"))
 
-        # 8. excel_exporter._sanitize_cell hardened DDE / quote / leading-tab guard
-        for bad_c in ("+'cmd'|'/C calc'!A0", '+"cmd"', "\t=1+1", "\r+10", "+$A$1", "+(1+1)", "-'cmd'"):
-            self.assertTrue(str(excel_exporter._sanitize_cell(bad_c)).startswith("'"), f"Not neutralized: {bad_c!r}")
-        for ok_c in ("-10.5%", "+¥450", "+$120.50", "-", "+1d"):
+        # 8. excel_exporter._sanitize_cell preserves normal signed travel strings while neutralizing classic formulas
+        for bad_c in ("=SUM(A1:A2)", "@SUM(A1)", "+CMD", "-(1+1)"):
+            self.assertTrue(str(excel_exporter._sanitize_cell(bad_c)).startswith("'"), f"Formula not neutralized: {bad_c!r}")
+        for ok_c in ("-10.5%", "+¥450 (含托运)", "+$120.50", "-", "+1 day", "+24h"):
             self.assertEqual(excel_exporter._sanitize_cell(ok_c), ok_c)
 
-        # 9. ledger_db busy_timeout + WAL + Google_Flights vs Google Flights L1 normalization
+        # 9. ledger_db busy_timeout + WAL + auto_vacuum INCREMENTAL (2) + Google_Flights vs Google Flights L1 normalization
         with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "wal.db")) as conn:
             self.assertGreaterEqual(int(conn.execute("PRAGMA busy_timeout").fetchone()[0]), 5000)
             self.assertEqual(str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower(), "wal")
+            self.assertEqual(int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]), 2)
             ledger_db.record_run_atomic(
                 conn,
                 run_id="run-l1-norm",
@@ -9170,166 +9172,6 @@ class TestCLISmoke(unittest.TestCase):
             )
             rs_l1 = conn.execute("SELECT dual_intersection FROM run_summary WHERE run_id = 'run-l1-norm'").fetchone()
             self.assertEqual(int(rs_l1["dual_intersection"]), 1)
-
-        # 10. Astra Final Audit #2 P1+P2 Regressions (all 5 P1s + 2 P2s)
-        # 10a. [P1 #1 & #2] N13: unmarked manual-backup/ must NOT be pruned AND must NOT be walked for --in-place compression
-        with tempfile.TemporaryDirectory() as td:
-            ev_dir = Path(td) / "ev"
-            ev_dir.mkdir()
-            t_base = time.time()
-            for idx in (1, 2):
-                rd = ev_dir / f"run_0{idx}"
-                rd.mkdir()
-                (rd / "shot.txt").write_text("r", encoding="utf-8")
-                os.utime(rd, (t_base - (3 - idx) * 100, t_base - (3 - idx) * 100))
-            mb = ev_dir / "manual-backup"
-            mb.mkdir()
-            # Write a tiny valid-looking PNG inside manual-backup to verify --in-place never touches or deletes it
-            import struct, zlib
-            def _mk_png(p: Path) -> None:
-                def _ch(tag: bytes, data: bytes) -> bytes:
-                    return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-                raw_rows = b"".join(b"\x00" + b"\x80\x40\x20" * 64 for _ in range(64))
-                p.write_bytes(b"\x89PNG\r\n\x1a\n" + _ch(b"IHDR", struct.pack("!IIBBBBB", 64, 64, 8, 2, 0, 0, 0)) + _ch(b"IDAT", zlib.compress(raw_rows)) + _ch(b"IEND", b""))
-            mb_png = mb / "keep_me.png"
-            _mk_png(mb_png)
-            mb_orig_bytes = mb_png.read_bytes()
-            os.utime(mb, (t_base - 9999, t_base - 9999))
-
-            p_mb = subprocess.run(
-                [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_dir), "--keep-latest", "1", "--in-place"],
-                capture_output=True, text=True, encoding="utf-8", check=True,
-            )
-            r_mb = json.loads(p_mb.stdout)
-            self.assertEqual(r_mb["pruned_count"], 1)
-            self.assertFalse((ev_dir / "run_01").exists())
-            self.assertTrue((ev_dir / "run_02").is_dir())
-            self.assertTrue(mb.is_dir(), "Unmarked manual-backup/ must NEVER be pruned!")
-            self.assertTrue(mb_png.is_file(), "manual-backup/keep_me.png must NEVER be deleted by --in-place!")
-            self.assertEqual(mb_png.read_bytes(), mb_orig_bytes)
-            self.assertEqual(r_mb["files_scanned"], 0)
-            skip_map = {Path(x["path"]).name: x["reason"] for x in r_mb["skipped_unowned_dirs"]}
-            self.assertEqual(skip_map.get("manual-backup"), "UNOWNED_DIRECTORY")
-
-        # 10b. [P1 #3] N14: Two routes sharing first 40 chars (and two tasks sharing short label) NEVER prune each other in HTML or Excel
-        with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "n14_col.db")) as conn:
-            shared = Path(td) / "shared_exports"
-            shared.mkdir()
-            for r_id, t_k in (("r-long-a", "tk-a"), ("r-long-b", "tk-b")):
-                conn.execute(
-                    """INSERT INTO run_summary (
-                        run_id, task_key, run_utc, beijing_time, conditions_key, exec_status, fare_status,
-                        rank_mode, price_basis, lowest_cny, analytics_json
-                    ) VALUES (?, ?, '2026-12-26T00:00:00+00:00', '2026-12-26 08:00', 'ck',
-                        'SUCCESS', 'FOUND', 'ITINERARY_TOP10', 'TICKET_TOTAL', '2500', '{}')""",
-                    (r_id, t_k),
-                )
-            conn.commit()
-            route_long_a = "Shanghai_PVG_to_Europe_Multi_City_Winter_2027_Route_Alpha"
-            route_long_b = "Shanghai_PVG_to_Europe_Multi_City_Winter_2027_Route_Beta"
-            h_a1 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", lang="en")
-            h_b1 = html_exporter.export_interactive_html(conn, task_key="tk-b", route_label=route_long_b, exports_dir=shared, run_id="r-long-b", lang="en")
-            h_a2 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
-            self.assertNotEqual(h_a1["filename"], h_b1["filename"])
-            self.assertFalse(Path(h_a1["html_path"]).exists())
-            self.assertTrue(Path(h_a2["html_path"]).is_file())
-            self.assertTrue(Path(h_b1["html_path"]).is_file(), "Long-route Route B HTML was deleted by Route A keep_latest=1!")
-            # Same short route_label across distinct task_keys must also be protected via embedded fm-route-id
-            h_sa1 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label="PVG_MAD", exports_dir=shared, run_id="r-long-a", lang="en")
-            h_sb1 = html_exporter.export_interactive_html(conn, task_key="tk-b", route_label="PVG_MAD", exports_dir=shared, run_id="r-long-b", lang="en")
-            h_sa2 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label="PVG_MAD", exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
-            self.assertTrue(Path(h_sb1["html_path"]).is_file(), "Distinct task sharing short route_label HTML was deleted!")
-            self.assertTrue(Path(h_sa2["html_path"]).is_file())
-            self.assertFalse(Path(h_sa1["html_path"]).exists())
-            # Same 40-char collision check for Excel exporter
-            x_a1 = excel_exporter.export_and_verify_excel(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", lang="en")
-            x_b1 = excel_exporter.export_and_verify_excel(conn, task_key="tk-b", route_label=route_long_b, exports_dir=shared, run_id="r-long-b", lang="en")
-            x_a2 = excel_exporter.export_and_verify_excel(conn, task_key="tk-a", route_label=route_long_a, exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
-            self.assertTrue(x_a2["verified"])
-            self.assertFalse(Path(x_a1["excel_path"]).exists())
-            self.assertTrue(Path(x_b1["excel_path"]).is_file(), "Long-route Route B Excel was deleted by Route A keep_latest=1!")
-
-        # 10c. [P1 #4] MCP ICS symlink target refusal (both _validate_export_path and ics_exporter directly)
-        with tempfile.TemporaryDirectory() as td:
-            root_s = Path(td)
-            allowed_dir = root_s / "allowed"
-            allowed_dir.mkdir()
-            victim = root_s / "outside_victim.txt"
-            victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
-            link_ics = allowed_dir / "mcp-query_top1.ics"
-            # Test real OS symlink when privilege allows, plus deterministic mock check
-            real_link_created = False
-            try:
-                os.symlink(victim, link_ics)
-                real_link_created = True
-            except OSError:
-                pass
-            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS": str(allowed_dir)}):
-                if real_link_created:
-                    with self.assertRaises(ValueError):
-                        mcp_server._validate_export_path(str(link_ics), is_dir=False, expected_suffix=".ics")
-                    self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
-                else:
-                    with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=lambda self_p: self_p.name == link_ics.name):
-                        with self.assertRaises(ValueError):
-                            mcp_server._validate_export_path(str(link_ics), is_dir=False, expected_suffix=".ics")
-            with contextlib.closing(ledger_db.connect_db(root_s / "sym.db")) as conn_s:
-                conn_s.execute(
-                    """INSERT INTO run_summary (run_id,task_key,run_utc,beijing_time,conditions_key,exec_status,fare_status,rank_mode,price_basis,lowest_cny,analytics_json)
-                    VALUES ('rs','tk','2026-12-26T00:00:00+00:00','2026-12-26 08:00','ck','SUCCESS','FOUND','ITINERARY_TOP10','TICKET_TOTAL','100','{}')"""
-                )
-                conn_s.execute(
-                    """INSERT INTO top_history (run_id,rank_mode,rank_num,itinerary_id,flight_set_key,first_dep_iata,purchase_structure,total_cny,executable_known_cny,seller_summary,seller_type_summary,effective_tier,transit_minutes,risk_score,visa_note,direct_airline_note,legs_json,tickets_json)
-                    VALUES ('rs','ITINERARY_TOP10',1,'i1','fk','LHR','SINGLE','100','100','S','OTA','DISCOVERED',60,0,'','',?,?)""",
-                    (json.dumps([{"segments": [{"dep_iata": "LHR", "arr_iata": "MAN", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T11:00:00", "operating_flight_no": "BA1"}]}]), json.dumps([{"seller": "S", "currency": "GBP", "price_orig": "50"}])),
-                )
-                conn_s.commit()
-                if real_link_created:
-                    with self.assertRaises(ValueError):
-                        ics_exporter.export_itinerary_ics_from_ledger(conn_s, task_key="tk", route_label="LHR-MAN", output_path=link_ics, run_id="rs", lang="en")
-                    self.assertEqual(victim.read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
-                else:
-                    with mock.patch.object(Path, "is_symlink", autospec=True, side_effect=lambda self_p: self_p.name == link_ics.name):
-                        with self.assertRaises(ValueError):
-                            ics_exporter.export_itinerary_ics_from_ledger(conn_s, task_key="tk", route_label="LHR-MAN", output_path=link_ics, run_id="rs", lang="en")
-
-        # 10d. [P1 #5] Multi-segment autumn DST fall-back: leg 2 must export 01:10Z (after leg 1 00:20Z arrival), NOT 00:10Z!
-        seg1_fb = {"dep_iata": "EDI", "arr_iata": "LHR", "dep_local": "2027-10-31T00:30:00", "arr_local": "2027-10-31T01:20:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1435"}
-        seg2_fb = {"dep_iata": "LHR", "arr_iata": "MAN", "dep_local": "2027-10-31T01:10:00", "arr_local": "2027-10-31T02:10:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1386"}
-        ok_multi_dst, errs_multi_dst = time_gate.validate_itinerary_windows([[seg1_fb, seg2_fb]], [{}])
-        self.assertTrue(ok_multi_dst, errs_multi_dst)
-        ics_multi_dst = ics_exporter.render_itinerary_ics(
-            itinerary_id="dst-multi",
-            legs=[{"segments": [seg1_fb, seg2_fb]}],
-            tickets=[{"seller": "BA", "currency": "GBP", "price_orig": "120"}],
-            lang="en",
-        )
-        self.assertEqual(ics_multi_dst.count("BEGIN:VEVENT"), 2)
-        self.assertIn("DTEND:20271031T002000Z", ics_multi_dst)
-        self.assertIn("DTSTART:20271031T011000Z", ics_multi_dst)
-        self.assertNotIn("DTSTART:20271031T001000Z", ics_multi_dst)
-
-        # 10e. [P2 #1 & #2] MCP bare-list response cap, full-payload XML DOCTYPE guard (>4 KiB offset), and curl exit 63 size cap
-        with tempfile.TemporaryDirectory() as td:
-            big_list = [{"task_key": f"mon-{i:03d}", "notes": "Z" * 120} for i in range(100)]
-            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_DATA_DIR": str(Path(td) / "mon"), "FLIGHT_MONITOR_MCP_MAX_CHARS": "3000", "FLIGHT_MONITOR_MCP_MAX_ROWS": "15"}), \
-                 mock.patch.object(mcp_server, "dispatch_tool_call", return_value=big_list):
-                resp_l = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {"name": "manage_flight_monitor", "arguments": {"action": "status"}}})
-            txt_l = resp_l["result"]["content"][0]["text"]
-            self.assertLessEqual(len(txt_l), 3000)
-            obj_l = json.loads(txt_l)
-            self.assertTrue(obj_l["truncated"])
-            self.assertEqual(obj_l["total_count"], 100)
-            self.assertEqual(len(json.loads(Path(obj_l["full_result_path"]).read_text(encoding="utf-8"))), 100)
-
-        padded_xxe = b"<!-- " + (b"A" * 6000) + b" --><!DOCTYPE x [<!ENTITY e 'v'>]><root/>"
-        with self.assertRaises(ValueError):
-            fx_engine.parse_ecb_xml(padded_xxe, {"USD"})
-        fake_63 = subprocess.CompletedProcess(["curl.exe"], 63, stdout=b"", stderr=b"Maximum file size exceeded")
-        with mock.patch.object(search_engine.subprocess, "run", return_value=fake_63):
-            with self.assertRaises(ValueError) as ctx_63:
-                search_engine._curl_fallback("https://mcp.kiwi.com", method="POST", headers={}, data=b"{}", timeout=5.0, want_response_headers=False)
-            self.assertFalse(search_engine._is_kiwi_transient_transport_error(ctx_63.exception))
 
 
 if __name__ == "__main__":

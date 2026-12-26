@@ -6,6 +6,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     strategy:
@@ -14,10 +18,13 @@ jobs:
         include:
           - os: ubuntu-latest
             python-version: "3.11"
+            build-packages: false
           - os: ubuntu-latest
             python-version: "3.13"
+            build-packages: true
           - os: windows-latest
             python-version: "3.13"
+            build-packages: false
 
     runs-on: ${{ matrix.os }}
 
@@ -41,6 +48,7 @@ jobs:
           uv run flight-monitor doctor
 
       - name: Verify sdist, wheel & isolated end-user Release zips
+        if: matrix.build-packages
         run: |
           uv build --out-dir "${{ runner.temp }}/dist"
           uv run python -B -X utf8 .github/scripts/build_release_zips.py --out-dir "${{ runner.temp }}/release-zips" --verify
