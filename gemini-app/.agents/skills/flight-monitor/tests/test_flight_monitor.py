@@ -9327,9 +9327,15 @@ class TestCLISmoke(unittest.TestCase):
             nested_png = nested_wrap / "sub_repo" / "nested_keep.png"
             _mk_png(nested_png)
             nested_png_bytes = nested_png.read_bytes()
+            hidden_wrap = ev_root / "old_hidden_wt"
+            (hidden_wrap / ".worktrees" / "repo" / ".git").mkdir(parents=True)
+            hidden_png = hidden_wrap / ".worktrees" / "repo" / "wt_keep.png"
+            _mk_png(hidden_png)
+            hidden_png_bytes = hidden_png.read_bytes()
             os.utime(vcs_dir, (t_now - 9000, t_now - 9000))
             os.utime(proj_dir, (t_now - 8000, t_now - 8000))
             os.utime(nested_wrap, (t_now - 7000, t_now - 7000))
+            os.utime(hidden_wrap, (t_now - 6500, t_now - 6500))
 
             p1 = subprocess.run(
                 [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_root), "--keep-latest", "1", "--in-place"],
@@ -9349,10 +9355,14 @@ class TestCLISmoke(unittest.TestCase):
             self.assertTrue(nested_wrap.is_dir(), "Parent dir containing nested .git repo must NEVER be deleted!")
             self.assertTrue(nested_png.is_file(), "PNG inside nested .git repo must NEVER be modified!")
             self.assertEqual(nested_png.read_bytes(), nested_png_bytes)
+            self.assertTrue(hidden_wrap.is_dir(), "Parent dir containing hidden .worktrees/repo/.git must NEVER be deleted!")
+            self.assertTrue(hidden_png.is_file(), "PNG inside hidden .worktrees/repo/.git must NEVER be modified!")
+            self.assertEqual(hidden_png.read_bytes(), hidden_png_bytes)
             reasons_by_name = {Path(x["path"]).name: x["reason"] for x in r1["skipped_protected_dirs"]}
             self.assertEqual(reasons_by_name.get("run_git_repo"), "CONTAINS_PROJECT_OR_VCS_MARKER")
             self.assertEqual(reasons_by_name.get("proj_root"), "CONTAINS_PROJECT_OR_VCS_MARKER")
             self.assertEqual(reasons_by_name.get("old_wrapper"), "CONTAINS_PROJECT_OR_VCS_MARKER")
+            self.assertEqual(reasons_by_name.get("old_hidden_wt"), "CONTAINS_PROJECT_OR_VCS_MARKER")
 
         # 2. [N14] Route-scoped keep_latest for HTML & Excel (including >40-char long routes & same short label across tasks) + dead DATA.rows removed
         with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "n14.db")) as conn:
@@ -9599,6 +9609,53 @@ class TestCLISmoke(unittest.TestCase):
         )
         self.assertIn("15m", ics_15)
         self.assertNotIn("wait 0m", ics_15)
+
+        # Round-trip autumn DST fall-back dedup consistency: identical RT flight with naive vs explicit +00:00 return MUST collapse to 1 bucket (5 unique in TOP5)
+        rt_dst_cfg = {
+            "task_key": "dst-rt-dedup",
+            "trip_type": "ROUND_TRIP",
+            "rank_mode": "ITINERARY_TOP5",
+            "price_basis": "TICKET_TOTAL",
+            "baggage": "NONE",
+            "visa_policy": "ANNOTATE_ONLY",
+            "legs": [
+                {"leg_id": "out", "departure_windows": [{"start": "2027-10-30T00:00:00", "end": "2027-11-01T00:00:00", "tz": "Europe/London"}]},
+                {"leg_id": "ret", "departure_windows": [{"start": "2027-10-30T00:00:00", "end": "2027-11-01T00:00:00", "tz": "Europe/London"}]},
+            ],
+        }
+        rt_out_seg = {"dep_iata": "EDI", "arr_iata": "LHR", "dep_local": "2027-10-31T00:30:00", "arr_local": "2027-10-31T01:20:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1435"}
+        rt_ret_naive = {"dep_iata": "LHR", "arr_iata": "EDI", "dep_local": "2027-10-31T01:10:00", "arr_local": "2027-10-31T02:10:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1436"}
+        rt_ret_off = {**rt_ret_naive, "dep_local": "2027-10-31T01:10:00+00:00", "arr_local": "2027-10-31T02:10:00+00:00"}
+        rt_cands = [
+            {
+                "itinerary_id": "rt-dup-naive",
+                "purchase_structure": "SINGLE",
+                "legs": [{"segments": [rt_out_seg]}, {"segments": [rt_ret_naive]}],
+                "tickets": [{"seller": "Kiwi.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "1000"}],
+            },
+            {
+                "itinerary_id": "rt-dup-off",
+                "purchase_structure": "SINGLE",
+                "legs": [{"segments": [rt_out_seg]}, {"segments": [rt_ret_off]}],
+                "tickets": [{"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "1050"}],
+            },
+        ]
+        for k_i in range(4):
+            rt_cands.append({
+                "itinerary_id": f"rt-uniq-{k_i}",
+                "purchase_structure": "SINGLE",
+                "legs": [
+                    {"segments": [{**rt_out_seg, "operating_flight_no": f"BA20{k_i}", "dep_local": f"2027-10-31T0{3 + k_i}:00:00", "arr_local": f"2027-10-31T0{4 + k_i}:00:00"}]},
+                    {"segments": [{**rt_ret_naive, "operating_flight_no": f"BA30{k_i}", "dep_local": f"2027-10-31T0{5 + k_i}:00:00", "arr_local": f"2027-10-31T0{6 + k_i}:00:00"}]},
+                ],
+                "tickets": [{"seller": "BA", "seller_type": "DIRECT_AIRLINE", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": str(1200 + k_i * 50)}],
+            })
+        rt_evs = [ranking_engine.evaluate_itinerary(c, rt_dst_cfg, fx_cny, require_booking_evidence=False) for c in rt_cands]
+        rt_ranked, _ = ranking_engine.rank_itineraries(rt_evs, rt_dst_cfg)
+        self.assertEqual(len(rt_ranked), 5)
+        self.assertEqual(len({r["flight_set_key"] for r in rt_ranked}), 5, "RT DST fall-back naive vs +00:00 must dedup into 1 physical flight!")
+        self.assertEqual(rt_ranked[0]["itinerary_id"], "rt-dup-naive")
+        self.assertEqual(rt_ranked[0]["source_verification_status"], "DUAL_VERIFIED")
 
         with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "ics.db")) as conn_s:
             conn_s.execute(

@@ -2116,11 +2116,11 @@ def _leg_flight_key(leg: dict[str, Any]) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _leg_physical_key(leg: dict[str, Any]) -> tuple[str, ...]:
+def _leg_physical_key(leg: dict[str, Any], *, prev_arr_utc: Any = None) -> tuple[str, ...]:
     """Flight-number-agnostic physical-aircraft key (dep_iata, arr_iata, UTC 5-min dep/arr buckets) for codeshare matching (e.g. FM870 == MU8640)."""
     segs = leg.get("segments") or []
     airports = load_airports()
-    leg_utcs, _ = _resolve_leg_segment_utcs(segs, airports)
+    leg_utcs, _ = _resolve_leg_segment_utcs(segs, airports, prev_arr_utc=prev_arr_utc)
     out: list[str] = []
     for s, u_pair in zip(segs, leg_utcs):
         di = str(s.get("dep_iata") or "").strip().upper()
@@ -2135,6 +2135,31 @@ def _leg_physical_key(leg: dict[str, Any]) -> tuple[str, ...]:
             al = str(s.get("arr_local") or "").strip().replace(" ", "T")[:16]
             out.append(f"{di}->{ai}|{dl}|{al}")
     return tuple(out)
+
+
+def _itinerary_leg_physical_keys(legs: list[dict[str, Any]]) -> list[tuple[str, ...]]:
+    """Compute per-leg physical-aircraft keys sequentially across all legs so cross-leg DST fall-back resolves continuously."""
+    airports = load_airports()
+    prev_arr_utc: Any = None
+    keys: list[tuple[str, ...]] = []
+    for lg in legs:
+        segs = lg.get("segments") or []
+        leg_utcs, prev_arr_utc = _resolve_leg_segment_utcs(segs, airports, prev_arr_utc=prev_arr_utc)
+        out: list[str] = []
+        for s, u_pair in zip(segs, leg_utcs):
+            di = str(s.get("dep_iata") or "").strip().upper()
+            ai = str(s.get("arr_iata") or "").strip().upper()
+            if u_pair is not None:
+                du, au = u_pair
+                d_b = round(du.timestamp() / 300)
+                a_b = round(au.timestamp() / 300)
+                out.append(f"{di}->{ai}|{d_b}|{a_b}")
+            else:
+                dl = str(s.get("dep_local") or "").strip().replace(" ", "T")[:16]
+                al = str(s.get("arr_local") or "").strip().replace(" ", "T")[:16]
+                out.append(f"{di}->{ai}|{dl}|{al}")
+        keys.append(tuple(out))
+    return keys
 
 
 def _build_cross_source_index(
@@ -2179,10 +2204,10 @@ def _build_cross_source_index(
             fset_sources.setdefault(fkey, set()).update(item_fams)
 
         phys_legs: list[tuple[str, ...]] = []
+        leg_pks = _itinerary_leg_physical_keys(legs)
         flat_i = 0
-        for lg in legs:
+        for lg, pk in zip(legs, leg_pks):
             lk = _leg_flight_key(lg)
-            pk = _leg_physical_key(lg)
             n_s = len(lg.get("segments") or [])
             if pk:
                 phys_legs.append(pk)
@@ -2239,9 +2264,9 @@ def _apply_dual_source_badge(
     f_fams = sorted(fset_sources.get(fkey) or set())
     leg_fam_lists: list[list[str]] = []
     phys_legs: list[tuple[str, ...]] = []
-    for lg in legs:
+    leg_pks = _itinerary_leg_physical_keys(legs)
+    for lg, pk in zip(legs, leg_pks):
         lk = _leg_flight_key(lg)
-        pk = _leg_physical_key(lg)
         if pk:
             phys_legs.append(pk)
         merged_f: set[str] = set()
@@ -2288,8 +2313,7 @@ def _apply_dual_source_badge(
     if leg_phys_prices:
         seg_map = assign_segments_to_tickets(legs, tickets)
         flat_i = 0
-        for lg in legs:
-            pk = _leg_physical_key(lg)
+        for lg, pk in zip(legs, leg_pks):
             n_s = len(lg.get("segments") or [])
             if pk and n_s > 0 and pk in leg_phys_prices:
                 fam_map = leg_phys_prices[pk]
@@ -2383,7 +2407,7 @@ def _group_dedup_buckets(items: list[dict[str, Any]]) -> list[list[dict[str, Any
     phys_buckets: dict[Any, list[dict[str, Any]]] = {}
     for item in items:
         legs = item.get("legs") or []
-        p_key = tuple(_leg_physical_key(lg) for lg in legs) if legs else ()
+        p_key = tuple(_itinerary_leg_physical_keys(legs)) if legs else ()
         bucket_key: Any = p_key if (p_key and all(p_key)) else ("FSET", item["flight_set_key"])
         phys_buckets.setdefault(bucket_key, []).append(item)
 

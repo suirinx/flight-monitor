@@ -54,7 +54,7 @@ def _dir_has_nested_project_marker(path: Path) -> bool:
                 return True
             dirs[:] = [
                 d for d in dirs
-                if not d.startswith(".") and not _is_link_or_junction(Path(root_s) / d)
+                if not _is_link_or_junction(Path(root_s) / d)
             ]
     except OSError:
         return True
