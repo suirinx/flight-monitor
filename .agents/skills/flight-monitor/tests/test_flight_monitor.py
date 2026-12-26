@@ -8918,14 +8918,23 @@ class TestCLISmoke(unittest.TestCase):
             _mk_png(ev_root / "run_latest" / "cap.png")
             vcs_dir = ev_root / "run_git_repo"
             (vcs_dir / ".git").mkdir(parents=True)
+            vcs_png = vcs_dir / "keep_in_git.png"
+            _mk_png(vcs_png)
+            vcs_png_bytes = vcs_png.read_bytes()
             proj_dir = ev_root / "proj_root"
             proj_dir.mkdir()
             (proj_dir / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+            nested_wrap = ev_root / "old_wrapper"
+            (nested_wrap / "sub_repo" / ".git").mkdir(parents=True)
+            nested_png = nested_wrap / "sub_repo" / "nested_keep.png"
+            _mk_png(nested_png)
+            nested_png_bytes = nested_png.read_bytes()
             os.utime(vcs_dir, (t_now - 9000, t_now - 9000))
             os.utime(proj_dir, (t_now - 8000, t_now - 8000))
+            os.utime(nested_wrap, (t_now - 7000, t_now - 7000))
 
             p1 = subprocess.run(
-                [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_root), "--keep-latest", "1"],
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "compress-evidence", str(ev_root), "--keep-latest", "1", "--in-place"],
                 capture_output=True, text=True, encoding="utf-8", check=True,
             )
             r1 = json.loads(p1.stdout)
@@ -8935,10 +8944,17 @@ class TestCLISmoke(unittest.TestCase):
             self.assertTrue((ev_root / "run_latest").is_dir())
             self.assertGreaterEqual(r1["files_scanned"], 1)
             self.assertTrue(vcs_dir.is_dir(), "Directory containing .git must NEVER be deleted!")
+            self.assertTrue(vcs_png.is_file(), "PNG inside skipped .git dir must NEVER be deleted by --in-place!")
+            self.assertEqual(vcs_png.read_bytes(), vcs_png_bytes)
+            self.assertFalse((vcs_dir / "keep_in_git.webp").exists(), "Skipped .git dir must NOT get overwritten WebP!")
             self.assertTrue(proj_dir.is_dir(), "Directory containing pyproject.toml must NEVER be deleted!")
+            self.assertTrue(nested_wrap.is_dir(), "Parent dir containing nested .git repo must NEVER be deleted!")
+            self.assertTrue(nested_png.is_file(), "PNG inside nested .git repo must NEVER be modified!")
+            self.assertEqual(nested_png.read_bytes(), nested_png_bytes)
             reasons_by_name = {Path(x["path"]).name: x["reason"] for x in r1["skipped_protected_dirs"]}
             self.assertEqual(reasons_by_name.get("run_git_repo"), "CONTAINS_PROJECT_OR_VCS_MARKER")
             self.assertEqual(reasons_by_name.get("proj_root"), "CONTAINS_PROJECT_OR_VCS_MARKER")
+            self.assertEqual(reasons_by_name.get("old_wrapper"), "CONTAINS_PROJECT_OR_VCS_MARKER")
 
         # 2. [N14] Route-scoped keep_latest for HTML & Excel (including >40-char long routes & same short label across tasks) + dead DATA.rows removed
         with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "n14.db")) as conn:
@@ -8999,6 +9015,26 @@ class TestCLISmoke(unittest.TestCase):
             self.assertTrue(x_a2["verified"])
             self.assertFalse(Path(x_a1["excel_path"]).exists())
             self.assertTrue(Path(x_b1["excel_path"]).is_file(), "Long-route Route B Excel was deleted by Route A keep_latest=1!")
+
+            # Legacy unmarked 40-char truncated Route B export must NOT be deleted by new exact-40-char Route A keep_latest=1
+            route_exact_40 = "Shanghai_PVG_to_Europe_Multi_City_Winter"
+            self.assertEqual(len(route_exact_40), 40)
+            legacy_40_html = shared / f"{route_exact_40}_Flight_Deals_20260101_0001.html"
+            legacy_40_html.write_text("<html><head><title>Flight Monitor · Shanghai_PVG_to_Europe_Multi_City_Winter_2027_Route_Beta</title></head></html>", encoding="utf-8")
+            legacy_40_xlsx = shared / f"{route_exact_40}_Flight_Deals_20260101_0001.xlsx"
+            legacy_40_xlsx.write_bytes(b"LEGACY_UNMARKED_40CHAR_XLSX")
+            os.utime(legacy_40_html, (t_old - 200, t_old - 200))
+            os.utime(legacy_40_xlsx, (t_old - 200, t_old - 200))
+            h_40_1 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label=route_exact_40, exports_dir=shared, run_id="r-long-a", lang="en")
+            h_40_2 = html_exporter.export_interactive_html(conn, task_key="tk-a", route_label=route_exact_40, exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
+            self.assertTrue(legacy_40_html.is_file(), "Ambiguous legacy 40-char HTML export was deleted!")
+            self.assertFalse(Path(h_40_1["html_path"]).exists(), "New owned 40-char HTML should still self-prune!")
+            self.assertTrue(Path(h_40_2["html_path"]).is_file())
+            x_40_1 = excel_exporter.export_and_verify_excel(conn, task_key="tk-a", route_label=route_exact_40, exports_dir=shared, run_id="r-long-a", lang="en")
+            x_40_2 = excel_exporter.export_and_verify_excel(conn, task_key="tk-a", route_label=route_exact_40, exports_dir=shared, run_id="r-long-a", keep_latest=1, lang="en")
+            self.assertTrue(legacy_40_xlsx.is_file(), "Ambiguous legacy 40-char Excel export was deleted!")
+            self.assertFalse(Path(x_40_1["excel_path"]).exists(), "New owned 40-char Excel should still self-prune!")
+            self.assertTrue(Path(x_40_2["excel_path"]).is_file())
 
         # 3. MCP lossless compact JSON (ZERO truncation / ZERO export path restrictions) + SystemExit(0) + negative Content-Length guard
         with mock.patch.object(mcp_server, "dispatch_tool_call", side_effect=SystemExit(0)):
@@ -9109,6 +9145,44 @@ class TestCLISmoke(unittest.TestCase):
         self.assertIn("DTEND:20271031T002000Z", ics_multi_dst)
         self.assertIn("DTSTART:20271031T011000Z", ics_multi_dst)
         self.assertNotIn("DTSTART:20271031T001000Z", ics_multi_dst)
+        self.assertIn("50m", ics_multi_dst)
+
+        # DST layover MCT consistency: London fall-back 15m layover (00:45Z -> 01:00Z) MUST fail 45m MCT both without and with +00:00, and ICS must show 15m (not 0m)
+        import ranking_engine
+        from fx_engine import cny_identity_rate
+        seg1_15 = {"dep_iata": "EDI", "arr_iata": "LHR", "dep_local": "2027-10-31T00:30:00", "arr_local": "2027-10-31T01:45:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1435"}
+        seg2_15_naive = {"dep_iata": "LHR", "arr_iata": "MAN", "dep_local": "2027-10-31T01:00:00", "arr_local": "2027-10-31T02:00:00", "dep_tz": "Europe/London", "arr_tz": "Europe/London", "operating_flight_no": "BA1386"}
+        seg2_15_off = {**seg2_15_naive, "dep_local": "2027-10-31T01:00:00+00:00"}
+        dst_cfg = {
+            "task_key": "dst-mct",
+            "trip_type": "ONE_WAY",
+            "price_basis": "TICKET_TOTAL",
+            "baggage": "NONE",
+            "visa_policy": "ANNOTATE_ONLY",
+            "legs": [{"leg_id": "out", "departure_windows": [{"start": "2027-10-30T00:00:00", "end": "2027-11-01T00:00:00", "tz": "Europe/London"}]}],
+        }
+        fx_cny = {"CNY": cny_identity_rate("2026-12-26T00:00:00+00:00")}
+        it_15_naive = {
+            "itinerary_id": "dst-15m-naive",
+            "purchase_structure": "SINGLE",
+            "legs": [{"segments": [seg1_15, seg2_15_naive]}],
+            "tickets": [{"seller": "BA", "seller_type": "DIRECT_AIRLINE", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "800"}],
+        }
+        it_15_off = {**it_15_naive, "itinerary_id": "dst-15m-off", "legs": [{"segments": [seg1_15, seg2_15_off]}]}
+        ev_15_naive = ranking_engine.evaluate_itinerary(it_15_naive, dst_cfg, fx_cny, require_booking_evidence=False)
+        ev_15_off = ranking_engine.evaluate_itinerary(it_15_off, dst_cfg, fx_cny, require_booking_evidence=False)
+        self.assertFalse(ev_15_naive["eligible"], "Naive London fall-back 15m layover must NOT bypass 45m MCT rule!")
+        self.assertFalse(ev_15_off["eligible"])
+        self.assertTrue(any("TRANSFER_IMPOSSIBLE" in r and "15m" in r for r in ev_15_naive["elimination_reasons"]), ev_15_naive["elimination_reasons"])
+        self.assertEqual(ev_15_naive["transit_minutes"], 150)
+        ics_15 = ics_exporter.render_itinerary_ics(
+            itinerary_id="dst-15m",
+            legs=it_15_naive["legs"],
+            tickets=it_15_naive["tickets"],
+            lang="en",
+        )
+        self.assertIn("15m", ics_15)
+        self.assertNotIn("wait 0m", ics_15)
 
         # Atomic ICS write leaves no leftover .tmp files
         with tempfile.TemporaryDirectory() as td, contextlib.closing(ledger_db.connect_db(Path(td) / "ics.db")) as conn_s:

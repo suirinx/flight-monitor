@@ -43,6 +43,24 @@ def _dir_is_project_root(path: Path) -> bool:
     return False
 
 
+def _dir_has_nested_project_marker(path: Path) -> bool:
+    """Return True if path or any non-symlink descendant directory contains a VCS/project/ledger marker."""
+    if _dir_is_project_root(path):
+        return True
+    try:
+        for root_s, dirs, files in os.walk(path, topdown=True, followlinks=False):
+            names_l = {n.lower() for n in dirs} | {n.lower() for n in files}
+            if names_l & _PROTECTED_PROJECT_MARKERS:
+                return True
+            dirs[:] = [
+                d for d in dirs
+                if not d.startswith(".") and not _is_link_or_junction(Path(root_s) / d)
+            ]
+    except OSError:
+        return True
+    return False
+
+
 def _validate_task_key(task_key: str) -> str:
     if not task_key or ".." in task_key or not _TASK_KEY_RE.fullmatch(task_key):
         raise ValueError(f"Invalid task_key (must be safe identifier without path traversal): {task_key!r}")
@@ -3129,10 +3147,12 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
 
     pruned: list[dict[str, Any]] = []
     skipped_protected_dirs: list[dict[str, str]] = []
+    protected_dir_set: set[Path] = set()
     pruned_bytes = 0
     if target.is_dir() and keep_latest is not None:
         if _dir_is_project_root(target):
             skipped_protected_dirs.append({"path": str(target), "reason": "CONTAINS_PROJECT_OR_VCS_MARKER"})
+            protected_dir_set.add(target.resolve())
         else:
             children = [p for p in target.iterdir() if not p.name.startswith(".")]
             prunable_dirs: list[Path] = []
@@ -3140,8 +3160,10 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
                 if p.is_dir():
                     if _is_link_or_junction(p):
                         skipped_protected_dirs.append({"path": str(p), "reason": "SYMLINK_OR_JUNCTION"})
-                    elif _dir_is_project_root(p):
+                        protected_dir_set.add(p)
+                    elif _dir_has_nested_project_marker(p):
                         skipped_protected_dirs.append({"path": str(p), "reason": "CONTAINS_PROJECT_OR_VCS_MARKER"})
+                        protected_dir_set.add(p.resolve())
                     else:
                         prunable_dirs.append(p)
             child_dirs = sorted(
@@ -3204,13 +3226,37 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
         )
         return 0
 
+    candidates: list[Path] = []
     if target.is_file():
         candidates = [target]
+    elif _dir_is_project_root(target):
+        if not any(x.get("path") == str(target) for x in skipped_protected_dirs):
+            skipped_protected_dirs.append({"path": str(target), "reason": "CONTAINS_PROJECT_OR_VCS_MARKER"})
     else:
-        candidates = sorted(
-            p for p in target.rglob("*")
-            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in _EVIDENCE_IMAGE_EXTS
-        )
+        for root_s, dirs, files in os.walk(target, topdown=True, followlinks=False):
+            root_p = Path(root_s)
+            kept_dirs: list[str] = []
+            for d in sorted(dirs):
+                if d.startswith("."):
+                    continue
+                sub = root_p / d
+                if _is_link_or_junction(sub):
+                    if not any(x.get("path") == str(sub) for x in skipped_protected_dirs):
+                        skipped_protected_dirs.append({"path": str(sub), "reason": "SYMLINK_OR_JUNCTION"})
+                    continue
+                if sub in protected_dir_set or sub.resolve() in protected_dir_set or _dir_is_project_root(sub):
+                    if not any(x.get("path") == str(sub) for x in skipped_protected_dirs):
+                        skipped_protected_dirs.append({"path": str(sub), "reason": "CONTAINS_PROJECT_OR_VCS_MARKER"})
+                    continue
+                kept_dirs.append(d)
+            dirs[:] = kept_dirs
+            for fn in sorted(files):
+                if fn.startswith("."):
+                    continue
+                fp = root_p / fn
+                if fp.suffix.lower() in _EVIDENCE_IMAGE_EXTS and not _is_link_or_junction(fp):
+                    candidates.append(fp)
+        candidates.sort()
 
     items: list[dict[str, Any]] = []
     files_compressed = 0

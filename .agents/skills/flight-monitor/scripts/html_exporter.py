@@ -2977,6 +2977,9 @@ initSort();render(true);
         route_prefix = f"{safe_route}_{file_tag}_"
         ts_suffix_re = re.compile(r"^\d{8}_\d{4}(?:\d{2})?(?:_\d+)?$")
         owner_meta_re = re.compile(r'<meta\s+name="fm-route-id"\s+content="([0-9a-f]+)"', re.I)
+        title_re = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+        is_legacy_trunc_boundary = len(safe_route) >= 40
+        expected_titles = {f"Flight Monitor · {route_label}", f"机票比价交互看板 · {route_label}"}
 
         def _matches_owned_html(p: Path) -> bool:
             if not p.is_file() or p.is_symlink() or not p.name.startswith(route_prefix):
@@ -2985,10 +2988,18 @@ initSort();render(true);
                 return False
             try:
                 with p.open("r", encoding="utf-8", errors="ignore") as fh:
-                    head = fh.read(1024)
+                    head = fh.read(2048)
                 m_own = owner_meta_re.search(head)
-                if m_own and m_own.group(1).lower() != route_owner_id:
+                if m_own:
+                    return m_own.group(1).lower() == route_owner_id
+                if is_legacy_trunc_boundary:
+                    # Legacy pre-N14 exports truncated long routes at 40 chars without fm-route-id; preserve ambiguous legacy files.
                     return False
+                m_title = title_re.search(head)
+                if m_title:
+                    t_val = html_mod.unescape(m_title.group(1)).strip()
+                    if t_val.startswith(("Flight Monitor · ", "机票比价交互看板 · ")) and t_val not in expected_titles:
+                        return False
             except OSError:
                 return False
             return True

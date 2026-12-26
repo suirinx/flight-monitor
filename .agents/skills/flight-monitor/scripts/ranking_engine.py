@@ -19,6 +19,7 @@ from time_gate import (
     normalize_airport_alias,
     normalize_country_code,
     parse_dt_to_utc,
+    resolve_segment_utc_times,
     validate_itinerary_windows,
 )
 
@@ -284,8 +285,7 @@ def estimate_checked_bag_addon(
                 dur_m = seg.get("duration_min")
                 if not isinstance(dur_m, (int, float)) and seg.get("dep_local") and seg.get("arr_local") and dep_tz and arr_tz:
                     try:
-                        d_u = parse_dt_to_utc(str(seg["dep_local"]), dep_tz)
-                        a_u = parse_dt_to_utc(str(seg["arr_local"]), arr_tz)
+                        d_u, a_u, _, _ = resolve_segment_utc_times(str(seg["dep_local"]), dep_tz, str(seg["arr_local"]), arr_tz)
                         dur_m = int((a_u - d_u).total_seconds() // 60)
                     except Exception:
                         dur_m = None
@@ -564,25 +564,61 @@ def flight_uid(seg: dict[str, Any]) -> str:
     return f"{fno}|{dep}-{arr}|{dep_utc}"
 
 
+def _resolve_leg_segment_utcs(
+    segs: list[dict[str, Any]],
+    airports: dict[str, Any],
+    *,
+    prev_arr_utc: Any = None,
+) -> tuple[list[tuple[Any, Any] | None], Any]:
+    """Resolve sequential (dep_utc, arr_utc) pairs for a leg using DST-aware resolve_segment_utc_times."""
+    resolved: list[tuple[Any, Any] | None] = []
+    cur_prev = prev_arr_utc
+    for seg in segs:
+        dep_i = str(seg.get("dep_iata") or "").strip().upper()
+        arr_i = str(seg.get("arr_iata") or "").strip().upper()
+        dep_tz = seg.get("dep_tz") or ((airports.get(dep_i) or {}).get("tz") if dep_i else None)
+        arr_tz = seg.get("arr_tz") or ((airports.get(arr_i) or {}).get("tz") if arr_i else None)
+        try:
+            dep_u, arr_u, _, _ = resolve_segment_utc_times(
+                str(seg["dep_local"]),
+                dep_tz,
+                str(seg["arr_local"]),
+                arr_tz,
+                prev_arr_utc=cur_prev,
+            )
+            resolved.append((dep_u, arr_u))
+            cur_prev = arr_u
+        except Exception:
+            resolved.append(None)
+    return resolved, cur_prev
+
+
 def itinerary_flight_set_key(itinerary: dict[str, Any]) -> str:
     """Unique dedup key across all segments of an itinerary (same operating flights + full UTC dep/arr)."""
     airports = load_airports()
     parts: list[str] = []
+    prev_arr_utc: Any = None
     for leg in itinerary.get("legs") or []:
-        for seg in leg.get("segments") or []:
+        segs = leg.get("segments") or []
+        leg_utcs, prev_arr_utc = _resolve_leg_segment_utcs(segs, airports, prev_arr_utc=prev_arr_utc)
+        for seg, u_pair in zip(segs, leg_utcs):
             fno = _norm_flight_no(seg)
             dep = str(seg.get("dep_iata") or "").strip().upper()
             arr = str(seg.get("arr_iata") or "").strip().upper()
-            dep_tz = seg.get("dep_tz") or ((airports.get(dep) or {}).get("tz") if dep else None)
-            arr_tz = seg.get("arr_tz") or ((airports.get(arr) or {}).get("tz") if arr else None)
-            try:
-                d_utc = parse_dt_to_utc(str(seg["dep_local"]), dep_tz).strftime("%Y-%m-%dT%H:%MZ")
-            except Exception:
-                d_utc = str(seg.get("dep_local") or "UNKNOWN")
-            try:
-                a_utc = parse_dt_to_utc(str(seg["arr_local"]), arr_tz).strftime("%Y-%m-%dT%H:%MZ")
-            except Exception:
-                a_utc = str(seg.get("arr_local") or "UNKNOWN")
+            if u_pair is not None:
+                d_utc = u_pair[0].strftime("%Y-%m-%dT%H:%MZ")
+                a_utc = u_pair[1].strftime("%Y-%m-%dT%H:%MZ")
+            else:
+                dep_tz = seg.get("dep_tz") or ((airports.get(dep) or {}).get("tz") if dep else None)
+                arr_tz = seg.get("arr_tz") or ((airports.get(arr) or {}).get("tz") if arr else None)
+                try:
+                    d_utc = parse_dt_to_utc(str(seg["dep_local"]), dep_tz).strftime("%Y-%m-%dT%H:%MZ")
+                except Exception:
+                    d_utc = str(seg.get("dep_local") or "UNKNOWN")
+                try:
+                    a_utc = parse_dt_to_utc(str(seg["arr_local"]), arr_tz).strftime("%Y-%m-%dT%H:%MZ")
+                except Exception:
+                    a_utc = str(seg.get("arr_local") or "UNKNOWN")
             parts.append(f"{fno}:{dep}@{d_utc}->{arr}@{a_utc}")
     return "||".join(parts)
 
@@ -591,25 +627,31 @@ def compute_transit_minutes(itinerary: dict[str, Any]) -> int:
     """Total flight + transit duration in minutes (excluding multi-city stopover sightseeing time)."""
     airports = load_airports()
     total = 0
+    prev_arr_utc: Any = None
     for leg in itinerary.get("legs") or []:
         segs = leg.get("segments") or []
         if not segs:
             continue
-        first = segs[0]
-        last = segs[-1]
-        dep_code = str(first.get("dep_iata") or "").strip().upper()
-        arr_code = str(last.get("arr_iata") or "").strip().upper()
-        try:
-            dep_utc = parse_dt_to_utc(
-                str(first["dep_local"]),
-                first.get("dep_tz") or ((airports.get(dep_code) or {}).get("tz") if dep_code else None),
-            )
-            arr_utc = parse_dt_to_utc(
-                str(last["arr_local"]),
-                last.get("arr_tz") or ((airports.get(arr_code) or {}).get("tz") if arr_code else None),
-            )
-        except Exception:
-            continue
+        leg_utcs, prev_arr_utc = _resolve_leg_segment_utcs(segs, airports, prev_arr_utc=prev_arr_utc)
+        if leg_utcs[0] is not None and leg_utcs[-1] is not None:
+            dep_utc = leg_utcs[0][0]
+            arr_utc = leg_utcs[-1][1]
+        else:
+            first = segs[0]
+            last = segs[-1]
+            dep_code = str(first.get("dep_iata") or "").strip().upper()
+            arr_code = str(last.get("arr_iata") or "").strip().upper()
+            try:
+                dep_utc = parse_dt_to_utc(
+                    str(first["dep_local"]),
+                    first.get("dep_tz") or ((airports.get(dep_code) or {}).get("tz") if dep_code else None),
+                )
+                arr_utc = parse_dt_to_utc(
+                    str(last["arr_local"]),
+                    last.get("arr_tz") or ((airports.get(arr_code) or {}).get("tz") if arr_code else None),
+                )
+            except Exception:
+                continue
         mins = int((arr_utc - dep_utc).total_seconds() // 60)
         if mins > 0:
             total += mins
@@ -1169,19 +1211,20 @@ def evaluate_itinerary(
     min_self_m = int((config.get("transfer_rules") or {}).get("min_self_transfer_minutes", 120))
     min_cross_m = int((config.get("transfer_rules") or {}).get("min_cross_airport_minutes", 180))
     flat_offset = 0
+    prev_arr_utc_mct: Any = None
     for l_idx, leg in enumerate(legs):
         segs = leg.get("segments") or []
+        leg_utcs_mct, prev_arr_utc_mct = _resolve_leg_segment_utcs(segs, airports, prev_arr_utc=prev_arr_utc_mct)
         for s_idx in range(len(segs) - 1):
             s1, s2 = segs[s_idx], segs[s_idx + 1]
             a1 = str(s1.get("arr_iata") or "").strip().upper()
             d2 = str(s2.get("dep_iata") or "").strip().upper()
-            arr_tz1 = s1.get("arr_tz") or _ap_tz(a1)
-            dep_tz2 = s2.get("dep_tz") or _ap_tz(d2)
-            try:
-                arr_u1 = parse_dt_to_utc(str(s1["arr_local"]), arr_tz1)
-                dep_u2 = parse_dt_to_utc(str(s2["dep_local"]), dep_tz2)
-            except Exception:
+            u1 = leg_utcs_mct[s_idx]
+            u2 = leg_utcs_mct[s_idx + 1]
+            if u1 is None or u2 is None:
                 continue
+            arr_u1 = u1[1]
+            dep_u2 = u2[0]
             gap_sec = (dep_u2 - arr_u1).total_seconds()
             if gap_sec <= 0:
                 continue  # Already caught by UTC_ORDER_VIOLATION in validate_itinerary_windows
@@ -1737,8 +1780,10 @@ def describe_itinerary_structure(
     segments_enriched: list[dict[str, Any]] = []
     leg_detail_lines: list[list[str]] = [[] for _ in range(n_legs)]
     flat_offset = 0
+    prev_arr_utc_desc: Any = None
     for l_i, leg in enumerate(legs):
         segs = leg.get("segments") or []
+        leg_utcs_desc, prev_arr_utc_desc = _resolve_leg_segment_utcs(segs, airports, prev_arr_utc=prev_arr_utc_desc)
         for s_i, seg in enumerate(segs):
             fi = flat_offset + s_i
             t_idx = seg_owner.get(fi, 0)
@@ -1752,12 +1797,10 @@ def describe_itinerary_structure(
 
             dur_m: int | None = None
             arr_u = None
-            try:
-                dep_u = parse_dt_to_utc(str(seg["dep_local"]), dep_tz)
-                arr_u = parse_dt_to_utc(str(seg["arr_local"]), arr_tz)
+            u_cur = leg_utcs_desc[s_i]
+            if u_cur is not None:
+                dep_u, arr_u = u_cur
                 dur_m = max(0, int((arr_u - dep_u).total_seconds() // 60))
-            except Exception:
-                pass
             dur_txt = format_duration_hm(dur_m)
 
             wait_m: int | None = None
@@ -1765,19 +1808,15 @@ def describe_itinerary_structure(
             if s_i < len(segs) - 1:
                 nxt = segs[s_i + 1]
                 nxt_dep_iata = str(nxt.get("dep_iata") or "").strip().upper()
-                nxt_dep_tz = nxt.get("dep_tz") or ((airports.get(nxt_dep_iata) or {}).get("tz") if nxt_dep_iata else None)
                 nxt_owner = seg_owner.get(fi + 1, t_idx)
                 is_cross = bool(arr_iata and nxt_dep_iata and arr_iata != nxt_dep_iata)
                 is_diff_ticket = nxt_owner != t_idx
                 is_self = bool(nxt.get("self_transfer") or seg.get("self_transfer_after") or is_diff_ticket)
                 if is_self or is_cross:
                     has_any_self_transfer = True
-                try:
-                    nxt_dep_u = parse_dt_to_utc(str(nxt["dep_local"]), nxt_dep_tz)
-                    if arr_u is not None:
-                        wait_m = max(0, int((nxt_dep_u - arr_u).total_seconds() // 60))
-                except Exception:
-                    pass
+                u_nxt = leg_utcs_desc[s_i + 1]
+                if arr_u is not None and u_nxt is not None:
+                    wait_m = max(0, int((u_nxt[0] - arr_u).total_seconds() // 60))
                 w_hm = format_duration_hm(wait_m) or "待核"
                 if is_cross:
                     wait_txt = f"⚠跨机场自转等待 {w_hm} ({arr_iata}→{nxt_dep_iata}·需换机场/重挂)"
@@ -2081,19 +2120,17 @@ def _leg_physical_key(leg: dict[str, Any]) -> tuple[str, ...]:
     """Flight-number-agnostic physical-aircraft key (dep_iata, arr_iata, UTC 5-min dep/arr buckets) for codeshare matching (e.g. FM870 == MU8640)."""
     segs = leg.get("segments") or []
     airports = load_airports()
+    leg_utcs, _ = _resolve_leg_segment_utcs(segs, airports)
     out: list[str] = []
-    for s in segs:
+    for s, u_pair in zip(segs, leg_utcs):
         di = str(s.get("dep_iata") or "").strip().upper()
         ai = str(s.get("arr_iata") or "").strip().upper()
-        dtz = s.get("dep_tz") or ((airports.get(di) or {}).get("tz") if di else None)
-        atz = s.get("arr_tz") or ((airports.get(ai) or {}).get("tz") if ai else None)
-        try:
-            du = parse_dt_to_utc(str(s.get("dep_local") or ""), dtz)
-            au = parse_dt_to_utc(str(s.get("arr_local") or ""), atz)
+        if u_pair is not None:
+            du, au = u_pair
             d_b = round(du.timestamp() / 300)
             a_b = round(au.timestamp() / 300)
             out.append(f"{di}->{ai}|{d_b}|{a_b}")
-        except Exception:
+        else:
             dl = str(s.get("dep_local") or "").strip().replace(" ", "T")[:16]
             al = str(s.get("arr_local") or "").strip().replace(" ", "T")[:16]
             out.append(f"{di}->{ai}|{dl}|{al}")

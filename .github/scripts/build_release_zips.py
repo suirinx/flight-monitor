@@ -181,9 +181,9 @@ FORBIDDEN_PATHS = (
 )
 
 PRIVACY_PATTERNS = (
-    ("USER_13396", re.compile(r"13396")),
-    ("HOST_PATH", re.compile(r"(/users/|\\users\\|d:\\antigravity|d:/antigravity|gemini-workspace|onedrive|835f79c2)", re.I)),
-    ("SECRET", re.compile(r"(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----)")),
+    ("HOST_USER_PATH", re.compile(r"(?:[A-Za-z]:[/\\]Users[/\\][^/\\\s\"'`]+|/Users/[^/\s\"'`]+|/home/[^/\s\"'`]+)", re.I)),
+    ("HOST_WORKSPACE_PATH", re.compile(r"(?:[A-Za-z]:[/\\](?:gemini-workspace|onedrive)\b|[/\\]onedrive[/\\]|gemini-workspace[/\\])", re.I)),
+    ("SECRET", re.compile(r"(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|tvly-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|-----BEGIN\s+[A-Z ]*PRIVATE KEY-----)")),
 )
 
 

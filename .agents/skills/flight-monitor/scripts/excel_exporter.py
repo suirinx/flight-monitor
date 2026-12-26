@@ -1609,6 +1609,21 @@ def export_and_verify_excel(
         route_prefix = f"{safe_route}_{file_tag}_"
         ts_suffix_re = re.compile(r"^\d{8}_\d{4}(?:\d{2})?(?:_\d+)?$")
         owner_kw_re = re.compile(r"fm-route-id:([0-9a-f]+)", re.I)
+        is_legacy_trunc_boundary = len(safe_route) >= 40
+        other_ledger_excel_paths: set[str] = set()
+        try:
+            for r_ov in conn.execute(
+                "SELECT latest_excel_path FROM overview WHERE latest_excel_path IS NOT NULL AND task_key != ?",
+                (task_key,),
+            ).fetchall():
+                ep = str(r_ov["latest_excel_path"] or "").strip()
+                if ep:
+                    try:
+                        other_ledger_excel_paths.add(str(Path(ep).resolve()))
+                    except OSError:
+                        other_ledger_excel_paths.add(ep)
+        except sqlite3.Error:
+            pass
 
         def _matches_owned_xlsx(p: Path) -> bool:
             if not p.is_file() or p.is_symlink() or not p.name.startswith(route_prefix):
@@ -1616,15 +1631,25 @@ def export_and_verify_excel(
             if not ts_suffix_re.fullmatch(p.stem[len(route_prefix):]):
                 return False
             try:
+                if str(p.resolve()) in other_ledger_excel_paths:
+                    return False
+            except OSError:
+                pass
+            has_owner_kw = False
+            try:
                 with zipfile.ZipFile(p, "r") as zf:
                     if "docProps/core.xml" in zf.namelist():
                         core_txt = zf.read("docProps/core.xml")[:4096].decode("utf-8", errors="ignore")
                         m_kw = owner_kw_re.search(core_txt)
-                        if m_kw and m_kw.group(1).lower() != route_owner_id:
-                            return False
+                        if m_kw:
+                            has_owner_kw = True
+                            return m_kw.group(1).lower() == route_owner_id
             except (zipfile.BadZipFile, OSError):
-                # Allow legacy/synthetic dummy .xlsx test fixtures that match the strict route+timestamp filename
+                # Allow legacy/synthetic dummy .xlsx test fixtures that match the strict short route+timestamp filename
                 pass
+            if not has_owner_kw and is_legacy_trunc_boundary:
+                # Legacy pre-N14 exports truncated long routes at 40 chars without fm-route-id; preserve ambiguous legacy files.
+                return False
             return True
 
         existing_xlsx = sorted(
