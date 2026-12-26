@@ -23,7 +23,7 @@
   - `--keep-latest N` **严格所有权校验**：仅清理带 `.flight_monitor_evidence` 标记或标准运行目录命名（如 `run_*`、`evidence_*`、`*_YYYYMMDDTHHMMSSZ`）的目录；自动跳过软链接/目录联接、含 `.git`/`pyproject.toml`/`package.json`/`config.yaml`/`ledger.sqlite` 的目录及未归属目录（输出于 `skipped_unowned_dirs`）；可用 `--owner-prefix <前缀>` 限定单任务清理范围。
 - **本地 MCP Server（`scripts/mcp_server.py` / `flight-monitor-mcp`）**：
   - 导出路径白名单：仅允许 `exports/`、`FLIGHT_MONITOR_DATA_DIR`（`monitors/`）或显式 `FLIGHT_MONITOR_ALLOWED_EXPORT_DIRS`，拒绝 `..`、逃逸软链接、`.git`/`.agents`。
-  - 响应 Token 预算保护：默认紧凑 JSON，单次返回上限 `20` 行 / `10,000` 字符（可通过 `FLIGHT_MONITOR_MCP_MAX_ROWS` / `FLIGHT_MONITOR_MCP_MAX_CHARS` 调整），超限时自动落盘完整 JSON 至 `_mcp_cache/` 并返回摘要、`truncated: true` 与 `full_result_path`。
+  - 响应 Token 预算保护：默认紧凑 JSON，单次返回上限 `100` 行 / `120,000` 字符（大区多日/开口往返重度档；可通过 `FLIGHT_MONITOR_MCP_MAX_ROWS` / `FLIGHT_MONITOR_MCP_MAX_CHARS` 调整），超限时先剥离冗余辅助数组再按比例平滑递减（~0.8x 步长，优先保住核心航班与 `browser_verification_plan`），同时自动落盘完整 JSON 至 `_mcp_cache/` 并返回 `truncated: true` 与 `full_result_path`。
 
 ## 2. 浏览器双源核价与 L3 终核防漏细则
 

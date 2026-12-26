@@ -22,8 +22,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 SERVER_INFO = {"name": "flight-monitor", "version": "1.1.0"}
 PROTOCOL_VERSION = "2025-06-18"
 MAX_RPC_CONTENT_LENGTH = 10 * 1024 * 1024  # 10 MiB safety cap on JSON-RPC Content-Length
-DEFAULT_MCP_MAX_ROWS = 20
-DEFAULT_MCP_MAX_CHARS = 10000
+DEFAULT_MCP_MAX_ROWS = 100
+DEFAULT_MCP_MAX_CHARS = 120000
 _FORBIDDEN_EXPORT_SEGMENTS = frozenset({".git", ".agents"})
 
 
@@ -117,6 +117,22 @@ def _mcp_cache_dir() -> Path:
     return cache_dir
 
 
+def _smooth_row_steps(start_rows: int, floor_rows: int = 0) -> list[int]:
+    """Generate strictly decreasing proportional row caps (~0.8x per step) down to floor_rows."""
+    steps: list[int] = []
+    cur = max(0, int(start_rows))
+    floor = max(0, min(cur, int(floor_rows)))
+    while cur > floor:
+        nxt = int(cur * 0.8)
+        if nxt >= cur:
+            nxt = cur - 1
+        if nxt < floor:
+            nxt = floor
+        steps.append(nxt)
+        cur = nxt
+    return steps
+
+
 def _cap_mcp_result(tool_name: str, result: Any) -> Any:
     """Enforce MCP response row & character token budgets (dicts AND bare lists); spill full payload to _mcp_cache when trimmed."""
     if not isinstance(result, (dict, list)):
@@ -148,9 +164,11 @@ def _cap_mcp_result(tool_name: str, result: Any) -> Any:
                 f"MCP list response capped to <= {max_rows} rows / <= {max_chars} chars; full untruncated JSON saved at full_result_path."
             ),
         }
-        while cap_items and len(json.dumps(wrapped, ensure_ascii=False, separators=(",", ":"))) > max_chars:
-            cap_items = cap_items[: max(0, len(cap_items) // 2)]
-            wrapped["items"] = cap_items
+        if len(json.dumps(wrapped, ensure_ascii=False, separators=(",", ":"))) > max_chars:
+            for row_cap in _smooth_row_steps(len(cap_items), 0):
+                wrapped["items"] = cap_items[:row_cap]
+                if len(json.dumps(wrapped, ensure_ascii=False, separators=(",", ":"))) <= max_chars:
+                    break
         return wrapped
     list_keys = (
         "itineraries",
@@ -199,8 +217,12 @@ def _cap_mcp_result(tool_name: str, result: Any) -> Any:
             if _encoded_len(trimmed) <= max_chars:
                 return trimmed
 
-    for row_cap in (10, 5, 3, 1, 0):
-        for k in ("itineraries", "calendar", "points"):
+    primary_keys = ("itineraries", "calendar", "points")
+    max_primary_len = max((len(trimmed[k]) for k in primary_keys if isinstance(trimmed.get(k), list)), default=0)
+    # Keep a protected floor of primary rows before compacting verbose browser_verification_plan
+    protected_floor = min(10, max_primary_len) if isinstance(trimmed.get("browser_verification_plan"), dict) else 0
+    for row_cap in _smooth_row_steps(max_primary_len, protected_floor):
+        for k in primary_keys:
             if isinstance(trimmed.get(k), list) and len(trimmed[k]) > row_cap:
                 trimmed[k] = trimmed[k][:row_cap]
         if _encoded_len(trimmed) <= max_chars:
@@ -215,6 +237,14 @@ def _cap_mcp_result(tool_name: str, result: Any) -> Any:
         }
         if _encoded_len(trimmed) <= max_chars:
             return trimmed
+
+    if protected_floor > 0:
+        for row_cap in _smooth_row_steps(protected_floor, 0):
+            for k in primary_keys:
+                if isinstance(trimmed.get(k), list) and len(trimmed[k]) > row_cap:
+                    trimmed[k] = trimmed[k][:row_cap]
+            if _encoded_len(trimmed) <= max_chars:
+                return trimmed
 
     for str_k in sorted((k for k, v in trimmed.items() if isinstance(v, str) and k not in ("full_result_path", "truncation_note")), key=lambda k: len(trimmed[k]), reverse=True):
         overflow = _encoded_len(trimmed) - max_chars

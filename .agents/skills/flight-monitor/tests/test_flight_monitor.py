@@ -9007,6 +9007,9 @@ class TestCLISmoke(unittest.TestCase):
             with self.assertRaises(ValueError):
                 mcp_server._read_message(io.BytesIO(b"Content-Length: 99999999\r\n\r\n{}"))
 
+            self.assertEqual(mcp_server.DEFAULT_MCP_MAX_ROWS, 100)
+            self.assertEqual(mcp_server.DEFAULT_MCP_MAX_CHARS, 120000)
+
             big_payload = {
                 "itineraries": [{"itinerary_id": f"it-{i:03d}", "note": "X" * 300} for i in range(60)],
                 "raw_search_records": [{"k": i, "v": "Y" * 200} for i in range(60)],
@@ -9022,6 +9025,43 @@ class TestCLISmoke(unittest.TestCase):
             full_p = Path(cap_obj["full_result_path"])
             self.assertTrue(full_p.is_file())
             self.assertEqual(len(json.loads(full_p.read_text(encoding="utf-8"))["itineraries"]), 60)
+
+            # Smooth proportional shrinking: 100 heavy itineraries + 12K verification plan under default 100/120000
+            # must degrade smoothly (keeping >= 50 itineraries + intact plan, never cliff-dropping to 10)
+            heavy_wide = {
+                "itineraries": [{"itinerary_id": f"eu-{i:03d}", "blob": "A" * 1450} for i in range(100)],
+                "browser_verification_plan": {
+                    "cross_verify_targets": [{"id": f"t-{i}", "url": "https://example.com/" + ("u" * 200)} for i in range(45)],
+                    "google_flights_batches": [{"batch": i} for i in range(10)],
+                },
+            }
+            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_DATA_DIR": str(outside / "mon")}, clear=False):
+                os.environ.pop("FLIGHT_MONITOR_MCP_MAX_CHARS", None)
+                os.environ.pop("FLIGHT_MONITOR_MCP_MAX_ROWS", None)
+                with mock.patch.object(mcp_server, "dispatch_tool_call", return_value=heavy_wide):
+                    resp_smooth = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "search_cheap_flights", "arguments": {}}})
+            txt_smooth = resp_smooth["result"]["content"][0]["text"]
+            self.assertLessEqual(len(txt_smooth), 120000)
+            smooth_obj = json.loads(txt_smooth)
+            self.assertTrue(smooth_obj["truncated"])
+            self.assertGreaterEqual(len(smooth_obj["itineraries"]), 50)
+            self.assertIn("cross_verify_targets", smooth_obj["browser_verification_plan"])
+
+            # Oversized browser_verification_plan gets compacted before crushing core itineraries to 0
+            huge_bvp = {
+                "itineraries": [{"itinerary_id": f"core-{i:02d}", "p": 1000 + i} for i in range(20)],
+                "browser_verification_plan": {
+                    "cross_verify_targets": [{"id": f"t-{i}", "url": "https://example.com/" + ("v" * 400)} for i in range(25)],
+                    "google_flights_batches": [{"batch": i} for i in range(8)],
+                },
+            }
+            with mock.patch.dict(os.environ, {"FLIGHT_MONITOR_DATA_DIR": str(outside / "mon"), "FLIGHT_MONITOR_MCP_MAX_CHARS": "4000", "FLIGHT_MONITOR_MCP_MAX_ROWS": "20"}), \
+                 mock.patch.object(mcp_server, "dispatch_tool_call", return_value=huge_bvp):
+                resp_bvp = mcp_server.handle_rpc_message({"jsonrpc": "2.0", "id": 14, "method": "tools/call", "params": {"name": "search_cheap_flights", "arguments": {}}})
+            bvp_obj = json.loads(resp_bvp["result"]["content"][0]["text"])
+            self.assertLessEqual(len(resp_bvp["result"]["content"][0]["text"]), 4000)
+            self.assertEqual(len(bvp_obj["itineraries"]), 10)
+            self.assertIn("summary", bvp_obj["browser_verification_plan"])
 
         # 4. search_engine._curl_fallback non-zero exit + HTTP 000 raises retryable transport error + byte cap
         fake_to = subprocess.CompletedProcess(["curl.exe"], 28, stdout=b"\n__FM_STATUS__:000", stderr=b"Operation timed out")
