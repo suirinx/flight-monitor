@@ -46,19 +46,29 @@ _OOPS_PATTERNS = (
 
 _CAPTCHA_PATTERNS = (
     "verify you are human",
+    "verify that you are human",
+    "please verify that you",
+    "are you a robot",
+    "complete the captcha",
     "unusual traffic from your computer",
     "our systems have detected unusual traffic",
     "whaleguard",
     "slide to verify",
     "please complete the security check",
     "captcha",
+    "recaptcha",
+    "hcaptcha",
     "turnstile",
+    "cf-turnstile",
     "perimeterx",
-    "access denied",
+    "datadome",
+    "captcha-delivery",
+    "cloudflare",
     "reference #18.",
     "请完成安全验证",
     "人机验证",
     "滑块验证",
+    "安全验证",
 )
 
 _LOGIN_WALL_PATTERNS = (
@@ -406,32 +416,44 @@ def launch_isolated_chrome(
     return {"ok": False, "error": f"Chrome launched (pid={proc.pid}) but CDP {cdp_url} did not respond within {wait_seconds}s (process terminated)"}
 
 
-def detect_page_status(title: str, body_text: str, url: str = "") -> tuple[str, str]:
-    """Classify a rendered page into OK / OOPS_ERROR / BLOCKED_BY_CAPTCHA / LOGIN_WALL / EMPTY_PAGE."""
+_RESTRICTED_FARE_RE = re.compile(
+    r"(?<![0-9])55\+(?![0-9])|\b(?:senior(?:\s+group)?|elderly|student|youth|member[\s-]*only|staff\s+fare|military)\b|"
+    r"55\s*岁|老年团|长者票|学生票|学生特惠|青年票|会员专享|内部价",
+    re.IGNORECASE,
+)
+
+
+def detect_page_status(
+    title: str,
+    body_text: str,
+    url: str = "",
+    *,
+    error_text: str = "",
+    has_captcha_dom: bool = False,
+) -> tuple[str, str]:
+    """Classify a rendered page into OK / OOPS_ERROR / BLOCKED_BY_CAPTCHA / LOGIN_WALL / BLOCKED_BY_ACCESS_DENIED / NAV_ERROR / EMPTY_PAGE."""
     hay = f"{title}\n{body_text}".lower()
-    if any(p in hay for p in _CAPTCHA_PATTERNS):
+    url_l = str(url or "").lower()
+    if has_captcha_dom or any(tok in url_l for tok in ("/sorry/", "captcha-delivery", "datadome", "cf-chl", "challenge-platform")):
+        return "BLOCKED_BY_CAPTCHA", "Anti-bot CAPTCHA/WAF DOM or challenge URL detected (strict halt; zero bypass)."
+    if any(p in hay for p in _CAPTCHA_PATTERNS) or ("access denied" in hay and ("reference #" in hay or "akamai" in hay or "edgesuite" in hay)):
         return "BLOCKED_BY_CAPTCHA", "Anti-bot CAPTCHA/WAF challenge detected (strict halt; zero bypass)."
-    if any(p in hay for p in _LOGIN_WALL_PATTERNS) and len(body_text.strip()) < 1500:
+    if any(p in hay for p in _LOGIN_WALL_PATTERNS) and len(body_text.strip()) < 3000:
         return "LOGIN_WALL", "Login wall detected (strict halt; zero credential entry)."
+    if re.search(r"\b(?:403\s*forbidden|http\s*(?:error\s*)?403|401\s*unauthorized|404\s*not\s*found)\b", hay) or (
+        len(body_text.strip()) < 400 and re.search(r"\b(?:forbidden|access\s+denied)\b", hay)
+    ):
+        return "BLOCKED_BY_ACCESS_DENIED", "HTTP access denied / 403 / 404 page detected (non-transient; no retry)."
     if any(p in hay for p in _OOPS_PATTERNS):
         return "OOPS_ERROR", "Google Flights returned 'Oops, something went wrong' (retry with currency-free fallback URL)."
+    if error_text:
+        return "NAV_ERROR", f"Navigation error: {error_text}"
     if len(body_text.strip()) < 80:
         return "EMPTY_PAGE", "Page body too short / still loading."
     return "OK", ""
 
 
 _SUPPORTED_CCY = {"JPY", "CNY", "USD", "EUR", "GBP", "HKD", "SGD", "AUD", "CAD"}
-_MIN_FARE_BY_CCY = {
-    "JPY": 5000.0,
-    "CNY": 200.0,
-    "HKD": 200.0,
-    "USD": 30.0,
-    "EUR": 30.0,
-    "GBP": 25.0,
-    "SGD": 40.0,
-    "AUD": 45.0,
-    "CAD": 40.0,
-}
 _MAX_FARE_BY_CCY = {
     "JPY": 2000000.0,
 }
@@ -513,9 +535,9 @@ def extract_fare_hints_from_text(
                 ccy = "CNY"
         else:
             ccy = sym_map.get(raw_sym, raw_code) or detected_ccy or "USD"
-        min_v = _MIN_FARE_BY_CCY.get(ccy, 50.0)
+        min_hint_v = 1500.0 if ccy == "JPY" else 5.0
         max_v = _MAX_FARE_BY_CCY.get(ccy, 200000.0)
-        if val < min_v or val > max_v:
+        if val < min_hint_v or val > max_v:
             continue
         key = (ccy, val)
         if key in seen:
@@ -642,14 +664,14 @@ def parse_google_flights_cards(
         }
         for ln in reversed(lines):
             m_p = re.search(
-                r"(JP¥|CN¥|US\$|CA\$|AU\$|HK\$|S\$|€|£|¥|￥|\$|CNY|JPY|EUR|USD|GBP|HKD|SGD|AUD|CAD)\s*([0-9][0-9,]{1,7}(?:\.[0-9]{1,2})?)",
+                r"(JP¥|CN¥|HK\$|US\$|CA\$|AU\$|S\$|€|£|¥|￥|\$|CNY|JPY|EUR|USD|GBP|HKD|SGD|AUD|CAD)\s*([0-9][0-9,]{0,7}(?:\.[0-9]{1,2})?)",
                 ln,
             )
             if m_p:
                 sym = m_p.group(1).upper()
                 val = float(m_p.group(2).replace(",", ""))
                 ccy = sym_ccy.get(sym) or (page_currency or "").strip().upper() or ("JPY" if val >= 15000.0 else "CNY")
-                if _MIN_FARE_BY_CCY.get(ccy, 30.0) <= val <= _MAX_FARE_BY_CCY.get(ccy, 200000.0):
+                if 0.0 < val <= _MAX_FARE_BY_CCY.get(ccy, 200000.0):
                     price_val = val
                     break
         if price_val is None or not ccy:
@@ -657,7 +679,10 @@ def parse_google_flights_cards(
 
         stops = 0
         via_codes: list[str] = []
-        is_self = any("self transfer" in ln.lower() or "自转" in ln for ln in lines)
+        is_self = any(
+            re.search(r"self[\s-]*transfer|separate\s+tickets?|自转|单独出票|分开出票|非联程", ln, re.IGNORECASE)
+            for ln in lines
+        )
         for idx_l, ln in enumerate(lines):
             if re.match(r"^(?:nonstop|直飞)$", ln, re.IGNORECASE):
                 stops = 0
@@ -704,18 +729,20 @@ def parse_trip_com_cards(
     dep_date: str,
     *,
     expected_dep_iata: str = "",
+    allowed_dep_iatas: set[str] | None = None,
     allowed_arr_iatas: set[str] | None = None,
     page_currency: str = "CNY",
 ) -> list[dict[str, Any]]:
-    """Parse structured Trip.com `.f-info-head` cards, filtering Student/Youth fares, pinned cross-airports, and terminal suffixes."""
+    """Parse structured Trip.com `.f-info-head` cards, filtering Student/Youth/Senior fares, pinned cross-airports, and terminal suffixes."""
     out: list[dict[str, Any]] = []
     exp_dep = expected_dep_iata.strip().upper() if len(expected_dep_iata.strip()) == 3 else ""
+    allow_dep = {a.strip().upper() for a in (allowed_dep_iatas or set()) if a and len(a.strip()) == 3}
     allow_arr = {a.strip().upper() for a in (allowed_arr_iatas or set()) if a and len(a.strip()) == 3}
     default_ccy = (page_currency or "CNY").strip().upper() or "CNY"
 
     for raw in raw_cards or []:
         txt = _norm_ws(raw)
-        if _STUDENT_RESTRICTED_RE.search(txt):
+        if _STUDENT_RESTRICTED_RE.search(txt) or _RESTRICTED_FARE_RE.search(txt):
             continue
         lines = [_norm_ws(x) for x in (raw or "").splitlines() if _norm_ws(x)]
         if len(lines) < 5:
@@ -743,32 +770,51 @@ def parse_trip_com_cards(
                 m_a1 = _TERMINAL_IATA_RE.match(cand_ln)
                 if m_a1:
                     arr_iata = m_a1.group(1).upper()
-        if not dep_iata or not arr_iata or (exp_dep and dep_iata != exp_dep) or (allow_arr and arr_iata not in allow_arr):
+        if (
+            not dep_iata
+            or not arr_iata
+            or (exp_dep and dep_iata != exp_dep)
+            or (allow_dep and dep_iata not in allow_dep)
+            or (allow_arr and arr_iata not in allow_arr)
+        ):
             continue
 
         prices: list[tuple[str, float]] = []
         for ln in lines[i2:]:
-            m_p = re.search(r"\b(CNY|USD|EUR|JPY|GBP|HKD|SGD|AUD|CAD)\s*([0-9][0-9,]{1,7}(?:\.[0-9]{1,2})?)", ln)
+            m_p = re.search(r"\b(CNY|USD|EUR|JPY|GBP|HKD|SGD|AUD|CAD)\s*([0-9][0-9,]{0,7}(?:\.[0-9]{1,2})?)", ln)
             if m_p:
-                prices.append((m_p.group(1).upper(), float(m_p.group(2).replace(",", ""))))
+                val_p = float(m_p.group(2).replace(",", ""))
+                if val_p > 0.0:
+                    prices.append((m_p.group(1).upper(), val_p))
             else:
-                m_y = re.search(r"(JP¥|CN¥|US\$|€|£|¥|￥|\$)\s*([0-9][0-9,]{1,7}(?:\.[0-9]{1,2})?)", ln)
+                m_y = re.search(r"(JP¥|CN¥|HK\$|US\$|CA\$|AU\$|S\$|€|£|¥|￥|\$)\s*([0-9][0-9,]{0,7}(?:\.[0-9]{1,2})?)", ln)
                 if m_y:
                     sym, val = m_y.group(1), float(m_y.group(2).replace(",", ""))
-                    c_map = {"JP¥": "JPY", "CN¥": "CNY", "US$": "USD", "$": "USD", "€": "EUR", "£": "GBP"}
-                    prices.append((c_map.get(sym, default_ccy), val))
+                    if val > 0.0:
+                        c_map = {
+                            "JP¥": "JPY", "CN¥": "CNY", "HK$": "HKD", "US$": "USD",
+                            "CA$": "CAD", "AU$": "AUD", "S$": "SGD", "$": "USD", "€": "EUR", "£": "GBP",
+                        }
+                        prices.append((c_map.get(sym, default_ccy), val))
         if not prices:
             continue
         ccy, price_val = prices[0]
-        if price_val < _MIN_FARE_BY_CCY.get(ccy, 30.0):
+        if price_val <= 0.0 or price_val > _MAX_FARE_BY_CCY.get(ccy, 200000.0):
             continue
 
-        top_blob = " | ".join(lines[:i1])
-        has_checked_bag = bool(
-            re.search(r"\bIncluded\b|Checked baggage included|免费托运|含托运", top_blob, re.IGNORECASE)
-            and not re.search(r"Carry-on baggage included|仅手提|无免费托运", top_blob, re.IGNORECASE)
-        )
-        bag_note = "Checked baggage included (Trip.com card badge)" if has_checked_bag else "Carry-on only / verify checked bag fee (Trip.com Standard Adult)"
+        from ranking_engine import ticket_has_checked_baggage
+
+        bag_lines = [
+            ln for ln in lines
+            if re.search(r"bag(?:gage)?|checked|hold|carry[\s-]*on|cabin\s*bag|托运|行李|手提", ln, re.IGNORECASE)
+        ]
+        bag_blob = " | ".join(bag_lines)
+        if bag_blob:
+            has_checked_bag: bool | None = bool(ticket_has_checked_baggage({"baggage_summary": bag_blob}))
+            bag_note = bag_blob[:180]
+        else:
+            has_checked_bag = None
+            bag_note = "Verify checked baggage on Trip.com (no baggage badge on card)"
         airline_lines = [ln for ln in lines[:i1] if not re.search(r"cheapest|lowest|included|co2e|operated by|self-transfer|carry-on|低价|含托运", ln, re.IGNORECASE)]
         airline_txt = airline_lines[0] if airline_lines else "Airline"
 
@@ -796,7 +842,7 @@ def parse_trip_com_cards(
 
 
 def _prepare_trip_com_cheapest_view(ws: CDPWebSocket, *, settle_seconds: float = 2.0) -> dict[str, Any]:
-    """Uncheck pre-selected Nonstop/Checked-baggage filters, click Cheapest `.sort-type`, and read `.f-info-head` cards."""
+    """Uncheck pre-selected Nonstop/Checked-baggage filters, verify reset, click Cheapest `.sort-type`, and read `.f-info-head` cards."""
     try:
         ws.call(
             "Runtime.evaluate",
@@ -822,8 +868,8 @@ def _prepare_trip_com_cheapest_view(ws: CDPWebSocket, *, settle_seconds: float =
             },
             timeout=10.0,
         )
-    except Exception:
-        return {"heads": [], "sort_tabs": []}
+    except Exception as exc:
+        return {"heads": [], "sort_tabs": [], "reset_confirmed": False, "remaining_active_filters": [], "error": str(exc)}
     if settle_seconds > 0:
         time.sleep(settle_seconds)
     try:
@@ -831,10 +877,22 @@ def _prepare_trip_com_cheapest_view(ws: CDPWebSocket, *, settle_seconds: float =
             "Runtime.evaluate",
             {
                 "expression": """(() => {
+                    const remaining = [];
+                    const selectedBoxes = Array.from(document.querySelectorAll('.fi-icon_checkbox_selected, input[type="checkbox"]:checked, [role="checkbox"][aria-checked="true"]'));
+                    for (const box of selectedBoxes) {
+                        const row = box.closest('label, li, div') || box.parentElement;
+                        const t = row ? (row.innerText || '').trim() : '';
+                        if (/nonstop|direct|checked baggage|直飞|仅直飞|托运|含托运/i.test(t) && t.length < 90) remaining.push(t);
+                    }
                     const heads = Array.from(document.querySelectorAll('.f-info-head')).map(e => (e.innerText || '').trim()).filter(t => t.length > 25 && t.length < 520);
-                    const sortTabs = Array.from(document.querySelectorAll('.sort-type')).map(e => (e.innerText || '').trim());
+                    const sortEls = Array.from(document.querySelectorAll('.sort-type'));
+                    const sortTabs = sortEls.map(e => (e.innerText || '').trim());
+                    const cheapEl = sortEls.find(e => /cheapest|lowest|低价|价格最低/i.test(e.innerText || ''));
+                    const cheapestActive = Boolean(cheapEl && (/active|selected|on|cur/i.test(cheapEl.className || '') || cheapEl.getAttribute('aria-selected') === 'true' || cheapEl.getAttribute('aria-pressed') === 'true'));
+                    const hasCaptchaDom = Boolean(document.querySelector('iframe[src*="turnstile"], iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="datadome"], iframe[src*="captcha-delivery"], .cf-turnstile, .g-recaptcha, [id*="captcha" i], [class*="captcha" i]'));
+                    const bodyText = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 4000) : '';
                     window.scrollTo(0, 0);
-                    return JSON.stringify({heads, sortTabs});
+                    return JSON.stringify({heads, sortTabs, cheapestActive, hasCaptchaDom, remaining, bodyText});
                 })()""",
                 "returnByValue": True,
             },
@@ -843,18 +901,30 @@ def _prepare_trip_com_cheapest_view(ws: CDPWebSocket, *, settle_seconds: float =
         raw_val = (ev_tr.get("result") or {}).get("value")
         if isinstance(raw_val, str) and raw_val.strip():
             obj = json.loads(raw_val)
-            return {"heads": list(obj.get("heads") or []), "sort_tabs": list(obj.get("sortTabs") or [])}
-    except Exception:
-        pass
-    return {"heads": [], "sort_tabs": []}
+            rem = list(obj.get("remaining") or [])
+            stabs = list(obj.get("sortTabs") or [])
+            has_cheap_tab = any(re.search(r"cheapest|lowest|低价|价格最低", str(t), re.IGNORECASE) for t in stabs)
+            cheap_act = obj.get("cheapestActive")
+            return {
+                "heads": list(obj.get("heads") or []),
+                "sort_tabs": stabs,
+                "cheapest_active": cheap_act,
+                "has_captcha_dom": bool(obj.get("hasCaptchaDom")),
+                "reset_confirmed": (len(rem) == 0) and has_cheap_tab and (cheap_act is not False),
+                "remaining_active_filters": rem,
+                "body_text": str(obj.get("bodyText") or ""),
+            }
+    except Exception as exc:
+        return {"heads": [], "sort_tabs": [], "reset_confirmed": False, "remaining_active_filters": [], "body_text": "", "error": str(exc)}
+    return {"heads": [], "sort_tabs": [], "reset_confirmed": False, "remaining_active_filters": [], "body_text": ""}
 
 
 def index_base_itineraries(base_itineraries: list[dict[str, Any]] | None, airports: dict[str, Any] | None = None) -> dict[str, Any]:
     from time_gate import load_airports, parse_dt_to_utc
 
     ap_db = airports if airports is not None else load_airports()
-    by_exact: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = {}
-    by_utc_5m: dict[tuple[str, str, int, int], list[dict[str, Any]]] = {}
+    by_exact: dict[tuple[str, str, str, str, str, str], list[dict[str, Any]]] = {}
+    by_utc_5m: dict[tuple[str, str, int, int], list[tuple[float, float, dict[str, Any]]]] = {}
     by_url: dict[str, dict[str, Any]] = {}
     for it in base_itineraries or []:
         if not isinstance(it, dict):
@@ -867,14 +937,14 @@ def index_base_itineraries(base_itineraries: list[dict[str, Any]] | None, airpor
         d_loc = str(segs[0].get("dep_local") or "").strip()
         a_loc = str(segs[-1].get("arr_local") or "").strip()
         if d_iata and a_iata and len(d_loc) >= 16 and len(a_loc) >= 16:
-            by_exact.setdefault((d_iata, a_iata, d_loc[:10], d_loc[11:16], a_loc[11:16]), []).append(it)
+            by_exact.setdefault((d_iata, a_iata, d_loc[:10], d_loc[11:16], a_loc[:10], a_loc[11:16]), []).append(it)
             try:
                 d_tz = segs[0].get("dep_tz") or (ap_db.get(d_iata) or {}).get("tz")
                 a_tz = segs[-1].get("arr_tz") or (ap_db.get(a_iata) or {}).get("tz")
                 if d_tz and a_tz:
-                    du = int(parse_dt_to_utc(d_loc, d_tz).timestamp() // 300)
-                    au = int(parse_dt_to_utc(a_loc, a_tz).timestamp() // 300)
-                    by_utc_5m.setdefault((d_iata, a_iata, du, au), []).append(it)
+                    du_s = parse_dt_to_utc(d_loc, d_tz).timestamp()
+                    au_s = parse_dt_to_utc(a_loc, a_tz).timestamp()
+                    by_utc_5m.setdefault((d_iata, a_iata, int(du_s // 300), int(au_s // 300)), []).append((du_s, au_s, it))
             except Exception:
                 pass
         tks = it.get("tickets") or []
@@ -884,10 +954,48 @@ def index_base_itineraries(base_itineraries: list[dict[str, Any]] | None, airpor
 
 
 def match_card_to_base(card: dict[str, Any], base_index: dict[str, Any], airports: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Match a parsed browser card to a UNIQUE compatible base itinerary (dep/arr dates, <=300s UTC, stops, carrier, via_iatas)."""
+
+    def _card_compatible(it_c: dict[str, Any]) -> bool:
+        lgs_c = it_c.get("legs") or []
+        leg0_segs = (lgs_c[0].get("segments") or []) if lgs_c and isinstance(lgs_c[0], dict) else []
+        if not leg0_segs:
+            return False
+        c_ret = str(card.get("ret_date") or "").strip()
+        if c_ret and len(lgs_c) < 2:
+            return False
+        if not c_ret and len(lgs_c) >= 2:
+            return False
+        c_stops = card.get("stops")
+        if c_stops is not None and max(0, len(leg0_segs) - 1) != int(c_stops):
+            return False
+        c_car = str(card.get("carrier_code") or "").strip().upper()
+        if c_car and c_car != "XX":
+            it_cars: set[str] = set()
+            for s in leg0_segs:
+                al = re.sub(r"[^A-Z0-9]", "", str(s.get("airline") or "").upper())[:2]
+                fn = re.sub(r"[^A-Z0-9]", "", str(s.get("operating_flight_no") or s.get("flight_no") or "").upper())[:2]
+                if al:
+                    it_cars.add(al)
+                if fn:
+                    it_cars.add(fn)
+            if it_cars and c_car not in it_cars:
+                return False
+        c_vias = [str(v).strip().upper() for v in (card.get("via_iatas") or []) if len(str(v).strip()) == 3]
+        if c_vias and len(leg0_segs) >= 2:
+            it_vias = [str(s.get("arr_iata") or "").strip().upper() for s in leg0_segs[:-1]]
+            if not all(v in it_vias for v in c_vias):
+                return False
+        return True
+
     by_exact = base_index.get("by_exact") or {}
-    ek = (card["dep_iata"], card["arr_iata"], card["dep_date"], card["dep_hm"], card["arr_hm"])
-    if ek in by_exact and by_exact[ek]:
-        return by_exact[ek][0]
+    ek = (card["dep_iata"], card["arr_iata"], card["dep_date"], card["dep_hm"], card["arr_date"], card["arr_hm"])
+    if ek in by_exact:
+        exact_compat = [it_e for it_e in by_exact[ek] if _card_compatible(it_e)]
+        if len(exact_compat) == 1:
+            return exact_compat[0]
+        if len(exact_compat) > 1:
+            return None
     by_utc_5m = base_index.get("by_utc_5m") or {}
     if not by_utc_5m:
         return None
@@ -898,15 +1006,23 @@ def match_card_to_base(card: dict[str, Any], base_index: dict[str, Any], airport
     if not d_tz or not a_tz:
         return None
     try:
-        du = int(parse_dt_to_utc(f"{card['dep_date']}T{card['dep_hm']}:00", d_tz).timestamp() // 300)
-        au = int(parse_dt_to_utc(f"{card['arr_date']}T{card['arr_hm']}:00", a_tz).timestamp() // 300)
+        du_s = parse_dt_to_utc(f"{card['dep_date']}T{card['dep_hm']}:00", d_tz).timestamp()
+        au_s = parse_dt_to_utc(f"{card['arr_date']}T{card['arr_hm']}:00", a_tz).timestamp()
+        du_b, au_b = int(du_s // 300), int(au_s // 300)
     except Exception:
         return None
+    hits: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
     for d_off in (0, -1, 1):
         for a_off in (0, -1, 1):
-            cands = by_utc_5m.get((card["dep_iata"], card["arr_iata"], du + d_off, au + a_off))
-            if cands:
-                return cands[0]
+            for cand_du, cand_au, it_c in by_utc_5m.get((card["dep_iata"], card["arr_iata"], du_b + d_off, au_b + a_off)) or []:
+                if id(it_c) in seen_ids:
+                    continue
+                if abs(du_s - cand_du) <= 300.0 and abs(au_s - cand_au) <= 300.0 and _card_compatible(it_c):
+                    seen_ids.add(id(it_c))
+                    hits.append(it_c)
+    if len(hits) == 1:
+        return hits[0]
     return None
 
 
@@ -954,7 +1070,7 @@ def _infer_via_hubs_for_stops(dep_iata: str, arr_iata: str, stops: int, airline_
 
 
 def build_browser_discovered_segments(card: dict[str, Any], airports: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    """Build chronological physical segments for a browser-unique card, never collapsing `stops >= 1` into fake 0-stop."""
+    """Build chronological segments ONLY when real airports are explicitly observed (NEVER fabricates hubs when via_iatas is missing!)."""
     from time_gate import load_airports, parse_dt_to_utc
 
     ap_db = airports if airports is not None else load_airports()
@@ -969,12 +1085,9 @@ def build_browser_discovered_segments(card: dict[str, Any], airports: dict[str, 
     cc_code = str(card.get("carrier_code") or "XX").upper()
     eff_vias = [str(v).upper() for v in (card.get("via_iatas") or []) if str(v).upper() not in (dep_iata, arr_iata) and str(v).upper() in ap_db]
     if stops >= 1 and len(eff_vias) < stops:
-        for iv in _infer_via_hubs_for_stops(dep_iata, arr_iata, stops, str(card.get("airline") or ""), ap_db):
-            if iv not in eff_vias:
-                eff_vias.append(iv)
-            if len(eff_vias) >= stops:
-                break
-    if stops == 0 or not eff_vias:
+        # Honest zero-fabrication rule (R2-P0-13): never invent IST/DOH/FRA hubs when card lacks observed transfer airports!
+        return []
+    if stops == 0:
         return [{
             "dep_iata": dep_iata, "arr_iata": arr_iata, "dep_local": dep_loc, "arr_local": arr_loc,
             "dep_tz": dep_tz, "arr_tz": arr_tz, "airline": cc_code,
@@ -1007,25 +1120,142 @@ def build_browser_discovered_segments(card: dict[str, Any], airports: dict[str, 
     return segs_out
 
 
-def inspect_l3_checkout_text(text: str, *, base_price_cny: float = 0.0) -> dict[str, Any]:
+def inspect_l3_checkout_text(
+    text: str,
+    *,
+    base_price_cny: float = 0.0,
+    page_currency: str = "",
+) -> dict[str, Any]:
+    """Parse L3 checkout text binding strictly to flight checkout/fare-summary context, explicit currency, standard adult & tax-inclusive total."""
     txt = text or ""
     hidden_city = bool(re.search(r"hidden[\s\-]*city|throwaway\s*ticket|finishes\s+in\s+[^,.\n]+.*?(?:layover|get\s+off)|甩尾|弃程", txt, re.IGNORECASE | re.DOTALL))
     m_hd = re.search(r"finishes\s+in\s+([^,.\n]+)", txt, re.IGNORECASE)
     hidden_dest = m_hd.group(1).strip()[:40] if m_hd else ""
     no_bag_strict = bool(re.search(r"can[’']t\s+bring\s+checked\s+or\s+cabin\s+baggage|no\s+checked\s+or\s+cabin\s+bag", txt, re.IGNORECASE))
     self_tx = bool(re.search(r"self[- ]transfer|collect\s+and\s+re-check|重新值机|重新托运", txt, re.IGNORECASE))
-    l3_price: float | None = None
-    m_lock = re.search(r"locked\s+price\s+of\s*(?:CNY|CN¥|[¥￥])\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)", txt, re.IGNORECASE)
+
+    sym_to_ccy = {
+        "JP¥": "JPY", "JPY": "JPY", "CN¥": "CNY", "CNY": "CNY", "RMB": "CNY",
+        "HK$": "HKD", "HKD": "HKD", "US$": "USD", "USD": "USD", "$": "USD",
+        "CA$": "CAD", "CAD": "CAD", "AU$": "AUD", "AUD": "AUD", "S$": "SGD", "SGD": "SGD",
+        "€": "EUR", "EUR": "EUR", "£": "GBP", "GBP": "GBP",
+    }
+    inferred_yen_ccy = detect_page_currency(txt, explicit_hint=page_currency) or "CNY"
+    price_re = re.compile(
+        r"(JP¥|CN¥|HK\$|US\$|CA\$|AU\$|S\$|€|£|¥|￥|\$|\b(?:CNY|RMB|USD|EUR|GBP|JPY|HKD|SGD|AUD|CAD)\b)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
+        re.IGNORECASE,
+    )
+    grand_total_re = re.compile(
+        r"\b(?:locked\s+price|total\s+(?:price|due|amount|fare|to\s+pay)|grand\s+total|final\s+(?:price|total)|amount\s+due|pay\s+now|incl\.?\s*tax|including\s+tax|taxes\s+included|flight\s+total)\b|"
+        r"应付总价|含税总价|机票总价|订单总价|实付金额|总价|总计|合计",
+        re.IGNORECASE,
+    )
+    adult_base_re = re.compile(
+        r"\b(?:standard\s+adult|adult\s+economy|adult\s+fare|base\s+fare)\b|成人标准|标准经济舱|成人票价",
+        re.IGNORECASE,
+    )
+    non_flight_promo_re = re.compile(
+        r"\b(?:hotel\s+deals?|car\s+rental|airport\s+transfer|lounge\s+pass|travel\s+insurance|recommended\s+stays?)\b|酒店特惠|租车优惠|贵宾厅",
+        re.IGNORECASE,
+    )
+
+    def _extract_prices_with_ccy(line_s: str) -> list[tuple[str, float]]:
+        found: list[tuple[str, float]] = []
+        for m in price_re.finditer(line_s):
+            raw_sym = m.group(1)
+            raw_u = raw_sym.upper()
+            try:
+                val = float(m.group(2).replace(",", ""))
+            except Exception:
+                continue
+            if val <= 0.0:
+                continue
+            if raw_sym in ("¥", "￥"):
+                ccy = inferred_yen_ccy if inferred_yen_ccy in ("JPY", "CNY") else "CNY"
+            else:
+                ccy = sym_to_ccy.get(raw_sym) or sym_to_ccy.get(raw_u) or ""
+            if ccy and val <= _MAX_FARE_BY_CCY.get(ccy, 200000.0):
+                found.append((ccy, val))
+        return found
+
+    restricted_excluded = False
+    pending_restricted = False
+    clean_lines: list[str] = []
+    grand_total_prices: list[tuple[str, float]] = []
+    adult_base_prices: list[tuple[str, float]] = []
+    for raw_ln in re.split(r"[\r\n|;；]+", txt):
+        ln = raw_ln.strip()
+        if not ln:
+            pending_restricted = False
+            continue
+        ln_prices = _extract_prices_with_ccy(ln)
+        if _RESTRICTED_FARE_RE.search(ln) or _STUDENT_RESTRICTED_RE.search(ln):
+            if ln_prices:
+                restricted_excluded = True
+                pending_restricted = False
+            else:
+                # Multiline restricted heading (e.g. "Senior fare\nCN¥1,999") taints the immediate next price-only line
+                pending_restricted = True
+            continue
+        if pending_restricted:
+            if ln_prices and not grand_total_re.search(ln) and not adult_base_re.search(ln):
+                restricted_excluded = True
+                pending_restricted = False
+                continue
+            pending_restricted = False
+        if non_flight_promo_re.search(ln) and not grand_total_re.search(ln) and not adult_base_re.search(ln):
+            continue
+        clean_lines.append(ln)
+        if ln_prices:
+            if grand_total_re.search(ln):
+                grand_total_prices.extend(ln_prices)
+            elif adult_base_re.search(ln):
+                adult_base_prices.extend(ln_prices)
+    clean_txt = "\n".join(clean_lines)
+
+    l3_ccy: str | None = None
+    l3_val: float | None = None
+    m_lock = re.search(
+        r"locked\s+price\s+of\s*(JP¥|CN¥|HK\$|US\$|CA\$|AU\$|S\$|€|£|¥|￥|\$|\b(?:CNY|RMB|USD|EUR|GBP|JPY|HKD|SGD|AUD|CAD)\b)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)",
+        clean_txt,
+        re.IGNORECASE,
+    )
     if m_lock:
-        l3_price = float(m_lock.group(1).replace(",", ""))
-    else:
-        cands_p = [float(x.replace(",", "")) for x in re.findall(r"(?:CNY|CN¥|[¥￥])\s*([0-9][0-9,]{2,6}(?:\.[0-9]{1,2})?)", txt)]
-        near = [p for p in cands_p if 200 <= p <= 80000 and (base_price_cny <= 0 or abs(p - base_price_cny) / base_price_cny <= 0.45)]
-        if near:
-            l3_price = min(near, key=lambda p: abs(p - base_price_cny)) if base_price_cny > 0 else min(near)
+        raw_s = m_lock.group(1)
+        l3_ccy = (inferred_yen_ccy if inferred_yen_ccy in ("JPY", "CNY") else "CNY") if raw_s in ("¥", "￥") else (sym_to_ccy.get(raw_s) or sym_to_ccy.get(raw_s.upper()) or "CNY")
+        l3_val = float(m_lock.group(2).replace(",", ""))
+    elif grand_total_prices:
+        # Tax-inclusive grand total strictly takes priority over base adult fare (never pick cheaper base fare over tax-inclusive total!)
+        cny_gt = [p for p in grand_total_prices if p[0] == "CNY"]
+        pool_gt = cny_gt if cny_gt else grand_total_prices
+        l3_ccy, l3_val = max(pool_gt, key=lambda kv: kv[1])
+    elif adult_base_prices:
+        cny_ab = [p for p in adult_base_prices if p[0] == "CNY"]
+        pool_ab = cny_ab if cny_ab else adult_base_prices
+        if base_price_cny > 0 and all(p[0] == "CNY" for p in pool_ab):
+            near = [p for p in pool_ab if abs(p[1] - base_price_cny) / base_price_cny <= 0.45]
+            l3_ccy, l3_val = min(near, key=lambda kv: abs(kv[1] - base_price_cny)) if near else min(pool_ab, key=lambda kv: kv[1])
+        else:
+            l3_ccy, l3_val = min(pool_ab, key=lambda kv: kv[1])
+
+    bag_explicit: bool | None = None
+    if hidden_city or no_bag_strict:
+        bag_explicit = False
+    elif re.search(r"checked\s+bag(?:gage)?|hold\s+bag|免费托运|托运行李", clean_txt, re.IGNORECASE):
+        from ranking_engine import ticket_has_checked_baggage
+
+        bag_lns = [l for l in clean_lines if re.search(r"checked|hold|bag(?:gage)?|托运|行李", l, re.IGNORECASE)]
+        if bag_lns:
+            bag_explicit = bool(ticket_has_checked_baggage({"baggage_summary": " | ".join(bag_lns)}))
+
     return {
         "hidden_city": hidden_city, "hidden_city_final_dest": hidden_dest,
-        "no_cabin_or_checked_bag": no_bag_strict, "self_transfer_recheck": self_tx, "l3_price_cny": l3_price,
+        "no_cabin_or_checked_bag": no_bag_strict, "self_transfer_recheck": self_tx,
+        "restricted_fare_excluded": restricted_excluded,
+        "l3_currency": l3_ccy,
+        "l3_price_orig": l3_val,
+        "l3_price_cny": l3_val if (l3_val is not None and l3_ccy == "CNY") else None,
+        "l3_checked_bag_explicit": bag_explicit,
     }
 
 
@@ -1068,24 +1298,105 @@ def propagate_hidden_city_to_siblings(
     return updated_siblings
 
 
+def _norm_src_token(s: str) -> str:
+    return str(s or "").strip().lower().replace("-", "_").replace(".", "_").replace(" ", "_")
+
+
+def _infer_route_hub_and_dir(
+    route: str,
+    plan_q: dict[str, Any] | None = None,
+    *,
+    leg_hint: str = "",
+    url: str = "",
+) -> tuple[str, str, list[str]]:
+    """Infer (hub, direction_side, anchor_iatas) supporting forward, reverse, open-jaw return legs, and Trip.com URL fallback."""
+    parts = [p.strip().upper() for p in re.split(r"<->|->|→|⇄", str(route or "")) if p.strip()]
+    if len(parts) < 2 and url:
+        m_dc = re.search(r"[?&]dcity=([a-z]{3})\b", str(url), re.IGNORECASE)
+        m_ac = re.search(r"[?&]acity=([a-z]{3})\b", str(url), re.IGNORECASE)
+        if m_dc and m_ac:
+            parts = [m_dc.group(1).upper(), m_ac.group(1).upper()]
+    pq = plan_q if isinstance(plan_q, dict) else {}
+    base_origs = [str(x).strip().upper() for x in (pq.get("base_origins") or pq.get("origins") or []) if len(str(x).strip()) == 3]
+    base_dests = [str(x).strip().upper() for x in (pq.get("base_destinations") or pq.get("destinations") or []) if len(str(x).strip()) == 3]
+    orig_set, dest_set = set(base_origs), set(base_dests)
+
+    is_rev = bool(pq.get("is_reverse_region"))
+    if not is_rev and base_origs and base_dests and len(base_origs) > len(base_dests) and len(base_dests) <= 3:
+        is_rev = True
+
+    lh_u = str(leg_hint or "").strip().upper()
+    is_return_leg = lh_u in ("RETURN", "INBOUND", "INBOUND_ONE_WAY", "RET", "BACK")
+    if not is_return_leg and len(parts) >= 2 and len(parts[0]) == 3 and len(parts[-1]) == 3:
+        if (not is_rev) and orig_set and (parts[-1] in orig_set) and (parts[0] not in orig_set):
+            is_return_leg = True
+        elif is_rev and dest_set and (parts[0] in dest_set) and (parts[-1] not in dest_set):
+            is_return_leg = True
+
+    eff_hub_on_origin_side = (not is_rev and is_return_leg) or (is_rev and not is_return_leg)
+    if eff_hub_on_origin_side:
+        hub = parts[0][:3] if parts and len(parts[0]) == 3 else ""
+        anc = base_origs if is_return_leg else base_dests
+        if not anc and len(parts) >= 2 and len(parts[-1]) == 3:
+            anc = [parts[-1]]
+        return hub, "origins", anc
+    hub = parts[-1][:3] if len(parts) >= 2 and len(parts[-1]) == 3 else ""
+    anc = base_dests if is_return_leg else base_origs
+    if not anc and parts and len(parts[0]) == 3:
+        anc = [parts[0]]
+    return hub, "destinations", anc
+
+
 def collect_plan_tasks(
     plan: dict[str, Any],
     *,
     scope: str = "targets",
-    max_items: int = 6,
+    max_items: int = 160,
+    sources: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build an ordered, deduplicated list of browser verification tasks (expanding multi-day GF URLs & 1:1 interleaving)."""
+    """Build an ordered, deduplicated list of concrete per-date browser verification tasks (Post-GF Trip.com ordering)."""
     seen_urls: set[str] = set()
     norm_scope = (scope or "targets").strip().lower()
+    norm_srcs = {_norm_src_token(s) for s in (sources or []) if str(s or "").strip()}
+    plan_q = plan.get("query") if isinstance(plan.get("query"), dict) else {}
     target_gf: list[dict[str, Any]] = []
     target_tr: list[dict[str, Any]] = []
     batch_gf: list[dict[str, Any]] = []
     wave_tr: list[dict[str, Any]] = []
 
+    def _split_date_spec(raw_dt: str, url_s: str = "") -> tuple[str, str]:
+        s = str(raw_dt or "").strip()
+        if ".." in s:
+            p0, p1 = [x.strip() for x in s.split("..", 1)]
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p0) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p1):
+                return p0, p1
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            return s, ""
+        m_dd = re.search(r"[?&](?:ddate|date)=(\d{4}-\d{2}-\d{2})\b", url_s or "")
+        m_rd = re.search(r"[?&]rdate=(\d{4}-\d{2}-\d{2})\b", url_s or "")
+        if m_dd:
+            return m_dd.group(1), (m_rd.group(1) if m_rd else "")
+        return "", ""
+
     def _push(bucket: list[dict[str, Any]], item: dict[str, Any]) -> None:
+        if norm_srcs and _norm_src_token(str(item.get("source") or "")) not in norm_srcs:
+            return
         u = str(item.get("url") or "").strip()
         if u and u not in seen_urls:
             seen_urls.add(u)
+            if item.get("url_fallback") and str(item["url_fallback"]).strip() == u:
+                item["url_fallback"] = None
+            dd = str(item.get("dep_date") or "").strip()
+            rd = str(item.get("ret_date") or "").strip()
+            if not dd:
+                dd, rd2 = _split_date_spec(str(item.get("date") or ""), u)
+                if not rd:
+                    rd = rd2
+            item["dep_date"] = dd
+            item["ret_date"] = rd
+            item["trip_type"] = "ROUND_TRIP" if rd else "ONE_WAY"
+            if dd and not str(item.get("date") or "").strip():
+                item["date"] = f"{dd}..{rd}" if rd else dd
             bucket.append(item)
 
     if norm_scope in ("targets", "all"):
@@ -1098,56 +1409,219 @@ def collect_plan_tasks(
                 gf_fb = str(leg_u.get("google_flights_url_fallback") or "").strip()
                 tr_u = str(leg_u.get("trip_com_url") or "").strip()
                 route = str(leg_u.get("route") or tgt.get("route") or "")
+                leg_hint = str(leg_u.get("leg") or leg_u.get("direction") or tgt.get("leg") or "")
                 dt = str(leg_u.get("date") or leg_u.get("dep_date") or tgt.get("dep_date") or "")
+                ret_dt = str(leg_u.get("return_date") or leg_u.get("ret_date") or tgt.get("return_date") or "")
+                dt_disp = f"{dt}..{ret_dt}" if (dt and ret_dt and ".." not in dt) else dt
+                h_inf, d_side, anc_i = _infer_route_hub_and_dir(route, plan_q, leg_hint=leg_hint, url=tr_u or gf_u)
                 if gf_u:
-                    _push(target_gf, {"kind": "GOOGLE_FLIGHTS_TARGET", "source": "Google Flights", "itinerary_id": it_id, "flights": flights, "route": route, "date": dt, "url": gf_u, "url_fallback": gf_fb or None})
+                    _push(target_gf, {
+                        "kind": "GOOGLE_FLIGHTS_TARGET", "source": "Google Flights", "itinerary_id": it_id,
+                        "flights": flights, "route": route, "date": dt_disp, "dep_date": dt[:10] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", dt[:10]) else "",
+                        "ret_date": ret_dt[:10] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ret_dt[:10]) else "",
+                        "url": gf_u, "url_fallback": gf_fb or None,
+                    })
                 if tr_u:
-                    _push(target_tr, {"kind": "TRIP_COM_TARGET", "source": "Trip.com", "itinerary_id": it_id, "flights": flights, "route": route, "date": dt, "url": tr_u, "url_fallback": None})
+                    _push(target_tr, {
+                        "kind": "TRIP_COM_TARGET", "source": "Trip.com", "itinerary_id": it_id, "flights": flights,
+                        "hub": h_inf, "direction_side": d_side, "anchor_iatas": anc_i, "leg": leg_hint,
+                        "route": route, "date": dt_disp, "dep_date": dt[:10] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", dt[:10]) else "",
+                        "ret_date": ret_dt[:10] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ret_dt[:10]) else "",
+                        "url": tr_u, "url_fallback": None,
+                    })
 
     if norm_scope in ("batches", "all"):
         for b_idx, b in enumerate(plan.get("google_flights_batches") or [], 1):
             bno = b.get("batch_no", b_idx)
             origins = [str(o).strip().upper() for o in (b.get("origins") or []) if str(o).strip()]
+            destinations = [str(d).strip().upper() for d in (b.get("destinations") or []) if str(d).strip()]
             dest_q = str(b.get("destination_query") or "")
-            fb = str(b.get("google_flights_url_fallback") or "").strip()
+            dir_side = str(b.get("direction_side") or ("destinations" if destinations and not (len(origins) >= 2 and not destinations) else "origins"))
+            gf_o_toks = list(b.get("gf_origin_tokens") or origins)
+            gf_d_toks = list(b.get("gf_dest_tokens") or (destinations if destinations else ([dest_q] if dest_q else [])))
+            fb_default = str(b.get("google_flights_url_fallback") or "").strip()
+            cabin_b = str(b.get("cabin") or plan_q.get("cabin") or "ECONOMY")
+            adults_b = int(b.get("adults") or plan_q.get("adults") or 1)
             by_d = b.get("google_flights_urls_by_date")
-            expanded_entries: list[tuple[str, str]] = []
+            by_d_fb = b.get("google_flights_urls_by_date_fallback") if isinstance(b.get("google_flights_urls_by_date_fallback"), dict) else {}
+            b_ret_dates_hint = [str(r).strip()[:10] for r in (b.get("return_dates") or []) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(r).strip()[:10])]
+            b_single_ret_hint = b_ret_dates_hint[0] if len(b_ret_dates_hint) == 1 else str(b.get("best_return_date") or (plan_q.get("return_date") if not plan_q.get("return_date_end") else "") or "").strip()[:10]
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", b_single_ret_hint):
+                b_single_ret_hint = ""
+            expanded_entries: list[tuple[str, str, str, str, str]] = []  # (dt_disp, dep_d, ret_d, url, fb)
             if isinstance(by_d, dict) and by_d:
-                expanded_entries = [(str(dk).strip(), str(du).strip()) for dk, du in by_d.items() if str(du or "").strip()]
+                for dk, du in by_d.items():
+                    if not str(du or "").strip():
+                        continue
+                    dd, rd = _split_date_spec(str(dk), str(du))
+                    eff_rd = rd or b_single_ret_hint
+                    disp_dk = f"{dd}..{eff_rd}" if (dd and eff_rd and ".." not in str(dk)) else str(dk).strip()
+                    expanded_entries.append((disp_dk, dd, eff_rd, str(du).strip(), str(by_d_fb.get(dk) or "").strip()))
             elif isinstance(by_d, list) and by_d:
-                expanded_entries = [(str(ent.get("date") or ent.get("depart_date") or "").strip(), str(ent["url"]).strip()) for ent in by_d if isinstance(ent, dict) and str(ent.get("url") or "").strip()]
-            if not expanded_entries and str(b.get("google_flights_url") or "").strip():
-                expanded_entries = [(",".join(b.get("dates") or []), str(b["google_flights_url"]).strip())]
-            for dt_s, u_s in expanded_entries:
+                for ent in by_d:
+                    if not isinstance(ent, dict) or not str(ent.get("url") or "").strip():
+                        continue
+                    dk_s = str(ent.get("date") or ent.get("depart_date") or "").strip()
+                    rd_s = str(ent.get("return_date") or ent.get("ret_date") or "").strip()
+                    dd, rd2 = _split_date_spec(dk_s, str(ent["url"]))
+                    eff_rd = rd_s[:10] if re.fullmatch(r"\d{4}-\d{2}-\d{2}", rd_s[:10]) else rd2
+                    disp_s = f"{dd}..{eff_rd}" if (dd and eff_rd) else (dk_s or dd)
+                    expanded_entries.append((disp_s, dd, eff_rd, str(ent["url"]).strip(), str(ent.get("url_fallback") or "").strip()))
+
+            # R2-P0-11: Long multi-day OW / RT windows MUST expand into concrete per-date / per-pair URLs (NEVER comma-join dates!)
+            if not expanded_entries:
+                dates_l = [str(d).strip()[:10] for d in (b.get("dates") or []) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(d).strip()[:10])]
+                if not dates_l:
+                    bd = str(b.get("best_date") or plan_q.get("departure_date") or "").strip()[:10]
+                    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", bd):
+                        dates_l = [bd]
+                ret_dates_l = [str(r).strip()[:10] for r in (b.get("return_dates") or []) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(r).strip()[:10])]
+                if not ret_dates_l:
+                    br = str(b.get("best_return_date") or plan_q.get("return_date") or "").strip()[:10]
+                    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", br):
+                        ret_dates_l = [br]
+                base_u = str(b.get("google_flights_url") or "").strip()
+                best_d_b = str(b.get("best_date") or (dates_l[0] if dates_l else "")).strip()[:10]
+                best_r_b = str(b.get("best_return_date") or (ret_dates_l[0] if ret_dates_l else "")).strip()[:10]
+
+                if (len(dates_l) > 1 or len(ret_dates_l) > 1) and gf_o_toks and gf_d_toks:
+                    import search_engine as se
+
+                    orig_arg = gf_o_toks if len(gf_o_toks) > 1 else gf_o_toks[0]
+                    dest_arg = gf_d_toks if len(gf_d_toks) > 1 else gf_d_toks[0]
+                    pairs_to_gen: list[tuple[str, str]] = []
+                    if ret_dates_l:
+                        for d_i in dates_l:
+                            for r_i in ret_dates_l:
+                                if r_i >= d_i:
+                                    pairs_to_gen.append((d_i, r_i))
+                    else:
+                        pairs_to_gen = [(d_i, "") for d_i in dates_l]
+                    for d_i, r_i in pairs_to_gen:
+                        if base_u and d_i == best_d_b and r_i == best_r_b:
+                            u_gen = base_u
+                            fb_gen = fb_default
+                        else:
+                            legs_g = [{"origin": orig_arg, "destination": dest_arg, "date": d_i}]
+                            if r_i:
+                                legs_g.append({"origin": dest_arg, "destination": orig_arg, "date": r_i})
+                            u_gen = se.build_google_flights_url(
+                                legs_g, cabin=cabin_b, adults=adults_b, currency=None, tfu=se.GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                            )
+                            fb_gen = ""
+                        disp_g = f"{d_i}..{r_i}" if r_i else d_i
+                        expanded_entries.append((disp_g, d_i, r_i, u_gen, fb_gen))
+                elif base_u:
+                    d0 = dates_l[0] if dates_l else ""
+                    r0 = ret_dates_l[0] if ret_dates_l else ""
+                    disp0 = f"{d0}..{r0}" if (d0 and r0) else d0
+                    expanded_entries.append((disp0, d0, r0, base_u, fb_default))
+
+            for dt_s, dep_d_s, ret_d_s, u_s, fb_s in expanded_entries:
+                eff_fb = fb_s or (fb_default if not by_d else "")
                 _push(batch_gf, {
                     "kind": "GOOGLE_FLIGHTS_BATCH", "source": "Google Flights",
                     "itinerary_id": f"gf-batch-{bno}-{dt_s or 'all'}", "batch_no": bno,
-                    "origins": origins, "destination_query": dest_q, "flights": [],
-                    "route": f"{','.join(origins)}->{dest_q}", "date": dt_s, "url": u_s, "url_fallback": fb or None,
+                    "direction_side": dir_side, "origins": origins, "destinations": destinations,
+                    "gf_origin_tokens": gf_o_toks, "gf_dest_tokens": gf_d_toks,
+                    "destination_query": dest_q, "cabin": cabin_b, "adults": adults_b,
+                    "flights": [], "route": f"{','.join(origins)}->{dest_q}",
+                    "date": dt_s, "dep_date": dep_d_s, "ret_date": ret_d_s,
+                    "url": u_s, "url_fallback": eff_fb or None,
+                })
+
+        # Support Rule A browser_only_plan `stage2_deep_dive.google_flights_browser_urls` (and expand dates when present)
+        st2 = plan.get("stage2_deep_dive") if isinstance(plan.get("stage2_deep_dive"), dict) else {}
+        for g_idx, g_ent in enumerate(st2.get("google_flights_browser_urls") or [], 1):
+            if not isinstance(g_ent, dict) or not str(g_ent.get("url") or "").strip():
+                continue
+            by_d_g = g_ent.get("google_flights_urls_by_date")
+            if isinstance(by_d_g, dict) and by_d_g:
+                for dk_g, du_g in by_d_g.items():
+                    if str(du_g or "").strip():
+                        dd_g, rd_g = _split_date_spec(str(dk_g), str(du_g))
+                        _push(batch_gf, {
+                            "kind": "GOOGLE_FLIGHTS_DEEP_DIVE", "source": "Google Flights",
+                            "itinerary_id": f"gf-deep-{g_idx}-{dk_g}", "flights": [],
+                            "route": str(g_ent.get("route") or ""), "date": str(dk_g),
+                            "dep_date": dd_g, "ret_date": rd_g,
+                            "url": str(du_g).strip(), "url_fallback": None,
+                        })
+            else:
+                dt_g = str(g_ent.get("date") or g_ent.get("best_date") or "")
+                rt_g = str(g_ent.get("return_date") or g_ent.get("best_return_date") or "")
+                disp_g = f"{dt_g}..{rt_g}" if (dt_g and rt_g and ".." not in dt_g) else dt_g
+                dd_g, rd_g = _split_date_spec(disp_g, str(g_ent["url"]))
+                _push(batch_gf, {
+                    "kind": "GOOGLE_FLIGHTS_DEEP_DIVE", "source": "Google Flights",
+                    "itinerary_id": f"gf-deep-{g_idx}", "flights": [],
+                    "route": str(g_ent.get("route") or ""), "date": disp_g,
+                    "dep_date": dd_g, "ret_date": rd_g,
+                    "url": str(g_ent["url"]).strip(), "url_fallback": str(g_ent.get("url_fallback") or "").strip() or None,
                 })
 
     if norm_scope in ("trip", "all"):
-        for tr_idx, tr in enumerate(plan.get("trip_com_interleaved_schedule") or [], 1):
-            u = str(tr.get("trip_com_url") or "").strip()
+        trip_sched = list(plan.get("trip_com_schedule") or []) + list(plan.get("trip_com_interleaved_schedule") or [])
+        for tr_idx, tr in enumerate(trip_sched, 1):
+            if not isinstance(tr, dict):
+                continue
             hub = str(tr.get("hub") or "").strip().upper()
-            if u:
+            route_t = str(tr.get("route") or "")
+            leg_t = str(tr.get("leg") or tr.get("direction") or "")
+            u_hint_t = str(tr.get("trip_com_url") or "")
+            h_inf, d_side_inf, anc_inf = _infer_route_hub_and_dir(route_t, plan_q, leg_hint=leg_t, url=u_hint_t)
+            if not hub:
+                hub = h_inf
+            dir_side_t = str(tr.get("direction_side") or d_side_inf)
+            anchor_t = list(tr.get("anchor_iatas") or anc_inf)
+            by_d_tr = tr.get("trip_com_urls_by_date")
+            tr_entries: list[tuple[str, str]] = []
+            if isinstance(by_d_tr, dict) and by_d_tr:
+                tr_entries = [(str(dk).strip(), str(du).strip()) for dk, du in by_d_tr.items() if str(du or "").strip()]
+            if not tr_entries:
+                u = str(tr.get("trip_com_url") or "").strip()
+                if u:
+                    b_dt = str(tr.get("best_date") or "")
+                    b_rt = str(tr.get("best_return_date") or "")
+                    tr_entries = [(f"{b_dt}..{b_rt}" if (b_dt and b_rt) else b_dt, u)]
+            for dt_t, u_t in tr_entries:
+                dd_t, rd_t = _split_date_spec(dt_t, u_t)
                 _push(wave_tr, {
-                    "kind": "TRIP_COM_WAVE", "source": "Trip.com", "itinerary_id": f"trip-{hub or tr_idx}",
-                    "hub": hub, "flights": [], "route": str(tr.get("route") or ""),
-                    "date": str(tr.get("best_date") or ""), "url": u, "url_fallback": None,
+                    "kind": "TRIP_COM_WAVE", "source": "Trip.com", "itinerary_id": f"trip-{hub or tr_idx}-{dt_t or 'best'}",
+                    "hub": hub, "direction_side": dir_side_t, "anchor_iatas": anchor_t, "leg": leg_t,
+                    "flights": [], "route": route_t,
+                    "date": dt_t, "dep_date": dd_t, "ret_date": rd_t,
+                    "url": u_t, "url_fallback": None,
+                })
+        # Support Rule A browser_only_plan `stage2_deep_dive.trip_com_browser_urls`
+        st2 = plan.get("stage2_deep_dive") if isinstance(plan.get("stage2_deep_dive"), dict) else {}
+        for t_idx, t_ent in enumerate(st2.get("trip_com_browser_urls") or [], 1):
+            if not isinstance(t_ent, dict):
+                continue
+            route_t2 = str(t_ent.get("route") or "")
+            leg_t2 = str(t_ent.get("leg") or t_ent.get("direction") or "")
+            u_base2 = str(t_ent.get("url") or "").strip()
+            h_inf2, d_side2, anc_inf2 = _infer_route_hub_and_dir(route_t2, plan_q, leg_hint=leg_t2, url=u_base2)
+            by_d2 = t_ent.get("trip_com_urls_by_date")
+            entries2: list[tuple[str, str]] = []
+            if isinstance(by_d2, dict) and by_d2:
+                entries2 = [(str(dk).strip(), str(du).strip()) for dk, du in by_d2.items() if str(du or "").strip()]
+            elif u_base2:
+                entries2 = [(str(t_ent.get("date") or ""), u_base2)]
+            for dt_t2, u_t2 in entries2:
+                dd_t2, rd_t2 = _split_date_spec(dt_t2, u_t2)
+                _push(wave_tr, {
+                    "kind": "TRIP_COM_WAVE", "source": "Trip.com",
+                    "itinerary_id": f"trip-deep-{t_ent.get('hub') or h_inf2 or t_idx}-{dt_t2 or 'best'}",
+                    "hub": str(t_ent.get("hub") or h_inf2).strip().upper(),
+                    "direction_side": str(t_ent.get("direction_side") or d_side2),
+                    "anchor_iatas": list(t_ent.get("anchor_iatas") or anc_inf2), "leg": leg_t2,
+                    "flights": [], "route": route_t2, "date": dt_t2, "dep_date": dd_t2, "ret_date": rd_t2,
+                    "url": u_t2, "url_fallback": None,
                 })
 
-    tasks: list[dict[str, Any]] = []
-    gf_all, tr_all = target_gf + batch_gf, target_tr + wave_tr
-    if norm_scope == "all":
-        for i in range(max(len(gf_all), len(tr_all))):
-            if i < len(gf_all):
-                tasks.append(gf_all[i])
-            if i < len(tr_all):
-                tasks.append(tr_all[i])
-    else:
-        tasks.extend(gf_all + tr_all)
-    return tasks[:max_items]
+    ordered = target_gf + batch_gf + target_tr + wave_tr
+    return ordered[:max_items] if max_items > 0 else []
 
 
 def _create_isolated_tab(cdp_base: str, timeout: float = 5.0) -> tuple[str, str]:
@@ -1181,25 +1655,27 @@ def _navigate_and_inspect(
     settle_seconds: float = 4.0,
 ) -> dict[str, Any]:
     """Navigate the isolated tab, wait for document.readyState=='complete', and extract title/body text."""
-    ws.call("Page.navigate", {"url": url}, timeout=page_timeout)
+    nav_res = ws.call("Page.navigate", {"url": url}, timeout=page_timeout)
+    nav_err = str((nav_res or {}).get("errorText") or "").strip()
     deadline = time.monotonic() + float(page_timeout)
     ready = False
-    while time.monotonic() < deadline:
-        try:
-            ev = ws.call(
-                "Runtime.evaluate",
-                {"expression": "document.readyState", "returnByValue": True},
-                timeout=min(5.0, max(1.0, deadline - time.monotonic())),
-            )
-            state = str((ev.get("result") or {}).get("value") or "")
-            if state == "complete":
-                ready = True
-                break
-        except Exception:
-            pass
-        time.sleep(0.5)
-    if settle_seconds > 0:
-        time.sleep(min(settle_seconds, max(0.0, deadline - time.monotonic())))
+    if not nav_err:
+        while time.monotonic() < deadline:
+            try:
+                ev = ws.call(
+                    "Runtime.evaluate",
+                    {"expression": "document.readyState", "returnByValue": True},
+                    timeout=min(5.0, max(1.0, deadline - time.monotonic())),
+                )
+                state = str((ev.get("result") or {}).get("value") or "")
+                if state == "complete":
+                    ready = True
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        if settle_seconds > 0:
+            time.sleep(min(settle_seconds, max(0.0, deadline - time.monotonic())))
     ev_info = ws.call(
         "Runtime.evaluate",
         {
@@ -1227,7 +1703,8 @@ def _navigate_and_inspect(
                 "      .filter(t => t.length > 25 && t.length < 520);"
                 "  }"
                 "  const cardText = rawCards.length ? rawCards.slice(0, 30).join('\\n---\\n') : '';"
-                "  return JSON.stringify({title: document.title || '', url: location.href || '', text: bodyText.slice(0, 24000), card_text: cardText.slice(0, 16000), raw_cards: rawCards.slice(0, 320), page_currency: pageCurrency});"
+                "  const hasCaptchaDom = Boolean(document.querySelector('iframe[src*=\"turnstile\"], iframe[src*=\"recaptcha\"], iframe[src*=\"hcaptcha\"], iframe[src*=\"datadome\"], iframe[src*=\"captcha-delivery\"], .cf-turnstile, .g-recaptcha, .h-captcha, #cf-challenge-running, [id*=\"captcha\" i], [class*=\"captcha\" i]'));"
+                "  return JSON.stringify({title: document.title || '', url: location.href || '', text: bodyText.slice(0, 24000), card_text: cardText.slice(0, 16000), raw_cards: rawCards.slice(0, 320), page_currency: pageCurrency, has_captcha_dom: hasCaptchaDom});"
                 "})()"
             ),
             "returnByValue": True,
@@ -1240,6 +1717,7 @@ def _navigate_and_inspect(
     except Exception:
         info = {"title": "", "url": url, "text": ""}
     info["ready_complete"] = ready
+    info["error_text"] = nav_err
     return info
 
 
@@ -1258,17 +1736,62 @@ def _capture_screenshot_png(ws: CDPWebSocket, out_png: Path, *, page_timeout: fl
     return ""
 
 
+def _resolve_task_dates(task: dict[str, Any], active_url: str) -> tuple[str, str]:
+    """Return (dep_date, ret_date) prioritizing explicit dep_date/ret_date fields, date pairs, and URL params."""
+    exp_d = str(task.get("dep_date") or "").strip()[:10]
+    exp_r = str(task.get("ret_date") or "").strip()[:10]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", exp_d):
+        return exp_d, (exp_r if re.fullmatch(r"\d{4}-\d{2}-\d{2}", exp_r) else "")
+    raw = str(task.get("date") or "").strip()
+    if ".." in raw:
+        p0, p1 = [x.strip() for x in raw.split("..", 1)]
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p0) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p1):
+            return p0, p1
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        return raw, ""
+    m_dd = re.search(r"[?&](?:ddate|date)=(\d{4}-\d{2}-\d{2})\b", active_url or "")
+    m_rd = re.search(r"[?&]rdate=(\d{4}-\d{2}-\d{2})\b", active_url or "")
+    if m_dd:
+        return m_dd.group(1), (m_rd.group(1) if m_rd else "")
+    m_iso = re.search(r"(20\d{2}-\d{2}-\d{2})", active_url or "")
+    if m_iso:
+        return m_iso.group(1), ""
+    if "," in raw:
+        parts = [p.strip() for p in raw.split(",") if re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.strip())]
+        if len(parts) == 1:
+            return parts[0], ""
+    return "", ""
+
+
 def _resolve_task_date(task: dict[str, Any], active_url: str) -> str:
-    dep_date = str(task.get("date") or "").strip()
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", dep_date):
-        return dep_date
-    if "," in dep_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", dep_date.split(",", 1)[0].strip()):
-        return dep_date.split(",", 1)[0].strip()
-    m_dt = re.search(r"(?:ddate=|date=|20\d{2}-\d{2}-\d{2})", active_url or "")
-    if m_dt:
-        m_iso = re.search(r"(20\d{2}-\d{2}-\d{2})", active_url or "")
-        return m_iso.group(1) if m_iso else ""
-    return ""
+    dep_d, _ = _resolve_task_dates(task, active_url)
+    return dep_d
+
+
+def _host_key_for_url(url: str) -> str:
+    try:
+        return (urllib.parse.urlparse(str(url or "")).hostname or "").strip().lower()
+    except Exception:
+        return ""
+
+
+def _source_key_for_url(url: str, fallback_seller: str = "") -> str:
+    low_u = str(url or "").lower()
+    low_s = str(fallback_seller or "").lower()
+    if "trip.com" in low_u or "trip.com" in low_s:
+        return "Trip.com"
+    if "google." in low_u or "google" in low_s:
+        return "Google Flights"
+    if "kiwi.com" in low_u or "kiwi" in low_s:
+        return "Kiwi"
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host:
+            parts = [p for p in host.split(".") if p and p not in ("www", "m", "en", "global", "book", "booking", "flights")]
+            return ".".join(parts[-2:]) if len(parts) >= 2 else host
+    except Exception:
+        pass
+    return fallback_seller.strip() or "Browser"
 
 
 def run_cdp_verification(
@@ -1276,22 +1799,115 @@ def run_cdp_verification(
     *,
     cdp_url: str = "http://127.0.0.1:9222",
     scope: str = "targets",
-    max_items: int = 6,
+    max_items: int = 160,
     sources: list[str] | None = None,
     evidence_dir: Path | None = None,
     delay_min: float = 3.0,
     delay_max: float = 6.0,
     page_timeout: float = 30.0,
     interactive: bool = False,
-    max_trip_queries: int = 24,
+    max_trip_queries: int = 70,
     base_itineraries: list[dict[str, Any]] | None = None,
-    discover_new_max_cny: float = 4500.0,
+    discover_new_max_cny: float | None = None,
     starvation_followup: bool = True,
     verify_l3: bool = False,
     max_l3: int = 6,
+    transient_backoff_min: float = 15.0,
+    transient_backoff_max: float = 30.0,
 ) -> dict[str, Any]:
     """Execute slow-paced read-only card-level verification (+ optional L3 checkout audit) against local Chrome CDP."""
+    from ranking_engine import assign_segments_to_tickets
     from time_gate import load_airports, parse_dt_to_utc
+
+    _ = interactive  # Preserved for API compatibility; policy strictly forbids waiting out / re-navigating CAPTCHAs.
+    trip_l3_decouple_limit = 24
+    effective_max_trip_views = min(max(0, int(max_trip_queries)), 70)
+    trip_queries_run = 0
+    trip_retries_run = 0
+
+    _TRANSIENT_NAV_ERRS = (
+        "ERR_TIMED_OUT", "ERR_CONNECTION_RESET", "ERR_CONNECTION_ABORTED",
+        "ERR_NETWORK_CHANGED", "ERR_INTERNET_DISCONNECTED", "ERR_EMPTY_RESPONSE",
+    )
+
+    def _sleep_transient_backoff() -> None:
+        if float(transient_backoff_max) > 0.0:
+            lo = max(0.0, float(transient_backoff_min))
+            hi = max(lo, float(transient_backoff_max))
+            time.sleep(random.uniform(lo, hi))
+
+    def _navigate_with_transient_retry(
+        ws_obj: CDPWebSocket,
+        nav_url: str,
+        *,
+        settle: float,
+        is_trip: bool = False,
+    ) -> tuple[dict[str, Any], str, str, int]:
+        """R2 Branch A: Strictly 1 backoff retry (15-30s) ONLY on non-CAPTCHA transient timeouts/resets; NEVER retries CAPTCHA/LOGIN/403/non-transient NAV_ERROR."""
+        nonlocal trip_queries_run, trip_retries_run
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            if is_trip:
+                if trip_queries_run >= effective_max_trip_views:
+                    return (
+                        {"title": "", "url": nav_url, "text": "", "raw_cards": []},
+                        "SKIPPED_SESSION_CAP",
+                        f"Trip.com L1/L2 view cap ({effective_max_trip_views}) reached before navigation.",
+                        attempt,
+                    )
+                trip_queries_run += 1
+                if attempt > 0:
+                    trip_retries_run += 1
+            try:
+                inf = _navigate_and_inspect(ws_obj, nav_url, page_timeout=page_timeout, settle_seconds=settle)
+                nav_err_txt = str(inf.get("error_text") or "").strip()
+                ready_ok = inf.get("ready_complete", True) is not False
+                st, rsn = detect_page_status(
+                    inf.get("title", ""),
+                    inf.get("text", ""),
+                    inf.get("url", "") or nav_url,
+                    error_text=nav_err_txt,
+                    has_captcha_dom=bool(inf.get("has_captcha_dom")),
+                )
+                if st in ("BLOCKED_BY_CAPTCHA", "LOGIN_WALL", "BLOCKED_BY_ACCESS_DENIED", "OOPS_ERROR"):
+                    return inf, st, rsn, attempt
+                # Check NAV_ERROR BEFORE ready_ok so non-transient NAV_ERROR (e.g. ERR_NAME_NOT_RESOLVED) NEVER retries!
+                if st == "NAV_ERROR":
+                    if any(tok in nav_err_txt.upper() for tok in _TRANSIENT_NAV_ERRS):
+                        if attempt == 0:
+                            _sleep_transient_backoff()
+                            continue
+                        return inf, "TIMEOUT_RETRY_EXHAUSTED", f"Transient network error persisted after 1 backoff retry ({rsn})", attempt
+                    return inf, "FAILED", rsn, attempt
+                # Completed short page without challenge markers is NOT a network timeout!
+                if st == "EMPTY_PAGE" and ready_ok:
+                    return inf, "FAILED", "Page completed loading with empty/minimal body (non-transient; no retry).", attempt
+                is_transient_err = (not ready_ok)
+                if is_transient_err and attempt == 0:
+                    _sleep_transient_backoff()
+                    continue
+                if is_transient_err and attempt == 1:
+                    return inf, "TIMEOUT_RETRY_EXHAUSTED", f"Transient page timeout/incomplete render persisted after 1 backoff retry ({rsn or 'readyState!=complete'})", attempt
+                return inf, st, rsn, attempt
+            except (TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError, socket.timeout) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    _sleep_transient_backoff()
+                    continue
+                return (
+                    {"title": "", "url": nav_url, "text": "", "raw_cards": []},
+                    "TIMEOUT_RETRY_EXHAUSTED",
+                    f"Transient network/page timeout persisted after 1 backoff retry: {last_exc}",
+                    attempt,
+                )
+            except Exception as exc:
+                return (
+                    {"title": "", "url": nav_url, "text": "", "raw_cards": []},
+                    "FAILED",
+                    f"Non-transient CDP error: {exc}",
+                    attempt,
+                )
+        return {"title": "", "url": nav_url, "text": "", "raw_cards": []}, "TIMEOUT_RETRY_EXHAUSTED", str(last_exc or "Timeout"), 1
 
     plan_q = plan.get("query") if isinstance(plan.get("query"), dict) else {}
     dep_after_local_cdp = str(plan_q.get("depart_after_local") or "").strip()
@@ -1303,16 +1919,49 @@ def run_cdp_verification(
         except Exception:
             dep_cutoff_utc_cdp = None
 
+    arr_before_local_cdp = str(plan_q.get("arrive_before_local") or "").strip()
+    arr_before_tz_cdp = str(plan_q.get("arrive_before_tz") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    arr_cutoff_utc_cdp: datetime | None = None
+    if arr_before_local_cdp:
+        try:
+            arr_cutoff_utc_cdp = parse_dt_to_utc(arr_before_local_cdp, arr_before_tz_cdp)
+        except Exception:
+            arr_cutoff_utc_cdp = None
+
     cdp_base = cdp_url.rstrip("/")
     probe = probe_cdp(cdp_base)
     if not probe.get("ok"):
         return {"status": "CDP_UNAVAILABLE", "probe": probe, "checks": [], "l3_checks": [], "extra_payload": {"itineraries": [], "coverage": []}}
     cdp_base = str(probe.get("cdp_url") or cdp_base).rstrip("/")
 
-    tasks = collect_plan_tasks(plan, scope=scope, max_items=max_items * 2 if sources else max_items)
-    if sources:
-        norm_srcs = {s.strip().lower().replace("-", "_").replace(".", "_").replace(" ", "_") for s in sources if s.strip()}
-        tasks = [t for t in tasks if str(t.get("source") or "").strip().lower().replace("-", "_").replace(".", "_").replace(" ", "_") in norm_srcs][:max_items]
+    all_matching_tasks = collect_plan_tasks(plan, scope=scope, max_items=100000, sources=sources)
+    tasks = all_matching_tasks[: max(1, int(max_items))]
+    unexecuted_tasks: list[dict[str, Any]] = [
+        {"kind": t.get("kind"), "source": t.get("source"), "route": t.get("route"), "date": t.get("date"), "url": t.get("url"), "reason": "TRUNCATED_BY_MAX_ITEMS"}
+        for t in all_matching_tasks[len(tasks):]
+    ]
+    unexecuted_explore_urls: list[dict[str, Any]] = []
+    st1_exp = plan.get("stage1_explore_radar")
+    if isinstance(st1_exp, dict):
+        for ek, ev in st1_exp.items():
+            if isinstance(ev, str) and ev.startswith("http"):
+                unexecuted_explore_urls.append({"key": ek, "url": ev})
+            elif isinstance(ev, list):
+                for item_e in ev:
+                    if isinstance(item_e, dict) and str(item_e.get("url") or "").startswith("http"):
+                        unexecuted_explore_urls.append({"key": ek, "route": item_e.get("route") or "", "url": item_e["url"]})
+                    elif isinstance(item_e, str) and item_e.startswith("http"):
+                        unexecuted_explore_urls.append({"key": ek, "url": item_e})
+    has_nonempty_plan_entries = bool(
+        (plan.get("google_flights_batches") or [])
+        or (plan.get("trip_com_schedule") or [])
+        or (plan.get("trip_com_interleaved_schedule") or [])
+        or (plan.get("cross_verify_targets") or [])
+        or ((plan.get("stage2_deep_dive") or {}).get("google_flights_browser_urls") if isinstance(plan.get("stage2_deep_dive"), dict) else [])
+        or ((plan.get("stage2_deep_dive") or {}).get("trip_com_browser_urls") if isinstance(plan.get("stage2_deep_dive"), dict) else [])
+    )
+    plan_parse_warning = "PLAN_ENTRIES_PRODUCED_ZERO_TASKS" if (has_nonempty_plan_entries and not all_matching_tasks and not sources) else ""
+
     if evidence_dir is not None:
         evidence_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1322,12 +1971,36 @@ def run_cdp_verification(
     checks: list[dict[str, Any]] = []
     l3_checks: list[dict[str, Any]] = []
     extra_itineraries: list[dict[str, Any]] = []
+    unverified_browser_leads: list[dict[str, Any]] = []
     coverage_rows: list[dict[str, Any]] = []
     blocked_sources: set[str] = set()
-    trip_queries_run = 0
+    blocked_login_hosts: set[str] = set()
     captured_cards: list[dict[str, Any]] = []
     starved_followups: list[dict[str, Any]] = []
+    unexecuted_starved_followups: list[dict[str, Any]] = []
+    unexecuted_l3_tasks: list[dict[str, Any]] = []
+    date_resolution_failed_count = 0
     matched_peer_cny_by_base_id: dict[str, float] = {}
+    filtered_by_budget_count = 0
+
+    def _card_passes_cutoffs(pc: dict[str, Any]) -> bool:
+        if dep_cutoff_utc_cdp is not None:
+            try:
+                d_ap_c = str(pc.get("dep_iata") or "").strip().upper()
+                d_tz_c = ((airports.get(d_ap_c) or {}).get("tz") if d_ap_c else None) or dep_after_tz_cdp
+                if parse_dt_to_utc(f"{pc['dep_date']}T{pc['dep_hm']}:00", d_tz_c) < dep_cutoff_utc_cdp:
+                    return False
+            except Exception:
+                pass
+        if arr_cutoff_utc_cdp is not None:
+            try:
+                a_ap_c = str(pc.get("arr_iata") or "").strip().upper()
+                a_tz_c = ((airports.get(a_ap_c) or {}).get("tz") if a_ap_c else None) or arr_before_tz_cdp
+                if parse_dt_to_utc(f"{pc['arr_date']}T{pc['arr_hm']}:00", a_tz_c) >= arr_cutoff_utc_cdp:
+                    return False
+            except Exception:
+                pass
+        return True
 
     target_id = ""
     try:
@@ -1335,196 +2008,583 @@ def run_cdp_verification(
         with CDPWebSocket(ws_url, timeout=page_timeout) as ws:
             ws.call("Page.enable")
             ws.call("Runtime.enable")
-            for idx, task in enumerate(tasks):
-                src = str(task.get("source") or "Browser")
-                if src in blocked_sources:
-                    checks.append({**task, "status": "SKIPPED_SOURCE_BLOCKED", "reason": f"{src} hit CAPTCHA/block earlier"})
-                    continue
-                if src == "Trip.com" and trip_queries_run >= max_trip_queries:
-                    checks.append({**task, "status": "SKIPPED_SESSION_CAP", "reason": f"Trip.com L1/L2 continuous query cap ({max_trip_queries}) reached (session decoupling guard)."})
-                    continue
-                if idx > 0 and delay_max > 0:
-                    time.sleep(random.uniform(max(0.0, float(delay_min)), max(float(delay_min), float(delay_max))))
-                try:
-                    sys.stderr.write(f"[flight-monitor] verify-cdp {idx+1}/{len(tasks)} {src} {task.get('route')} {task.get('date')}\n")
-                    sys.stderr.flush()
-                except Exception:
-                    pass
+            gf_stage_tasks = [t for t in tasks if str(t.get("source") or "") != "Trip.com"]
+            trip_stage_tasks = [t for t in tasks if str(t.get("source") or "") == "Trip.com"]
 
-                active_url = str(task["url"])
-                fallback_used = False
-                info = _navigate_and_inspect(ws, active_url, page_timeout=page_timeout, settle_seconds=0.0 if delay_max <= 0 else 4.0)
-                status, reason = detect_page_status(info.get("title", ""), info.get("text", ""), info.get("url", ""))
-                if src == "Trip.com":
-                    trip_queries_run += 1
-
-                if status == "OOPS_ERROR" and task.get("url_fallback"):
-                    active_url = str(task["url_fallback"])
-                    fallback_used = True
-                    if delay_max > 0:
-                        time.sleep(1.5)
-                    info = _navigate_and_inspect(ws, active_url, page_timeout=page_timeout, settle_seconds=0.0 if delay_max <= 0 else 4.0)
-                    status, reason = detect_page_status(info.get("title", ""), info.get("text", ""), info.get("url", ""))
-
-                if status == "BLOCKED_BY_CAPTCHA" and interactive and sys.stdin.isatty():
-                    print(f"[verify-cdp] CAPTCHA detected on {src} ({task.get('route')}). Solve manually or press 's' to skip: ", file=sys.stderr)
-                    if input().strip().lower() != "s":
-                        info = _navigate_and_inspect(ws, active_url, page_timeout=page_timeout, settle_seconds=2.0)
-                        status, reason = detect_page_status(info.get("title", ""), info.get("text", ""), info.get("url", ""))
-
-                if status in ("BLOCKED_BY_CAPTCHA", "LOGIN_WALL"):
-                    blocked_sources.add(src)
-                    checks.append({**task, "active_url": active_url, "fallback_used": fallback_used, "status": status, "reason": reason})
-                    coverage_rows.append({
-                        "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": "ONE_WAY",
-                        "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
-                        "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1, "status": status,
-                        "queried_at_utc": now_iso, "evidence": active_url, "error_detail": reason, "remediation": "Open URL manually in Chrome without automation.",
-                    })
-                    continue
-
-                raw_cards = list(info.get("raw_cards") or []) if isinstance(info.get("raw_cards"), list) else []
-                trip_sorts: list[str] = []
-                if status == "OK" and src == "Trip.com":
-                    tr_prep = _prepare_trip_com_cheapest_view(ws, settle_seconds=0.0 if delay_max <= 0 else 2.2)
-                    if tr_prep.get("heads"):
-                        raw_cards = list(tr_prep["heads"])
-                    trip_sorts = list(tr_prep.get("sort_tabs") or [])
-
-                ev_path_str = ""
-                if status == "OK" and evidence_dir is not None:
-                    safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{idx+1:02d}_{src}_{task.get('route')}_{task.get('date')}").strip("_")
-                    ev_path_str = _capture_screenshot_png(ws, evidence_dir / f"{safe_id}.png", page_timeout=page_timeout, full_page=True)
-
-                page_ccy = detect_page_currency(info.get("text", ""), url=info.get("url", "") or active_url, explicit_hint=str(info.get("page_currency") or ""))
-                if not page_ccy and src == "Google Flights" and raw_cards:
-                    yen_nums = [float(m.replace(",", "")) for m in re.findall(r"[¥￥]\s*([0-9][0-9,]{2,7})", "\n".join(raw_cards[:20]))]
-                    if yen_nums:
-                        page_ccy = "JPY" if sorted(yen_nums)[len(yen_nums) // 2] >= 15000.0 else "CNY"
-
-                dep_date = _resolve_task_date(task, active_url)
-                route_parts = [p.strip().upper() for p in str(task.get("route") or "").split("->")]
-                route_orig = route_parts[0] if route_parts else ""
-                expected_hub = str(task.get("hub") or (route_orig if len(route_orig) == 3 else "")).strip().upper()
-
-                parsed_cards: list[dict[str, Any]] = []
-                if status == "OK" and raw_cards and re.fullmatch(r"\d{4}-\d{2}-\d{2}", dep_date):
-                    if src == "Google Flights":
-                        parsed_cards = parse_google_flights_cards(raw_cards, dep_date, page_ccy)
-                        batch_origins = list(task.get("origins") or [])
-                        if starvation_followup and len(raw_cards) >= 295 and len(batch_origins) > 1:
-                            for h_code in batch_origins:
-                                cnt_h = sum(1 for c in parsed_cards if c["dep_iata"] == h_code)
-                                if cnt_h <= 10:
-                                    starved_followups.append({
-                                        "hub": h_code, "date": dep_date,
-                                        "destination_query": str(task.get("destination_query") or (route_parts[-1] if len(route_parts) >= 2 else "")),
-                                        "batch_no": task.get("batch_no", 0), "count": cnt_h,
-                                    })
-                    else:
-                        parsed_cards = parse_trip_com_cards(raw_cards, dep_date, expected_dep_iata=expected_hub, page_currency=page_ccy or "CNY")
-                    for pc in parsed_cards:
-                        pc["booking_url"] = active_url
-                        pc["evidence_path"] = ev_path_str
-                    if dep_cutoff_utc_cdp is not None:
-                        kept_pc: list[dict[str, Any]] = []
-                        for pc in parsed_cards:
-                            try:
-                                d_ap_c = str(pc.get("dep_iata") or "").strip().upper()
-                                d_tz_c = ((airports.get(d_ap_c) or {}).get("tz") if d_ap_c else None) or dep_after_tz_cdp
-                                d_u_c = parse_dt_to_utc(f"{pc['dep_date']}T{pc['dep_hm']}:00", d_tz_c)
-                                if d_u_c < dep_cutoff_utc_cdp:
-                                    continue
-                            except Exception:
-                                pass
-                            kept_pc.append(pc)
-                        parsed_cards = kept_pc
-                    captured_cards.extend(parsed_cards)
-
-                hint_text = str(info.get("card_text") or "").strip() or info.get("text", "")
-                hints = extract_fare_hints_from_text(hint_text, source=src, url=info.get("url", "") or active_url, page_currency=page_ccy) if status == "OK" else []
-                checks.append({
-                    **task, "active_url": active_url, "fallback_used": fallback_used, "status": status, "reason": reason,
-                    "title": info.get("title") or "", "page_currency": page_ccy, "evidence_path": ev_path_str,
-                    "cards_parsed": len(parsed_cards), "raw_cards_count": len(raw_cards), "trip_sort_tabs": trip_sorts, "fare_hints": hints[:5],
+            def _record_skip(task_s: dict[str, Any], st_s: str, rsn_s: str) -> None:
+                src_s = str(task_s.get("source") or "Browser")
+                p_struct = "ROUND_TRIP" if str(task_s.get("ret_date") or "").strip() else "ONE_WAY"
+                checks.append({**task_s, "active_url": str(task_s.get("url") or ""), "status": st_s, "reason": rsn_s})
+                unexecuted_tasks.append({
+                    "kind": task_s.get("kind"), "source": src_s, "route": task_s.get("route"),
+                    "date": task_s.get("date"), "url": task_s.get("url"), "reason": st_s,
                 })
                 coverage_rows.append({
-                    "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": "ONE_WAY",
-                    "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
-                    "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1,
-                    "status": "PRICED" if (status == "OK" and (parsed_cards or hints)) else ("NO_FARE" if status == "OK" else status),
-                    "queried_at_utc": now_iso, "evidence": ev_path_str or active_url, "error_detail": reason, "remediation": "",
+                    "unit_key": f"{src_s}|CDP|{task_s.get('route')}|{task_s.get('date')}", "source": src_s,
+                    "purchase_structure": p_struct,
+                    "dep_iata": str(task_s.get("route") or "").split("->")[0][:3],
+                    "dest_scope": str(task_s.get("route") or "").split("->")[-1][:3],
+                    "date_cond": str(task_s.get("date") or ""), "planned": 1, "attempted": 0, "status": st_s,
+                    "queried_at_utc": now_iso, "evidence": str(task_s.get("url") or ""), "error_detail": rsn_s,
+                    "remediation": "Open URL manually or continue in a fresh cooled session.",
                 })
-                if status == "OK" and not raw_cards and not parsed_cards and hints and task.get("flights"):
-                    best_h = hints[0]
-                    dep_iata_fb = route_parts[0][:3] if route_parts and route_parts[0] else ""
-                    arr_iata_fb = route_parts[-1][:3] if len(route_parts) >= 2 and route_parts[-1] else ""
-                    it_entry: dict[str, Any] = {
-                        "itinerary_id": f"cdp-{idx+1:02d}-{re.sub(r'[^a-z0-9]+', '-', src.lower()).strip('-')}",
-                        "purchase_structure": "SINGLE",
-                        "flights": list(task["flights"]),
-                        "tickets": [{
-                            "seller": src, "seller_type": "METASEARCH" if src == "Google Flights" else "OTA",
-                            "verification_tier": "REFRESHED", "currency": best_h["currency"], "price_orig": best_h["price_orig"],
-                            "baggage_summary": "Verify on booking page (CDP L1/L2 capture)", "checked_baggage_included": False,
-                            "booking_url": active_url, "evidence_path": ev_path_str,
-                        }],
-                    }
-                    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", dep_date):
-                        it_entry["dep_date"] = dep_date
-                    if dep_iata_fb:
-                        it_entry["dep_iata"] = dep_iata_fb
-                    if arr_iata_fb:
-                        it_entry["arr_iata"] = arr_iata_fb
-                    extra_itineraries.append(it_entry)
 
-            if starved_followups and "Google Flights" not in blocked_sources:
+            def _execute_stage_tasks(stage_list: list[dict[str, Any]], *, step_offset: int, total_n: int) -> None:
+                nonlocal date_resolution_failed_count
+                for local_idx, task in enumerate(stage_list):
+                    idx = step_offset + local_idx
+                    src = str(task.get("source") or "Browser")
+                    active_url = str(task["url"])
+                    u_host = _host_key_for_url(active_url)
+                    if src in blocked_sources:
+                        _record_skip(task, "SKIPPED_SOURCE_BLOCKED", f"{src} hit CAPTCHA/anti-bot earlier")
+                        continue
+                    if u_host and u_host in blocked_login_hosts:
+                        _record_skip(task, "SKIPPED_HOST_LOGIN_WALL", f"Host {u_host} hit LOGIN_WALL earlier (POS-scoped halt)")
+                        continue
+                    if src == "Trip.com" and trip_queries_run >= effective_max_trip_views:
+                        _record_skip(task, "SKIPPED_SESSION_CAP", f"Trip.com L1/L2 view cap ({effective_max_trip_views}) reached (anti-bot budget guard).")
+                        continue
+                    if idx > 0 and delay_max > 0:
+                        time.sleep(random.uniform(max(0.0, float(delay_min)), max(float(delay_min), float(delay_max))))
+                    try:
+                        sys.stderr.write(f"[flight-monitor] verify-cdp {idx+1}/{max(total_n, idx+1)} {src} {task.get('route')} {task.get('date')}\n")
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+
+                    fallback_used = False
+                    settle_s = 0.0 if delay_max <= 0 else 4.0
+                    info, status, reason, retries_used = _navigate_with_transient_retry(
+                        ws, active_url, settle=settle_s, is_trip=(src == "Trip.com")
+                    )
+
+                    if status == "OOPS_ERROR" and task.get("url_fallback") and str(task["url_fallback"]).strip() != active_url:
+                        active_url = str(task["url_fallback"])
+                        fallback_used = True
+                        if delay_max > 0:
+                            time.sleep(1.5)
+                        info, status, reason, retries_used = _navigate_with_transient_retry(
+                            ws, active_url, settle=settle_s, is_trip=(src == "Trip.com")
+                        )
+
+                    p_struct = "ROUND_TRIP" if str(task.get("ret_date") or "").strip() else "ONE_WAY"
+                    if status == "SKIPPED_SESSION_CAP":
+                        _record_skip(task, status, reason)
+                        continue
+
+                    if status == "BLOCKED_BY_CAPTCHA":
+                        blocked_sources.add(src)
+                        landed_src = _source_key_for_url(str(info.get("url") or ""), src)
+                        if landed_src:
+                            blocked_sources.add(landed_src)
+                        checks.append({**task, "active_url": active_url, "fallback_used": fallback_used, "status": status, "reason": reason})
+                        coverage_rows.append({
+                            "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": p_struct,
+                            "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
+                            "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1, "status": status,
+                            "queried_at_utc": now_iso, "evidence": active_url, "error_detail": reason, "remediation": "Open URL manually in Chrome without automation.",
+                        })
+                        continue
+
+                    if status == "LOGIN_WALL":
+                        # POS/host-scoped halt: does NOT block other POS/hosts or alternate international sites
+                        if u_host:
+                            blocked_login_hosts.add(u_host)
+                        landed_h = _host_key_for_url(str(info.get("url") or ""))
+                        if landed_h:
+                            blocked_login_hosts.add(landed_h)
+                        checks.append({**task, "active_url": active_url, "fallback_used": fallback_used, "status": status, "reason": reason})
+                        coverage_rows.append({
+                            "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": p_struct,
+                            "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
+                            "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1, "status": status,
+                            "queried_at_utc": now_iso, "evidence": active_url, "error_detail": reason, "remediation": "Switch to guest/global POS or check manually.",
+                        })
+                        continue
+
+                    if status in ("TIMEOUT_RETRY_EXHAUSTED", "BLOCKED_BY_ACCESS_DENIED", "FAILED", "OOPS_ERROR"):
+                        checks.append({**task, "active_url": active_url, "fallback_used": fallback_used, "status": status, "reason": reason, "retries": retries_used})
+                        coverage_rows.append({
+                            "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": p_struct,
+                            "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
+                            "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1 + retries_used, "status": status,
+                            "queried_at_utc": now_iso, "evidence": active_url, "error_detail": reason, "remediation": "Verify manually if needed.",
+                        })
+                        continue
+
+                    raw_cards = list(info.get("raw_cards") or []) if isinstance(info.get("raw_cards"), list) else []
+                    trip_sorts: list[str] = []
+                    if status == "OK" and src == "Trip.com":
+                        tr_prep = _prepare_trip_com_cheapest_view(ws, settle_seconds=0.0 if delay_max <= 0 else 2.2)
+                        trip_sorts = list(tr_prep.get("sort_tabs") or [])
+                        tr_bt = str(tr_prep.get("body_text") or "")
+                        if tr_bt or tr_prep.get("has_captcha_dom"):
+                            post_st, post_rsn = detect_page_status(
+                                "", tr_bt, active_url, has_captcha_dom=bool(tr_prep.get("has_captcha_dom"))
+                            )
+                            if post_st == "BLOCKED_BY_CAPTCHA":
+                                blocked_sources.add(src)
+                                checks.append({**task, "active_url": active_url, "fallback_used": fallback_used, "status": post_st, "reason": post_rsn})
+                                coverage_rows.append({
+                                    "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": p_struct,
+                                    "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
+                                    "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1 + retries_used, "status": post_st,
+                                    "queried_at_utc": now_iso, "evidence": active_url, "error_detail": post_rsn, "remediation": "Open URL manually in Chrome without automation.",
+                                })
+                                continue
+                            if post_st == "LOGIN_WALL":
+                                if u_host:
+                                    blocked_login_hosts.add(u_host)
+                                checks.append({**task, "active_url": active_url, "fallback_used": fallback_used, "status": post_st, "reason": post_rsn})
+                                coverage_rows.append({
+                                    "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": p_struct,
+                                    "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
+                                    "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1 + retries_used, "status": post_st,
+                                    "queried_at_utc": now_iso, "evidence": active_url, "error_detail": post_rsn, "remediation": "Switch to guest/global POS or check manually.",
+                                })
+                                continue
+                            if post_st in ("BLOCKED_BY_ACCESS_DENIED", "OOPS_ERROR"):
+                                checks.append({**task, "active_url": active_url, "fallback_used": fallback_used, "status": post_st, "reason": post_rsn})
+                                coverage_rows.append({
+                                    "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": p_struct,
+                                    "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
+                                    "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1 + retries_used, "status": post_st,
+                                    "queried_at_utc": now_iso, "evidence": active_url, "error_detail": post_rsn, "remediation": "Verify manually if needed.",
+                                })
+                                continue
+                        if not tr_prep.get("reset_confirmed"):
+                            rem_f = tr_prep.get("remaining_active_filters") or []
+                            fail_rsn = f"Trip.com filter reset / Cheapest view unconfirmed ({tr_prep.get('error') or rem_f or 'missing Cheapest sort tab'}); refusing pre-reset cards as bare lowest."
+                            checks.append({
+                                **task, "active_url": active_url, "fallback_used": fallback_used,
+                                "status": "FILTER_RESET_FAILED", "reason": fail_rsn, "trip_sort_tabs": trip_sorts,
+                                "cards_parsed": 0, "raw_cards_count": len(raw_cards),
+                            })
+                            coverage_rows.append({
+                                "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": p_struct,
+                                "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
+                                "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1 + retries_used, "status": "FILTER_RESET_FAILED",
+                                "queried_at_utc": now_iso, "evidence": active_url, "error_detail": fail_rsn, "remediation": "Re-open Trip.com and manually uncheck Nonstop/Checked baggage.",
+                            })
+                            continue
+                        raw_cards = list(tr_prep.get("heads") or [])
+
+                    ev_path_str = ""
+                    if status == "OK" and evidence_dir is not None:
+                        safe_id = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{idx+1:02d}_{src}_{task.get('route')}_{task.get('date')}").strip("_")
+                        ev_path_str = _capture_screenshot_png(ws, evidence_dir / f"{safe_id}.png", page_timeout=page_timeout, full_page=True)
+
+                    page_ccy = detect_page_currency(info.get("text", ""), url=info.get("url", "") or active_url, explicit_hint=str(info.get("page_currency") or ""))
+                    if not page_ccy and src == "Google Flights" and raw_cards:
+                        yen_nums = [float(m.replace(",", "")) for m in re.findall(r"[¥￥]\s*([0-9][0-9,]{2,7})", "\n".join(raw_cards[:20]))]
+                        if yen_nums:
+                            page_ccy = "JPY" if sorted(yen_nums)[len(yen_nums) // 2] >= 15000.0 else "CNY"
+
+                    dep_date, ret_date = _resolve_task_dates(task, active_url)
+                    if status == "OK" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", dep_date):
+                        # R2-P0-11: NEVER record DATE_RESOLUTION_FAILED as NO_FARE!
+                        date_resolution_failed_count += 1
+                        dr_rsn = f"Unable to resolve exact departure date from task ({task.get('date')!r}) or URL"
+                        checks.append({
+                            **task, "active_url": active_url, "fallback_used": fallback_used,
+                            "status": "DATE_RESOLUTION_FAILED", "reason": dr_rsn, "cards_parsed": 0, "raw_cards_count": len(raw_cards),
+                        })
+                        coverage_rows.append({
+                            "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": p_struct,
+                            "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
+                            "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1 + retries_used,
+                            "status": "DATE_RESOLUTION_FAILED", "queried_at_utc": now_iso, "evidence": ev_path_str or active_url,
+                            "error_detail": dr_rsn, "remediation": "Expand concrete per-date task URLs before verification.",
+                        })
+                        continue
+
+                    eff_p_struct = "ROUND_TRIP" if ret_date else "ONE_WAY"
+                    route_parts = [p.strip().upper() for p in re.split(r"<->|->|→|⇄", str(task.get("route") or "")) if p.strip()]
+                    route_orig = route_parts[0] if route_parts else ""
+                    route_dest = route_parts[-1] if len(route_parts) >= 2 else ""
+
+                    parsed_cards: list[dict[str, Any]] = []
+                    if status == "OK" and raw_cards and re.fullmatch(r"\d{4}-\d{2}-\d{2}", dep_date):
+                        if src == "Google Flights":
+                            parsed_cards = parse_google_flights_cards(raw_cards, dep_date, page_ccy)
+                            dir_side_g = str(task.get("direction_side") or ("destinations" if task.get("destinations") else "origins"))
+                            if starvation_followup and len(raw_cards) >= 295:
+                                if dir_side_g == "destinations":
+                                    batch_hubs = [str(d).strip().upper() for d in (task.get("destinations") or []) if len(str(d).strip()) == 3]
+                                    if len(batch_hubs) > 1:
+                                        for h_code in batch_hubs:
+                                            cnt_h = sum(1 for c in parsed_cards if c["arr_iata"] == h_code)
+                                            if cnt_h <= 10:
+                                                starved_followups.append({
+                                                    "hub": h_code, "date": dep_date, "ret_date": ret_date,
+                                                    "direction_side": "destinations",
+                                                    "gf_origin_tokens": list(task.get("gf_origin_tokens") or task.get("origins") or []),
+                                                    "cabin": str(task.get("cabin") or plan_q.get("cabin") or "ECONOMY"),
+                                                    "adults": int(task.get("adults") or plan_q.get("adults") or 1),
+                                                    "batch_no": task.get("batch_no", 0), "count": cnt_h,
+                                                })
+                                else:
+                                    batch_hubs = [str(o).strip().upper() for o in (task.get("origins") or []) if len(str(o).strip()) == 3]
+                                    if len(batch_hubs) > 1:
+                                        for h_code in batch_hubs:
+                                            cnt_h = sum(1 for c in parsed_cards if c["dep_iata"] == h_code)
+                                            if cnt_h <= 10:
+                                                starved_followups.append({
+                                                    "hub": h_code, "date": dep_date, "ret_date": ret_date,
+                                                    "direction_side": "origins",
+                                                    "gf_dest_tokens": list(task.get("gf_dest_tokens") or ([task.get("destination_query")] if task.get("destination_query") else [])),
+                                                    "cabin": str(task.get("cabin") or plan_q.get("cabin") or "ECONOMY"),
+                                                    "adults": int(task.get("adults") or plan_q.get("adults") or 1),
+                                                    "batch_no": task.get("batch_no", 0), "count": cnt_h,
+                                                })
+                        else:
+                            dir_side_t = str(task.get("direction_side") or "")
+                            exp_hub = str(task.get("hub") or "").strip().upper()
+                            anc_set = {str(a).strip().upper() for a in (task.get("anchor_iatas") or []) if len(str(a).strip()) == 3}
+                            if not dir_side_t:
+                                if exp_hub and exp_hub == route_dest and route_orig != exp_hub:
+                                    dir_side_t = "destinations"
+                                else:
+                                    dir_side_t = "origins"
+                            if dir_side_t == "destinations":
+                                parsed_cards = parse_trip_com_cards(
+                                    raw_cards, dep_date,
+                                    expected_dep_iata="",
+                                    allowed_dep_iatas=anc_set or None,
+                                    allowed_arr_iatas={exp_hub} if len(exp_hub) == 3 else None,
+                                    page_currency=page_ccy or "CNY",
+                                )
+                            else:
+                                parsed_cards = parse_trip_com_cards(
+                                    raw_cards, dep_date,
+                                    expected_dep_iata=exp_hub if len(exp_hub) == 3 else (route_orig if len(route_orig) == 3 else ""),
+                                    allowed_arr_iatas=anc_set or None,
+                                    page_currency=page_ccy or "CNY",
+                                )
+                        for pc in parsed_cards:
+                            pc["ret_date"] = ret_date
+                            pc["trip_type"] = eff_p_struct
+                            pc["booking_url"] = active_url
+                            pc["evidence_path"] = ev_path_str
+                        parsed_cards = [pc for pc in parsed_cards if _card_passes_cutoffs(pc)]
+                        captured_cards.extend(parsed_cards)
+
+                    hint_text = str(info.get("card_text") or "").strip() or info.get("text", "")
+                    hints = extract_fare_hints_from_text(hint_text, source=src, url=info.get("url", "") or active_url, page_currency=page_ccy) if status == "OK" else []
+                    checks.append({
+                        **task, "active_url": active_url, "fallback_used": fallback_used, "status": status, "reason": reason,
+                        "title": info.get("title") or "", "page_currency": page_ccy, "evidence_path": ev_path_str,
+                        "cards_parsed": len(parsed_cards), "raw_cards_count": len(raw_cards), "trip_sort_tabs": trip_sorts, "fare_hints": hints[:5],
+                    })
+                    coverage_rows.append({
+                        "unit_key": f"{src}|CDP|{task.get('route')}|{task.get('date')}", "source": src, "purchase_structure": eff_p_struct,
+                        "dep_iata": str(task.get("route") or "").split("->")[0][:3], "dest_scope": str(task.get("route") or "").split("->")[-1][:3],
+                        "date_cond": str(task.get("date") or ""), "planned": 1, "attempted": 1 + retries_used,
+                        "status": "PRICED" if (status == "OK" and parsed_cards) else ("NO_FARE" if status == "OK" else status),
+                        "queried_at_utc": now_iso, "evidence": ev_path_str or active_url, "error_detail": reason, "remediation": "",
+                    })
+
+            # Stage 1: Execute ALL Google Flights batches/targets FIRST
+            _execute_stage_tasks(gf_stage_tasks, step_offset=0, total_n=len(tasks))
+
+            # Stage 1b: Resolve ALL GF 300-card starved follow-ups BEFORE Trip.com starts, writing complete checks + coverage for EVERY outcome!
+            if starved_followups:
                 import search_engine as se
 
-                seen_sf: set[tuple[str, str]] = set()
+                seen_sf: set[tuple[str, str, str, str]] = set()
                 for sf in starved_followups:
-                    sf_k = (sf["hub"], sf["date"])
-                    dest_q = str(sf.get("destination_query") or "").strip()
-                    if sf_k in seen_sf or not dest_q or len(seen_sf) >= 6:
+                    sf_dir = str(sf.get("direction_side") or "origins")
+                    sf_ret = str(sf.get("ret_date") or "")
+                    sf_dt_disp = f"{sf['date']}..{sf_ret}" if sf_ret else sf["date"]
+                    sf_p_struct = "ROUND_TRIP" if sf_ret else "ONE_WAY"
+                    sf_k = (sf_dir, sf["hub"], sf["date"], sf_ret)
+                    if sf_k in seen_sf:
                         continue
                     seen_sf.add(sf_k)
+                    if "Google Flights" in blocked_sources:
+                        unexecuted_starved_followups.append({**sf, "reason": "SKIPPED_SOURCE_BLOCKED"})
+                        checks.append({"kind": "GF_STARVED_FOLLOWUP", "source": "Google Flights", "hub": sf["hub"], "date": sf_dt_disp, "status": "SKIPPED_SOURCE_BLOCKED", "reason": "Google Flights hit CAPTCHA earlier"})
+                        coverage_rows.append({
+                            "unit_key": f"Google Flights|CDP|STARVED:{sf['hub']}|{sf_dt_disp}", "source": "Google Flights", "purchase_structure": sf_p_struct,
+                            "dep_iata": sf["hub"], "dest_scope": sf["hub"], "date_cond": sf_dt_disp, "planned": 1, "attempted": 0,
+                            "status": "SKIPPED_SOURCE_BLOCKED", "queried_at_utc": now_iso, "evidence": "", "error_detail": "Google Flights blocked earlier", "remediation": "Open solo URL manually.",
+                        })
+                        continue
                     if delay_max > 0:
                         time.sleep(max(1.5, float(delay_min)))
-                    u_sf = se.build_google_flights_url([{"origin": sf["hub"], "destination": dest_q, "date": sf["date"]}], currency=None, tfu="EgoIABABGAAgAigB")
-                    info_sf = _navigate_and_inspect(ws, u_sf, page_timeout=page_timeout, settle_seconds=0.0 if delay_max <= 0 else 3.8)
-                    st_sf, _ = detect_page_status(info_sf.get("title", ""), info_sf.get("text", ""), info_sf.get("url", ""))
+                    try:
+                        if sf_dir == "destinations":
+                            orig_toks = [t for t in (sf.get("gf_origin_tokens") or []) if str(t).strip()]
+                            if not orig_toks:
+                                unexecuted_starved_followups.append({**sf, "reason": "MISSING_ORIGIN_TOKENS"})
+                                continue
+                            legs_sf = [{"origin": orig_toks if len(orig_toks) > 1 else orig_toks[0], "destination": sf["hub"], "date": sf["date"]}]
+                            if sf_ret:
+                                legs_sf.append({"origin": sf["hub"], "destination": orig_toks if len(orig_toks) > 1 else orig_toks[0], "date": sf_ret})
+                        else:
+                            dest_toks = [t for t in (sf.get("gf_dest_tokens") or []) if str(t).strip()]
+                            if not dest_toks:
+                                unexecuted_starved_followups.append({**sf, "reason": "MISSING_DEST_TOKENS"})
+                                continue
+                            legs_sf = [{"origin": sf["hub"], "destination": dest_toks if len(dest_toks) > 1 else dest_toks[0], "date": sf["date"]}]
+                            if sf_ret:
+                                legs_sf.append({"origin": dest_toks if len(dest_toks) > 1 else dest_toks[0], "destination": sf["hub"], "date": sf_ret})
+                        u_sf = se.build_google_flights_url(
+                            legs_sf,
+                            cabin=str(sf.get("cabin") or "ECONOMY"),
+                            adults=int(sf.get("adults") or 1),
+                            currency=None,
+                            tfu=se.GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                        )
+                    except Exception as exc_sf:
+                        unexecuted_starved_followups.append({**sf, "reason": f"URL_BUILD_FAILED:{exc_sf}"})
+                        continue
+                    info_sf, st_sf, rsn_sf, sf_retries = _navigate_with_transient_retry(ws, u_sf, settle=0.0 if delay_max <= 0 else 3.8, is_trip=False)
+                    if st_sf == "BLOCKED_BY_CAPTCHA":
+                        blocked_sources.add("Google Flights")
+                        unexecuted_starved_followups.append({**sf, "url": u_sf, "reason": st_sf})
+                        checks.append({"kind": "GF_STARVED_FOLLOWUP", "source": "Google Flights", "hub": sf["hub"], "date": sf_dt_disp, "url": u_sf, "status": st_sf, "reason": rsn_sf})
+                        coverage_rows.append({
+                            "unit_key": f"Google Flights|CDP|STARVED:{sf['hub']}|{sf_dt_disp}", "source": "Google Flights", "purchase_structure": sf_p_struct,
+                            "dep_iata": sf["hub"], "dest_scope": sf["hub"], "date_cond": sf_dt_disp, "planned": 1, "attempted": 1 + sf_retries,
+                            "status": st_sf, "queried_at_utc": now_iso, "evidence": u_sf, "error_detail": rsn_sf, "remediation": "Open URL manually without automation.",
+                        })
+                        continue
+                    if st_sf != "OK":
+                        unexecuted_starved_followups.append({**sf, "url": u_sf, "reason": st_sf, "error": rsn_sf})
+                        checks.append({"kind": "GF_STARVED_FOLLOWUP", "source": "Google Flights", "hub": sf["hub"], "date": sf_dt_disp, "url": u_sf, "status": st_sf, "reason": rsn_sf, "retries": sf_retries})
+                        coverage_rows.append({
+                            "unit_key": f"Google Flights|CDP|STARVED:{sf['hub']}|{sf_dt_disp}", "source": "Google Flights", "purchase_structure": sf_p_struct,
+                            "dep_iata": sf["hub"], "dest_scope": sf["hub"], "date_cond": sf_dt_disp, "planned": 1, "attempted": 1 + sf_retries,
+                            "status": st_sf, "queried_at_utc": now_iso, "evidence": u_sf, "error_detail": rsn_sf, "remediation": "Re-verify starved solo hub manually.",
+                        })
+                        continue
                     raw_sf = list(info_sf.get("raw_cards") or []) if isinstance(info_sf.get("raw_cards"), list) else []
-                    if st_sf == "OK" and raw_sf:
+                    parsed_sf_cnt = 0
+                    if raw_sf:
                         ccy_sf = detect_page_currency(info_sf.get("text", ""), url=u_sf, explicit_hint=str(info_sf.get("page_currency") or "")) or "JPY"
                         for c_sf in parse_google_flights_cards(raw_sf, sf["date"], ccy_sf):
+                            c_sf["ret_date"] = sf_ret
+                            c_sf["trip_type"] = sf_p_struct
                             c_sf["booking_url"] = u_sf
                             c_sf["evidence_path"] = ""
-                            captured_cards.append(c_sf)
+                            if _card_passes_cutoffs(c_sf):
+                                captured_cards.append(c_sf)
+                                parsed_sf_cnt += 1
+                    checks.append({
+                        "kind": "GF_STARVED_FOLLOWUP", "source": "Google Flights", "hub": sf["hub"],
+                        "date": sf_dt_disp, "url": u_sf, "status": "OK", "reason": "", "cards_parsed": parsed_sf_cnt, "raw_cards_count": len(raw_sf),
+                    })
+                    coverage_rows.append({
+                        "unit_key": f"Google Flights|CDP|STARVED:{sf['hub']}|{sf_dt_disp}", "source": "Google Flights", "purchase_structure": sf_p_struct,
+                        "dep_iata": sf["hub"], "dest_scope": sf["hub"], "date_cond": sf_dt_disp, "planned": 1, "attempted": 1 + sf_retries,
+                        "status": "PRICED" if parsed_sf_cnt > 0 else "NO_FARE",
+                        "queried_at_utc": now_iso, "evidence": u_sf, "error_detail": "", "remediation": "",
+                    })
 
-            seen_card_dedup: set[tuple[str, str, str, str, str, str, float]] = set()
+            # Stage 2 (R1 Post-GF Targeted Trip.com): respect search_mode (browser_only keeps Rule A scope!), preserve stops/via/RT/fx_snapshot!
+            trip_enabled_by_sources = (not sources) or ("trip_com" in {_norm_src_token(s) for s in sources})
+            remaining_trip_budget = max(0, int(max_items) - len(gf_stage_tasks))
+            plan_search_mode = str(plan.get("search_mode") or plan_q.get("search_mode") or ("browser_only" if isinstance(plan.get("stage2_deep_dive"), dict) else "hybrid")).strip().lower()
+            if trip_enabled_by_sources and remaining_trip_budget > 0 and (trip_stage_tasks or (scope in ("trip", "all") and plan_q and plan_search_mode != "browser_only")):
+                import search_engine as se
+
+                final_trip_tasks: list[dict[str, Any]] = []
+                q_origs_p = list(plan_q.get("base_origins") or plan_q.get("origins") or [])
+                q_dests_p = list(plan_q.get("base_destinations") or plan_q.get("destinations") or [])
+                is_regional_q = (len(q_origs_p) > 12 or len(q_dests_p) > 12) and bool(plan_q.get("departure_date"))
+                if is_regional_q and scope in ("trip", "all") and plan_search_mode != "browser_only":
+                    gf_synth_its: list[dict[str, Any]] = []
+                    for c_gf in captured_cards:
+                        if c_gf.get("source") != "Google Flights":
+                            continue
+                        n_st_g = max(0, int(c_gf.get("stops") or 0))
+                        vias_g = [str(v).upper() for v in (c_gf.get("via_iatas") or []) if len(str(v).strip()) == 3]
+                        # Preserve real stops count so max_stops=0 is NEVER fooled by flattened 1-segment synthetic cards!
+                        if n_st_g == 0:
+                            out_segs_g = [{
+                                "dep_iata": c_gf["dep_iata"], "arr_iata": c_gf["arr_iata"],
+                                "dep_local": f"{c_gf['dep_date']}T{c_gf['dep_hm']}:00",
+                                "arr_local": f"{c_gf['arr_date']}T{c_gf['arr_hm']}:00",
+                            }]
+                        else:
+                            chain_g = [c_gf["dep_iata"]] + [vias_g[k] if k < len(vias_g) else f"X{k+1}X" for k in range(n_st_g)] + [c_gf["arr_iata"]]
+                            out_segs_g = [
+                                {
+                                    "dep_iata": chain_g[k], "arr_iata": chain_g[k + 1],
+                                    "dep_local": f"{c_gf['dep_date']}T{c_gf['dep_hm']}:00",
+                                    "arr_local": f"{c_gf['arr_date']}T{c_gf['arr_hm']}:00",
+                                }
+                                for k in range(len(chain_g) - 1)
+                            ]
+                        legs_g_s: list[dict[str, Any]] = [{"leg_id": "out", "segments": out_segs_g}]
+                        if c_gf.get("ret_date"):
+                            legs_g_s.append({"leg_id": "in", "segments": [{
+                                "dep_iata": c_gf["arr_iata"], "arr_iata": c_gf["dep_iata"],
+                                "dep_local": f"{c_gf['ret_date']}T10:00:00", "arr_local": f"{c_gf['ret_date']}T22:00:00",
+                            }]})
+                        gf_synth_its.append({
+                            "legs": legs_g_s,
+                            "tickets": [{"seller": "Google Flights", "currency": c_gf["currency"], "price_orig": c_gf["price_orig"]}],
+                        })
+                    synth_base: dict[str, Any] = {"query": plan_q, "itineraries": list(base_itineraries or []), "browser_verification_plan": plan}
+                    if isinstance(plan.get("fx_snapshot"), dict) and plan["fx_snapshot"]:
+                        synth_base["fx_snapshot"] = plan["fx_snapshot"]
+                    dyn_shortlist = se.build_post_gf_trip_shortlist(
+                        synth_base,
+                        [{"itineraries": gf_synth_its}],
+                        max_hubs=se.TRIP_COM_MAX_HUBS,
+                        max_views=effective_max_trip_views,
+                    )
+                    allowed_hubs_dyn = [str(row.get("hub") or "").strip().upper() for row in (dyn_shortlist.get("trip_com_schedule") or []) if row.get("hub")]
+                    allowed_hub_set = set(allowed_hubs_dyn)
+                    seen_u_tr2: set[str] = set()
+                    for t_tg in trip_stage_tasks:
+                        if t_tg.get("kind") != "TRIP_COM_TARGET":
+                            continue
+                        h_tg = str(t_tg.get("hub") or "").strip().upper()
+                        if not h_tg:
+                            h_tg, _, _ = _infer_route_hub_and_dir(
+                                str(t_tg.get("route") or ""), plan_q, leg_hint=str(t_tg.get("leg") or ""), url=str(t_tg.get("url") or "")
+                            )
+                            t_tg["hub"] = h_tg
+                        # Never let blank-hub targets silently bypass the <=20 hub / non-LCC shortlist!
+                        if not h_tg or h_tg not in allowed_hub_set:
+                            continue
+                        u_tg = str(t_tg.get("url") or "").strip()
+                        if u_tg and u_tg not in seen_u_tr2:
+                            seen_u_tr2.add(u_tg)
+                            final_trip_tasks.append(t_tg)
+                    for dyn_t in collect_plan_tasks(dyn_shortlist, scope="trip", max_items=100000, sources=["trip_com"]):
+                        u_dt = str(dyn_t.get("url") or "").strip()
+                        if u_dt and u_dt not in seen_u_tr2:
+                            seen_u_tr2.add(u_dt)
+                            final_trip_tasks.append(dyn_t)
+                else:
+                    # Rule A browser_only OR non-regional plan: seed obs_hub_cny from BOTH base_itineraries and captured_cards, strictly enforce <=20 hubs!
+                    obs_hub_cny: dict[str, float] = {}
+                    for b_it in (base_itineraries or []):
+                        if not isinstance(b_it, dict):
+                            continue
+                        b_tks = [t for t in (b_it.get("tickets") or []) if isinstance(t, dict)]
+                        b_tot = 0.0
+                        ok_b = bool(b_tks)
+                        for bt in b_tks:
+                            try:
+                                bc = str(bt.get("currency") or "").strip().upper()
+                                bp = float(str(bt.get("price_orig") or 0).replace(",", ""))
+                                if not bc or bp <= 0:
+                                    ok_b = False
+                                    break
+                                b_tot += bp * _APPROX_TO_CNY.get(bc, 7.25)
+                            except Exception:
+                                ok_b = False
+                                break
+                        if ok_b and b_tot > 0:
+                            b_segs = [s for lg in (b_it.get("legs") or []) for s in (lg.get("segments") or [])]
+                            if b_segs:
+                                for ap_k in (str(b_segs[0].get("dep_iata") or "").upper(), str(b_segs[-1].get("arr_iata") or "").upper()):
+                                    if ap_k and (ap_k not in obs_hub_cny or b_tot < obs_hub_cny[ap_k]):
+                                        obs_hub_cny[ap_k] = b_tot
+                    for c_obs in captured_cards:
+                        c_est = float(c_obs.get("price_orig") or 0) * _APPROX_TO_CNY.get(str(c_obs.get("currency") or "CNY").upper(), 7.25)
+                        if c_est > 0:
+                            for ap_k in (str(c_obs.get("dep_iata") or "").upper(), str(c_obs.get("arr_iata") or "").upper()):
+                                if ap_k and (ap_k not in obs_hub_cny or c_est < obs_hub_cny[ap_k]):
+                                    obs_hub_cny[ap_k] = c_est
+                    if obs_hub_cny:
+                        trip_stage_tasks.sort(
+                            key=lambda t: (
+                                0 if t.get("kind") == "TRIP_COM_TARGET" else 1,
+                                obs_hub_cny.get(str(t.get("hub") or "").upper(), 999999.0),
+                            )
+                        )
+                    seen_tr_hubs: list[str] = []
+                    for t_tr in trip_stage_tasks:
+                        h_tr = str(t_tr.get("hub") or "").strip().upper()
+                        if not h_tr:
+                            h_tr, _, _ = _infer_route_hub_and_dir(
+                                str(t_tr.get("route") or ""), plan_q, leg_hint=str(t_tr.get("leg") or ""), url=str(t_tr.get("url") or "")
+                            )
+                            t_tr["hub"] = h_tr
+                        # Blank-hub target counts as its own slot key so it can NEVER bypass <=20 hub budget!
+                        slot_key = h_tr or f"URL:{str(t_tr.get('url') or '')[:48]}"
+                        if slot_key not in seen_tr_hubs:
+                            if len(seen_tr_hubs) >= se.TRIP_COM_MAX_HUBS:
+                                unexecuted_tasks.append({
+                                    "kind": t_tr.get("kind"), "source": "Trip.com", "route": t_tr.get("route"),
+                                    "date": t_tr.get("date"), "url": t_tr.get("url"), "reason": "OVER_20_HUB_CAP",
+                                })
+                                continue
+                            seen_tr_hubs.append(slot_key)
+                        final_trip_tasks.append(t_tr)
+                if len(final_trip_tasks) > remaining_trip_budget:
+                    for tr_ov in final_trip_tasks[remaining_trip_budget:]:
+                        unexecuted_tasks.append({
+                            "kind": tr_ov.get("kind"), "source": "Trip.com", "route": tr_ov.get("route"),
+                            "date": tr_ov.get("date"), "url": tr_ov.get("url"), "reason": "TRUNCATED_BY_MAX_ITEMS",
+                        })
+                    final_trip_tasks = final_trip_tasks[:remaining_trip_budget]
+                _execute_stage_tasks(final_trip_tasks, step_offset=len(gf_stage_tasks), total_n=len(gf_stage_tasks) + len(final_trip_tasks))
+
+            # Deduplicate captured cards using full route + dep/ret/arr dates + currency + price key (R2-P1-22)
+            seen_card_dedup: set[tuple[str, str, str, str, str, str, str, str, str, float]] = set()
             for idx_c, c in enumerate(captured_cards, 1):
-                dk = (c["source"], c["dep_iata"], c["arr_iata"], c["dep_date"], c["dep_hm"], c["arr_hm"], round(float(c["price_orig"]), 2))
+                c_ret = str(c.get("ret_date") or "")
+                dk = (
+                    c["source"], c["dep_iata"], c["arr_iata"], c["dep_date"], c_ret,
+                    c["dep_hm"], c["arr_hm"], c["arr_date"], c["currency"], round(float(c["price_orig"]), 2),
+                )
                 if dk in seen_card_dedup:
                     continue
                 seen_card_dedup.add(dk)
                 est_cny = float(c["price_orig"]) * _APPROX_TO_CNY.get(c["currency"], 7.25)
                 matched_it = match_card_to_base(c, base_index, airports=airports) if base_itineraries else None
+                tk_bag_fields: dict[str, Any] = {"baggage_summary": c["bag_note"]}
+                if isinstance(c.get("checked_bag"), bool):
+                    tk_bag_fields["checked_bag_included"] = c["checked_bag"]
+                    tk_bag_fields["checked_baggage_included"] = c["checked_bag"]
                 if matched_it is not None:
                     m_id = str(matched_it.get("itinerary_id") or "")
                     if m_id and (m_id not in matched_peer_cny_by_base_id or est_cny < matched_peer_cny_by_base_id[m_id]):
                         matched_peer_cny_by_base_id[m_id] = est_cny
                     extra_itineraries.append({
                         "itinerary_id": f"br-match-{idx_c:04d}-{c['source'][:2].lower()}-{c['dep_iata'].lower()}-{c['dep_date'].replace('-', '')}",
+                        "dep_date": c["dep_date"], **({"return_date": c_ret} if c_ret else {}),
+                        "dep_iata": c["dep_iata"], "arr_iata": c["arr_iata"],
                         "purchase_structure": matched_it.get("purchase_structure") or ("DIY2" if c["self_transfer"] else "SINGLE"),
                         "legs": json.loads(json.dumps(matched_it["legs"], ensure_ascii=False)),
                         "tickets": [{
                             "seller": c["source"], "seller_type": "METASEARCH" if c["source"] == "Google Flights" else "OTA",
                             "verification_tier": "REFRESHED", "currency": c["currency"], "price_orig": str(c["price_orig"]),
-                            "checked_bag_included": bool(c["checked_bag"]), "checked_baggage_included": bool(c["checked_bag"]),
-                            "baggage_summary": c["bag_note"], "booking_url": c["booking_url"], "evidence_path": c.get("evidence_path") or "",
+                            **tk_bag_fields, "booking_url": c["booking_url"], "evidence_path": c.get("evidence_path") or "",
                         }],
                     })
-                elif est_cny <= float(discover_new_max_cny):
+                elif discover_new_max_cny is None or est_cny <= float(discover_new_max_cny):
+                    # R2-P0-13 + P1-22: NEVER fabricate synthetic layover airports/times or 1-leg RT into ranked REFRESHED itineraries!
+                    # Preserve multi-stop or unmatched RT discoveries honestly as `unverified_browser_leads` for follow-up/L3 verification.
+                    if int(c.get("stops") or 0) >= 1 or bool(c_ret):
+                        unverified_browser_leads.append({
+                            "lead_id": f"br-lead-{idx_c:04d}-{c['source'][:2].lower()}-{c['dep_iata'].lower()}-{c['arr_iata'].lower()}-{c['dep_date'].replace('-', '')}",
+                            "source": c["source"],
+                            "trip_type": "ROUND_TRIP" if c_ret else "ONE_WAY",
+                            "dep_iata": c["dep_iata"], "arr_iata": c["arr_iata"],
+                            "dep_date": c["dep_date"], "ret_date": c_ret,
+                            "dep_hm": c["dep_hm"], "arr_hm": c["arr_hm"], "arr_date": c["arr_date"],
+                            "stops": int(c.get("stops") or 0),
+                            "via_iatas": list(c.get("via_iatas") or []),
+                            "airline": c.get("airline") or "", "carrier_code": c.get("carrier_code") or "XX",
+                            "self_transfer": bool(c.get("self_transfer")),
+                            "purchase_structure": "DIY2" if c.get("self_transfer") else "UNKNOWN",
+                            "currency": c["currency"], "price_orig": str(c["price_orig"]),
+                            "checked_bag_included": c.get("checked_bag"),
+                            "baggage_summary": c["bag_note"],
+                            "booking_url": c["booking_url"], "evidence_path": c.get("evidence_path") or "",
+                            "status": "NEEDS_PHYSICAL_SCHEDULE_VERIFY",
+                            "reason": "Unmatched round-trip card needs return-leg physical verification" if c_ret else "Unmatched multi-stop card lacks verified intermediate transfer schedule/flight numbers",
+                        })
+                        continue
                     segs_new = build_browser_discovered_segments(c, airports=airports)
                     if not segs_new:
                         continue
@@ -1534,138 +2594,377 @@ def run_cdp_verification(
                     new_seller_lbl = f"{c['source']} ({clean_al})" if clean_al else c["source"]
                     new_it: dict[str, Any] = {
                         "itinerary_id": f"br-new-{idx_c:04d}-{c['source'][:2].lower()}-{c['dep_iata'].lower()}-{c['dep_date'].replace('-', '')}",
-                        "purchase_structure": "DIY2" if (c["self_transfer"] or int(c["stops"]) >= 2) else "SINGLE",
+                        "dep_date": c["dep_date"], "dep_iata": c["dep_iata"], "arr_iata": c["arr_iata"],
+                        "purchase_structure": "DIY2" if c["self_transfer"] else "SINGLE",
+                        "self_transfer": bool(c["self_transfer"]),
                         "legs": [{"segments": segs_new}],
-                        "note": f"Browser discovery ({new_seller_lbl} · {c['stops']} stop(s))",
+                        "note": f"Browser discovery ({new_seller_lbl} · Nonstop)",
                         "tickets": [{
                             "seller": new_seller_lbl, "seller_type": "METASEARCH" if c["source"] == "Google Flights" else "OTA",
                             "verification_tier": "REFRESHED", "currency": c["currency"], "price_orig": str(c["price_orig"]),
-                            "checked_bag_included": bool(c["checked_bag"]), "checked_baggage_included": bool(c["checked_bag"]),
-                            "baggage_summary": c["bag_note"], "booking_url": c["booking_url"], "evidence_path": c.get("evidence_path") or "",
+                            **tk_bag_fields, "booking_url": c["booking_url"], "evidence_path": c.get("evidence_path") or "",
                         }],
                     }
-                    if int(c["stops"]) >= 1:
-                        new_it["visa_alt_tag"] = "⚠浏览器补抓方案(下单前请点击直链核实具体中转机场过境签与行李直挂)"
                     extra_itineraries.append(new_it)
+                else:
+                    filtered_by_budget_count += 1
 
-            if verify_l3 and base_itineraries and int(max_l3) > 0:
+            # Stage 3 (L3 Checkout Verification): Combine base + current-run discoveries, respect Airline->Kiwi->Trip priority,
+            # true page budget (`max_l3`), same-airline >=8-10s cooldown, redirect landing-domain CAPTCHA, & ticket-scoped risks!
+            l3_pool_raw = list(base_itineraries or []) + [it_x for it_x in extra_itineraries if str(it_x.get("itinerary_id") or "").startswith("br-new-")]
+            if verify_l3 and l3_pool_raw and int(max_l3) > 0:
+                def _ticket_est_cny(tk_x: dict[str, Any]) -> float:
+                    try:
+                        p0 = float(str(tk_x.get("price_orig") or 0).replace(",", ""))
+                        mf0 = float(str(tk_x.get("mandatory_fee_orig") or 0).replace(",", "")) if tk_x.get("mandatory_fee_orig") is not None else 0.0
+                        return (p0 + mf0) * _APPROX_TO_CNY.get(str(tk_x.get("currency") or "CNY").strip().upper(), 7.25)
+                    except Exception:
+                        return 999999.0
+
                 def _base_est_cny(it_b: dict[str, Any]) -> float:
                     tot = 0.0
                     for tk in it_b.get("tickets") or []:
-                        try:
-                            tot += float(str(tk.get("price_orig") or 0).replace(",", "")) * _APPROX_TO_CNY.get(str(tk.get("currency") or "CNY").strip().upper(), 7.25)
-                        except Exception:
+                        v_t = _ticket_est_cny(tk)
+                        if v_t >= 999999.0:
                             return 999999.0
+                        tot += v_t
                     return tot if tot > 0 else 999999.0
 
-                def _passes_dep_cutoff(it_b: dict[str, Any]) -> bool:
-                    if dep_cutoff_utc_cdp is None:
-                        return True
-                    try:
-                        s0_b = ((it_b.get("legs") or [{}])[0].get("segments") or [{}])[0]
-                        dl_b = str(s0_b.get("dep_local") or "").strip()
-                        if not dl_b:
-                            return True
-                        da_b = str(s0_b.get("dep_iata") or "").strip().upper()
-                        dtz_b = s0_b.get("dep_tz") or ((airports.get(da_b) or {}).get("tz") if da_b else None) or dep_after_tz_cdp
-                        return parse_dt_to_utc(dl_b, dtz_b) >= dep_cutoff_utc_cdp
-                    except Exception:
-                        return True
+                def _l3_source_priority(it_b: dict[str, Any]) -> int:
+                    """R1/R2 L3 order: 0=DIRECT_AIRLINE, 1=Kiwi, 2=Other OTA/Metasearch, 3=Trip.com."""
+                    best_p = 3
+                    for tk in it_b.get("tickets") or []:
+                        if not isinstance(tk, dict):
+                            continue
+                        st_u = str(tk.get("seller_type") or "").strip().upper()
+                        sl_l = str(tk.get("seller") or "").lower()
+                        u_l = str(tk.get("booking_url") or "").lower()
+                        if st_u in ("DIRECT_AIRLINE", "AIRLINE", "AIRLINE_DIRECT"):
+                            best_p = min(best_p, 0)
+                        elif "kiwi" in sl_l or "kiwi.com" in u_l:
+                            best_p = min(best_p, 1)
+                        elif "trip.com" in sl_l or "trip.com" in u_l:
+                            best_p = min(best_p, 3)
+                        else:
+                            best_p = min(best_p, 2)
+                    return best_p
 
-                base_sorted = [it_b for it_b in sorted(base_itineraries, key=_base_est_cny) if _passes_dep_cutoff(it_b)]
+                def _passes_both_cutoffs(it_b: dict[str, Any]) -> bool:
+                    lgs_b = it_b.get("legs") or []
+                    if not lgs_b:
+                        return True
+                    if dep_cutoff_utc_cdp is not None:
+                        try:
+                            s0_b = (lgs_b[0].get("segments") or [{}])[0]
+                            dl_b = str(s0_b.get("dep_local") or "").strip()
+                            if dl_b:
+                                da_b = str(s0_b.get("dep_iata") or "").strip().upper()
+                                dtz_b = s0_b.get("dep_tz") or ((airports.get(da_b) or {}).get("tz") if da_b else None) or dep_after_tz_cdp
+                                if parse_dt_to_utc(dl_b, dtz_b) < dep_cutoff_utc_cdp:
+                                    return False
+                        except Exception:
+                            pass
+                    if arr_cutoff_utc_cdp is not None:
+                        try:
+                            s_last_b = (lgs_b[-1].get("segments") or [{}])[-1]
+                            al_b = str(s_last_b.get("arr_local") or "").strip()
+                            if al_b:
+                                aa_b = str(s_last_b.get("arr_iata") or "").strip().upper()
+                                atz_b = s_last_b.get("arr_tz") or ((airports.get(aa_b) or {}).get("tz") if aa_b else None) or arr_before_tz_cdp
+                                if parse_dt_to_utc(al_b, atz_b) >= arr_cutoff_utc_cdp:
+                                    return False
+                        except Exception:
+                            pass
+                    return True
+
+                pool_eligible = [it_b for it_b in l3_pool_raw if _passes_both_cutoffs(it_b)]
+                pool_eligible.sort(key=lambda it_x: (_l3_source_priority(it_x), _base_est_cny(it_x)))
                 l3_cands: list[tuple[dict[str, Any], str]] = []
-                seen_l3_u: set[str] = set()
-                for it_b in base_sorted:
+                seen_l3_it: set[str] = set()
+                # Priority 1: >45% cross-source outliers first
+                for it_b in sorted(pool_eligible, key=_base_est_cny):
                     iid_b = str(it_b.get("itinerary_id") or "")
                     peer_cny = matched_peer_cny_by_base_id.get(iid_b)
                     b_cny = _base_est_cny(it_b)
-                    u_b = str(((it_b.get("tickets") or [{}])[0]).get("booking_url") or "").strip()
-                    if u_b and u_b not in seen_l3_u and peer_cny and peer_cny > 0 and (peer_cny - b_cny) >= 1500.0 and ((peer_cny - b_cny) / peer_cny) > 0.45:
-                        if "trip.com" in u_b.lower() and trip_queries_run >= max_trip_queries:
-                            continue
-                        seen_l3_u.add(u_b)
+                    tks_b = it_b.get("tickets") or []
+                    has_any_u = any(str(tk.get("booking_url") or "").strip() for tk in tks_b if isinstance(tk, dict))
+                    if has_any_u and iid_b not in seen_l3_it and peer_cny and peer_cny > 0 and (peer_cny - b_cny) >= 1500.0 and ((peer_cny - b_cny) / peer_cny) > 0.45:
+                        seen_l3_it.add(iid_b)
                         l3_cands.append((it_b, "OUTLIER_GT_45PCT"))
-                        if len(l3_cands) >= int(max_l3):
-                            break
-                for it_b in base_sorted:
-                    if len(l3_cands) >= int(max_l3):
-                        break
-                    u_b = str(((it_b.get("tickets") or [{}])[0]).get("booking_url") or "").strip()
-                    if u_b and u_b not in seen_l3_u and not ("trip.com" in u_b.lower() and trip_queries_run >= max_trip_queries):
-                        seen_l3_u.add(u_b)
+                # Priority 2: Airline Direct -> Kiwi -> Other -> Trip.com sorted by lowest CNY
+                for it_b in pool_eligible:
+                    iid_b = str(it_b.get("itinerary_id") or "")
+                    tks_b = it_b.get("tickets") or []
+                    has_any_u = any(str(tk.get("booking_url") or "").strip() for tk in tks_b if isinstance(tk, dict))
+                    if has_any_u and iid_b not in seen_l3_it:
+                        seen_l3_it.add(iid_b)
                         l3_cands.append((it_b, "TOP_LOWEST"))
 
                 confirmed_hc_flights: set[tuple[str, str]] = set()
                 hc_dest_map: dict[tuple[str, str], str] = {}
+                last_l3_host_time: dict[str, float] = {}
+                l3_pages_opened = 0
+                l3_page_budget = int(max_l3)
+
                 for l3_i, (it_b, trig_reason) in enumerate(l3_cands, 1):
-                    u_b = str(it_b["tickets"][0].get("booking_url") or "").strip()
-                    if delay_max > 0:
-                        time.sleep(max(1.5, float(delay_min)))
-                    info_l3 = _navigate_and_inspect(ws, u_b, page_timeout=page_timeout, settle_seconds=0.0 if delay_max <= 0 else 5.0)
-                    st_l3, rsn_l3 = detect_page_status(info_l3.get("title", ""), info_l3.get("text", ""), info_l3.get("url", ""))
-                    b_cny = _base_est_cny(it_b)
-                    parsed_l3 = inspect_l3_checkout_text(info_l3.get("text") or "", base_price_cny=b_cny if b_cny < 900000 else 0.0)
-                    segs_b = [s for leg in (it_b.get("legs") or []) for s in (leg.get("segments") or [])]
-                    fns = "_".join(str(s.get("operating_flight_no") or s.get("flight_no") or "") for s in segs_b)[:28]
-                    shot_l3 = ""
-                    if st_l3 == "OK" and evidence_dir is not None:
-                        safe_l3 = re.sub(r"[^A-Za-z0-9_-]+", "_", f"l3_{l3_i:02d}_{it_b.get('itinerary_id', 'it')}_{fns}").strip("_")
-                        shot_l3 = _capture_screenshot_png(ws, evidence_dir / f"{safe_l3}.png", page_timeout=page_timeout, full_page=True)
-                    l3_checks.append({"itinerary_id": it_b.get("itinerary_id"), "trigger": trig_reason, "flights": fns, "booking_url": u_b, "status": st_l3, "reason": rsn_l3, "evidence_path": shot_l3, **parsed_l3})
-                    if parsed_l3["hidden_city"] and "kiwi" in str(it_b["tickets"][0].get("seller") or "").lower():
-                        for s_b in segs_b:
-                            fno_b = re.sub(r"[^A-Z0-9]", "", str(s_b.get("operating_flight_no") or s_b.get("flight_no") or "").upper())
-                            dd_b = str(s_b.get("dep_local") or "")[:10]
-                            if fno_b and dd_b:
-                                confirmed_hc_flights.add((fno_b, dd_b))
-                                if parsed_l3["hidden_city_final_dest"]:
-                                    hc_dest_map[(fno_b, dd_b)] = parsed_l3["hidden_city_final_dest"]
-                    if st_l3 == "OK" and parsed_l3["l3_price_cny"] is not None:
-                        bag_parts: list[str] = []
-                        if parsed_l3["hidden_city"]:
-                            dn = f"->{parsed_l3['hidden_city_final_dest']}" if parsed_l3["hidden_city_final_dest"] else ""
-                            bag_parts.append(f"⚠甩尾弃程票(Hidden-City{dn}·严禁托运行李/仅限随身个人小包)")
-                        elif parsed_l3["no_cabin_or_checked_bag"]:
-                            bag_parts.append("无免费托运及标准登机箱(仅个人小包)")
-                        else:
-                            bag_parts.append(str(it_b["tickets"][0].get("baggage_summary") or "Carry-on (L3 verified)"))
-                        if parsed_l3["self_transfer_recheck"]:
-                            bag_parts.append("中转自转需重新值机/托运")
-                        legs_l3 = json.loads(json.dumps(it_b["legs"], ensure_ascii=False))
-                        if parsed_l3["self_transfer_recheck"]:
-                            for lg_c in legs_l3:
-                                for sg_c in (lg_c.get("segments") or [])[:-1]:
-                                    sg_c["baggage_recheck_required"] = True
-                        is_hc_nb = bool(parsed_l3["hidden_city"] or parsed_l3["no_cabin_or_checked_bag"])
-                        has_bag_l3 = False if is_hc_nb else bool(it_b["tickets"][0].get("checked_bag_included") or it_b["tickets"][0].get("checked_baggage_included"))
-                        extra_itineraries.append({
-                            "itinerary_id": f"l3-verified-{l3_i:02d}-{it_b.get('itinerary_id', 'it')}",
-                            "purchase_structure": it_b.get("purchase_structure") or "SINGLE",
-                            "hidden_city": bool(parsed_l3["hidden_city"]),
-                            "legs": legs_l3,
-                            "tickets": [{
-                                "seller": f"{it_b['tickets'][0].get('seller', 'OTA')} [L3预订页实核]",
-                                "seller_type": it_b["tickets"][0].get("seller_type") or "OTA",
-                                "verification_tier": "BOOKING_CHECKED" if shot_l3 else "REFRESHED",
-                                "currency": "CNY", "price_orig": f"{float(parsed_l3['l3_price_cny']):.2f}",
-                                "hidden_city": bool(parsed_l3["hidden_city"]),
-                                "checked_bag_included": has_bag_l3, "checked_baggage_included": has_bag_l3,
-                                "baggage_summary": "；".join(bag_parts), "booking_url": u_b, "evidence_path": shot_l3,
-                            }],
+                    if l3_pages_opened >= l3_page_budget:
+                        unexecuted_l3_tasks.append({
+                            "itinerary_id": it_b.get("itinerary_id"), "trigger": trig_reason,
+                            "reason": f"L3_PAGE_BUDGET_REACHED({l3_page_budget})",
                         })
+                        continue
+                    orig_tks = [json.loads(json.dumps(tk, ensure_ascii=False)) for tk in (it_b.get("tickets") or []) if isinstance(tk, dict)]
+                    if not orig_tks:
+                        continue
+                    legs_l3 = json.loads(json.dumps(it_b["legs"], ensure_ascii=False))
+                    segs_b = [s for leg in legs_l3 for s in (leg.get("segments") or [])]
+                    fns = "_".join(str(s.get("operating_flight_no") or s.get("flight_no") or "") for s in segs_b)[:28]
+
+                    # Map each ticket index -> its exact owned segment indices for ticket-scoped Hidden-City & baggage_recheck_required!
+                    tk_seg_map: list[list[int]] = []
+                    try:
+                        tk_seg_map, is_tk_auth = assign_segments_to_tickets(legs_l3, orig_tks, return_authoritative=True)
+                        if not is_tk_auth and len(orig_tks) > 1:
+                            tk_seg_map = []
+                    except Exception:
+                        tk_seg_map = []
+
+                    updated_tks: list[dict[str, Any]] = []
+                    any_tk_verified = False
+                    any_hc_it = bool(it_b.get("hidden_city"))
+                    recheck_seg_indices: set[int] = set()
+
+                    for tk_idx, tk_orig in enumerate(orig_tks):
+                        u_tk = str(tk_orig.get("booking_url") or "").strip()
+                        l3_src = _source_key_for_url(u_tk, str(tk_orig.get("seller") or ""))
+                        l3_host = _host_key_for_url(u_tk)
+                        if not u_tk:
+                            updated_tks.append(tk_orig)
+                            continue
+                        if l3_pages_opened >= l3_page_budget:
+                            unexecuted_l3_tasks.append({
+                                "itinerary_id": it_b.get("itinerary_id"), "ticket_index": tk_idx,
+                                "booking_url": u_tk, "reason": f"L3_PAGE_BUDGET_REACHED({l3_page_budget})",
+                            })
+                            updated_tks.append(tk_orig)
+                            continue
+                        if l3_src in blocked_sources:
+                            l3_checks.append({
+                                "itinerary_id": it_b.get("itinerary_id"), "ticket_index": tk_idx, "trigger": trig_reason,
+                                "flights": fns, "booking_url": u_tk, "status": "SKIPPED_SOURCE_BLOCKED",
+                                "reason": f"{l3_src} hit CAPTCHA/block earlier (strict unified halt)", "evidence_path": "",
+                            })
+                            updated_tks.append(tk_orig)
+                            continue
+                        if l3_host and l3_host in blocked_login_hosts:
+                            l3_checks.append({
+                                "itinerary_id": it_b.get("itinerary_id"), "ticket_index": tk_idx, "trigger": trig_reason,
+                                "flights": fns, "booking_url": u_tk, "status": "SKIPPED_HOST_LOGIN_WALL",
+                                "reason": f"Host {l3_host} hit LOGIN_WALL earlier (POS-scoped halt)", "evidence_path": "",
+                            })
+                            updated_tks.append(tk_orig)
+                            continue
+                        if l3_src == "Trip.com" and trip_queries_run > trip_l3_decouple_limit:
+                            l3_checks.append({
+                                "itinerary_id": it_b.get("itinerary_id"), "ticket_index": tk_idx, "trigger": trig_reason,
+                                "flights": fns, "booking_url": u_tk, "status": "SKIPPED_TRIP_L3_DECOUPLED",
+                                "reason": f"Trip.com L1/L2 queries ({trip_queries_run}) exceeded {trip_l3_decouple_limit}; use fresh/cooled session for L3.",
+                                "evidence_path": "",
+                            })
+                            updated_tks.append(tk_orig)
+                            continue
+                        if delay_max > 0:
+                            # Same-airline/domain >=8-10s cooldown to avoid Akamai WAF bursts
+                            if l3_src in last_l3_host_time:
+                                elapsed = time.monotonic() - last_l3_host_time[l3_src]
+                                need_cd = random.uniform(8.0, 10.0)
+                                if elapsed < need_cd:
+                                    time.sleep(need_cd - elapsed)
+                            else:
+                                time.sleep(max(1.5, float(delay_min)))
+                        l3_pages_opened += 1
+                        info_l3, st_l3, rsn_l3, _ = _navigate_with_transient_retry(
+                            ws, u_tk, settle=0.0 if delay_max <= 0 else 5.0, is_trip=False
+                        )
+                        last_l3_host_time[l3_src] = time.monotonic()
+                        landed_url_l3 = str(info_l3.get("url") or u_tk)
+                        landed_src_l3 = _source_key_for_url(landed_url_l3, "")
+                        landed_host_l3 = _host_key_for_url(landed_url_l3)
+                        if st_l3 == "BLOCKED_BY_CAPTCHA":
+                            blocked_sources.add(l3_src)
+                            if landed_src_l3:
+                                blocked_sources.add(landed_src_l3)
+                        elif st_l3 == "LOGIN_WALL":
+                            if l3_host:
+                                blocked_login_hosts.add(l3_host)
+                            if landed_host_l3:
+                                blocked_login_hosts.add(landed_host_l3)
+
+                        # R2-P1-29b: Parse checkout text & risks ONLY when st_l3 == "OK"!
+                        if st_l3 != "OK":
+                            l3_checks.append({
+                                "itinerary_id": it_b.get("itinerary_id"), "ticket_index": tk_idx, "trigger": trig_reason,
+                                "flights": fns, "booking_url": u_tk, "landed_url": landed_url_l3,
+                                "status": st_l3, "reason": rsn_l3, "evidence_path": "",
+                            })
+                            updated_tks.append(tk_orig)
+                            continue
+
+                        tk_base_cny = _ticket_est_cny(tk_orig)
+                        l3_page_ccy = detect_page_currency(info_l3.get("text") or "", url=landed_url_l3, explicit_hint=str(info_l3.get("page_currency") or ""))
+                        parsed_l3 = inspect_l3_checkout_text(
+                            info_l3.get("text") or "",
+                            base_price_cny=tk_base_cny if tk_base_cny < 900000 else 0.0,
+                            page_currency=l3_page_ccy,
+                        )
+                        shot_l3 = ""
+                        if evidence_dir is not None:
+                            safe_l3 = re.sub(r"[^A-Za-z0-9_-]+", "_", f"l3_{l3_i:02d}_t{tk_idx+1}_{it_b.get('itinerary_id', 'it')}_{fns}").strip("_")
+                            shot_l3 = _capture_screenshot_png(ws, evidence_dir / f"{safe_l3}.png", page_timeout=page_timeout, full_page=True)
+                        l3_checks.append({
+                            "itinerary_id": it_b.get("itinerary_id"), "ticket_index": tk_idx, "trigger": trig_reason,
+                            "flights": fns, "booking_url": u_tk, "landed_url": landed_url_l3,
+                            "status": st_l3, "reason": rsn_l3, "evidence_path": shot_l3, **parsed_l3,
+                        })
+
+                        # Ticket-scoped segment ownership for Hidden-City & baggage_recheck_required
+                        owned_seg_idxs = (
+                            tk_seg_map[tk_idx]
+                            if (tk_seg_map and tk_idx < len(tk_seg_map) and tk_seg_map[tk_idx])
+                            else (list(range(len(segs_b))) if len(orig_tks) == 1 else [])
+                        )
+                        if parsed_l3["hidden_city"] and "kiwi" in str(tk_orig.get("seller") or "").lower():
+                            any_hc_it = True
+                            for s_i in owned_seg_idxs:
+                                if 0 <= s_i < len(segs_b):
+                                    s_b = segs_b[s_i]
+                                    fno_b = re.sub(r"[^A-Z0-9]", "", str(s_b.get("operating_flight_no") or s_b.get("flight_no") or "").upper())
+                                    dd_b = str(s_b.get("dep_local") or "")[:10]
+                                    if fno_b and dd_b:
+                                        confirmed_hc_flights.add((fno_b, dd_b))
+                                        if parsed_l3["hidden_city_final_dest"]:
+                                            hc_dest_map[(fno_b, dd_b)] = parsed_l3["hidden_city_final_dest"]
+
+                        l3_val = parsed_l3.get("l3_price_orig")
+                        l3_ccy = str(parsed_l3.get("l3_currency") or "").strip().upper()
+                        if l3_val is not None and l3_ccy:
+                            any_tk_verified = True
+                            if parsed_l3["hidden_city"]:
+                                any_hc_it = True
+                            if parsed_l3["self_transfer_recheck"]:
+                                if len(owned_seg_idxs) >= 2:
+                                    recheck_seg_indices.update(owned_seg_idxs[:-1])
+                                elif len(owned_seg_idxs) == 1:
+                                    recheck_seg_indices.add(owned_seg_idxs[0])
+                            bag_parts: list[str] = []
+                            if parsed_l3["hidden_city"]:
+                                dn = f"->{parsed_l3['hidden_city_final_dest']}" if parsed_l3["hidden_city_final_dest"] else ""
+                                bag_parts.append(f"⚠甩尾弃程票(Hidden-City{dn}·严禁托运行李/仅限随身个人小包)")
+                            elif parsed_l3["no_cabin_or_checked_bag"]:
+                                bag_parts.append("无免费托运及标准登机箱(仅个人小包)")
+                            else:
+                                bag_parts.append(str(tk_orig.get("baggage_summary") or "Carry-on (L3 verified)"))
+                            if parsed_l3["self_transfer_recheck"]:
+                                bag_parts.append("中转自转需重新值机/托运")
+                            tk_new = dict(tk_orig)
+                            # Clear stale mandatory fee so L3 tax-inclusive grand total is NEVER double-counted!
+                            tk_new.pop("mandatory_fee_orig", None)
+                            tk_new.update({
+                                "seller": f"{tk_orig.get('seller', 'OTA')} [L3预订页实核]",
+                                "seller_type": tk_orig.get("seller_type") or "OTA",
+                                "verification_tier": "BOOKING_CHECKED" if shot_l3 else "REFRESHED",
+                                "currency": l3_ccy,
+                                "price_orig": f"{float(l3_val):.2f}",
+                                "hidden_city": bool(parsed_l3["hidden_city"]),
+                                "baggage_summary": "；".join(bag_parts),
+                                "booking_url": u_tk,
+                                "evidence_path": shot_l3,
+                            })
+                            bag_exp = parsed_l3.get("l3_checked_bag_explicit")
+                            if bag_exp is not None:
+                                tk_new["checked_bag_included"] = bool(bag_exp)
+                                tk_new["checked_baggage_included"] = bool(bag_exp)
+                                if bag_exp is True:
+                                    tk_new.pop("requested_baggage_fee_orig", None)
+                            updated_tks.append(tk_new)
+                        else:
+                            updated_tks.append(tk_orig)
+
+                    if any_tk_verified:
+                        if recheck_seg_indices:
+                            g_i = 0
+                            for lg_c in legs_l3:
+                                sgs_c = lg_c.get("segments") or []
+                                for local_s_i, sg_c in enumerate(sgs_c):
+                                    if (g_i + local_s_i) in recheck_seg_indices and local_s_i < len(sgs_c) - 1:
+                                        sg_c["baggage_recheck_required"] = True
+                                g_i += len(sgs_c)
+                        # Copy full original itinerary metadata so `required_extras`, `visa_alt_tag`, `note`, etc. are preserved!
+                        it_l3_out = json.loads(json.dumps(it_b, ensure_ascii=False))
+                        it_l3_out.update({
+                            "itinerary_id": f"l3-verified-{l3_i:02d}-{it_b.get('itinerary_id', 'it')}",
+                            "purchase_structure": it_b.get("purchase_structure") or ("DIY" + str(len(updated_tks)) if len(updated_tks) > 1 else "SINGLE"),
+                            "hidden_city": any_hc_it,
+                            "legs": legs_l3,
+                            "tickets": updated_tks,
+                        })
+                        extra_itineraries.append(it_l3_out)
                 if confirmed_hc_flights:
-                    for sib in propagate_hidden_city_to_siblings(base_itineraries, confirmed_hc_flights, final_dest_by_flight=hc_dest_map):
+                    for sib in propagate_hidden_city_to_siblings(base_itineraries or [], confirmed_hc_flights, final_dest_by_flight=hc_dest_map):
                         extra_itineraries.append(json.loads(json.dumps(sib, ensure_ascii=False)))
     finally:
         _close_isolated_tab(cdp_base, target_id)
 
+    unexecuted_tasks_count = len(unexecuted_tasks)
+    coverage_incomplete = bool(
+        unexecuted_tasks_count > 0
+        or unexecuted_starved_followups
+        or unexecuted_explore_urls
+        or unexecuted_l3_tasks
+        or date_resolution_failed_count > 0
+        or plan_parse_warning
+    )
+    run_status = "PARTIAL" if coverage_incomplete else "COMPLETED"
+    cdp_audit_summary = {
+        "status": run_status,
+        "coverage_incomplete": coverage_incomplete,
+        "tasks_available": len(all_matching_tasks),
+        "tasks_planned": len(tasks),
+        "unexecuted_tasks_count": unexecuted_tasks_count,
+        "unexecuted_tasks": unexecuted_tasks,
+        "unexecuted_starved_followups": unexecuted_starved_followups,
+        "unexecuted_explore_urls": unexecuted_explore_urls,
+        "unexecuted_l3_tasks": unexecuted_l3_tasks,
+        "date_resolution_failed_count": date_resolution_failed_count,
+        "blocked_sources": sorted(blocked_sources),
+        "blocked_login_hosts": sorted(blocked_login_hosts),
+        **({"plan_parse_warning": plan_parse_warning} if plan_parse_warning else {}),
+    }
     return {
-        "status": "COMPLETED", "run_utc": now_iso, "probe": probe,
-        "tasks_planned": len(tasks), "checks_completed": len(checks),
-        "cards_captured": len(captured_cards), "starved_followups_triggered": len(starved_followups),
-        "l3_checks_completed": len(l3_checks), "blocked_sources": sorted(blocked_sources),
-        "trip_queries_run": trip_queries_run, "checks": checks, "l3_checks": l3_checks,
-        "extra_payload": {"run_utc": now_iso, "itineraries": extra_itineraries, "coverage": coverage_rows},
+        "status": run_status, "run_utc": now_iso, "probe": probe,
+        "tasks_available": len(all_matching_tasks), "tasks_planned": len(tasks),
+        "unexecuted_tasks_count": unexecuted_tasks_count,
+        "coverage_incomplete": coverage_incomplete,
+        **({"plan_parse_warning": plan_parse_warning} if plan_parse_warning else {}),
+        "checks_completed": len(checks),
+        "cards_captured": len(captured_cards), "filtered_by_budget_count": filtered_by_budget_count,
+        "unverified_browser_leads_count": len(unverified_browser_leads),
+        "starved_followups_triggered": len(starved_followups),
+        "unexecuted_starved_followups": unexecuted_starved_followups,
+        "unexecuted_explore_urls": unexecuted_explore_urls,
+        "unexecuted_l3_tasks": unexecuted_l3_tasks,
+        "l3_checks_completed": len(l3_checks),
+        "blocked_sources": sorted(blocked_sources),
+        "blocked_login_hosts": sorted(blocked_login_hosts),
+        "trip_queries_run": trip_queries_run, "trip_retries_run": trip_retries_run,
+        "checks": checks, "l3_checks": l3_checks,
+        "extra_payload": {
+            "run_utc": now_iso,
+            "itineraries": extra_itineraries,
+            "unverified_browser_leads": unverified_browser_leads,
+            "coverage": coverage_rows,
+            "cdp_audit_summary": cdp_audit_summary,
+        },
     }
 
 
@@ -1675,7 +2974,7 @@ def verify_from_plan(
     output_path: str | None = None,
     evidence_dir: str | None = None,
     cdp_url: str = "http://127.0.0.1:9222",
-    max_targets: int = 12,
+    max_targets: int = 160,
     sources: list[str] | None = None,
     launch_chrome: bool = False,
     chrome_path: str | None = None,
@@ -1687,7 +2986,7 @@ def verify_from_plan(
     delay_min: float = 3.0,
     delay_max: float = 6.0,
     page_timeout: float = 25.0,
-    discover_new_max_cny: float = 4500.0,
+    discover_new_max_cny: float | None = None,
     verify_l3: bool = False,
     max_l3: int = 6,
 ) -> dict[str, Any]:
@@ -1713,8 +3012,17 @@ def verify_from_plan(
         plan_obj = dict(raw["browser_verification_plan"])
         if isinstance(raw.get("query"), dict) and not isinstance(plan_obj.get("query"), dict):
             plan_obj["query"] = raw["query"]
+    elif isinstance(raw.get("browser_only_plan"), dict):
+        plan_obj = dict(raw["browser_only_plan"])
+        if isinstance(raw.get("query"), dict) and not isinstance(plan_obj.get("query"), dict):
+            plan_obj["query"] = raw["query"]
+        plan_obj.setdefault("search_mode", "browser_only")
     else:
-        plan_obj = raw
+        plan_obj = dict(raw)
+    if isinstance(raw.get("fx_snapshot"), dict) and not isinstance(plan_obj.get("fx_snapshot"), dict):
+        plan_obj["fx_snapshot"] = raw["fx_snapshot"]
+    if raw.get("search_mode") and not plan_obj.get("search_mode"):
+        plan_obj["search_mode"] = raw["search_mode"]
     base_its = raw.get("itineraries") if isinstance(raw.get("itineraries"), list) else None
     ev_dir_path = Path(evidence_dir).resolve() if evidence_dir else None
 

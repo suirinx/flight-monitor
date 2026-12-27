@@ -1301,7 +1301,7 @@ def record_run_atomic(
         cov_planned = len(merged_cov)
         cov_completed = sum(1 for c in merged_cov if str(c["status"] or "").upper() in ("PRICED", "NO_FARE", "OK"))
         cov_failed_or_blocked = sum(
-            1 for c in merged_cov if str(c["status"] or "").upper() in ("FAILED", "BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF", "UNQUERIED", "DATE_PARTIAL")
+            1 for c in merged_cov if str(c["status"] or "").upper() not in ("PRICED", "NO_FARE", "OK")
         )
         by_scope: dict[str, set[str]] = {}
         for c in merged_cov:

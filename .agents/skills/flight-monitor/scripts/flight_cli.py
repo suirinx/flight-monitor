@@ -2022,12 +2022,18 @@ def _render_brief_from_conn(
     cyc_pool = len(set(cfg_pool_units) | seen_unit_keys) if (cfg_pool_units or seen_unit_keys) else 0
 
     planned_covs = [c for c in covs if int(c["planned"]) == 1]
-    blocked_covs = [c for c in planned_covs if str(c["status"]).upper() in ("BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF", "FAILED")]
-    gap_covs = [
-        c
-        for c in planned_covs
-        if str(c["status"]).upper() in ("BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF", "FAILED", "UNQUERIED", "DATE_PARTIAL")
-    ]
+    _ok_cov_st = ("PRICED", "NO_FARE", "OK")
+    _blk_cov_st = (
+        "BLOCKED_BY_CAPTCHA",
+        "BLOCKED_BY_WAF",
+        "BLOCKED_BY_ACCESS_DENIED",
+        "LOGIN_WALL",
+        "RATE_LIMITED",
+        "TIMEOUT_RETRY_EXHAUSTED",
+        "FAILED",
+    )
+    blocked_covs = [c for c in planned_covs if str(c["status"] or "").upper() in _blk_cov_st]
+    gap_covs = [c for c in planned_covs if str(c["status"] or "").upper() not in _ok_cov_st]
     prior_refs = (
         get_prior_source_reference(
             conn,
@@ -2524,7 +2530,7 @@ def _render_brief_from_conn(
         d = src_stats.setdefault(s, {"ok": 0, "blocked": 0, "other": 0})
         if st in ("PRICED", "NO_FARE", "OK"):
             d["ok"] += 1
-        elif st in ("BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF"):
+        elif st in ("BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF", "BLOCKED_BY_ACCESS_DENIED", "LOGIN_WALL", "RATE_LIMITED"):
             d["blocked"] += 1
         else:
             d["other"] += 1
@@ -2629,6 +2635,8 @@ def cmd_search(args: argparse.Namespace) -> int:
     ret_end = getattr(args, "return_end", None)
     per_day_opt = bool(getattr(args, "per_day", True))
     gf_curr_opt = getattr(args, "gf_currency", "auto")
+    airlines = [a.strip().upper() for a in str(args.airlines or "").split(",") if a.strip()] or None
+    checked_bags = max(0, min(2, int(getattr(args, "checked_bags", 0) or 0)))
     if norm_mode == "browser_only":
         res = build_browser_only_plan(
             origins=args.origin,
@@ -2647,6 +2655,9 @@ def cmd_search(args: argparse.Namespace) -> int:
             depart_after_tz=getattr(args, "depart_tz", None),
             arrive_before_local=getattr(args, "arrive_before", None),
             arrive_before_tz=getattr(args, "arrive_tz", None),
+            max_stops=getattr(args, "max_stops", None),
+            airlines=airlines,
+            checked_bags=checked_bags,
             open_jaw=bool(is_oj or use_diy3),
             expand_origin_gateways_opt=exp_gw,
             expand_dest_gateways_opt=exp_dest_gw,
@@ -2658,11 +2669,9 @@ def cmd_search(args: argparse.Namespace) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
 
-    airlines = [a.strip().upper() for a in str(args.airlines or "").split(",") if a.strip()] or None
     inc_rt = bool(getattr(args, "include_roundtrip", False)) or (
         is_oj and bool(args.return_date) and not bool(getattr(args, "no_include_roundtrip", False))
     )
-    checked_bags = max(0, min(2, int(getattr(args, "checked_bags", 0) or 0)))
     use_multi = (
         len(orig_expanded) > 1
         or len(dest_expanded) > 1
@@ -3427,6 +3436,28 @@ def cmd_compress_evidence(args: argparse.Namespace) -> int:
     return 0
 
 
+def _expand_extra_paths(raw_extras: list[Any] | None) -> list[str]:
+    """Flatten repeated/multi-value --extra entries and deterministically expand wildcard globs (PowerShell & POSIX safe)."""
+    import glob as _glob_mod
+
+    out: list[str] = []
+    for entry in (raw_extras or []):
+        items = list(entry) if isinstance(entry, (list, tuple)) else [entry]
+        for raw in items:
+            s = str(raw or "").strip()
+            if not s:
+                continue
+            if any(ch in s for ch in ("*", "?", "[")):
+                matches = sorted(_glob_mod.glob(s))
+                if matches:
+                    out.extend(matches)
+                else:
+                    raise FileNotFoundError(f"--extra pattern matched 0 files: {s}")
+            else:
+                out.append(s)
+    return out
+
+
 def _audit_browser_waves(
     extra_wave_records: list[tuple[str, dict[str, Any]]],
     *,
@@ -3436,6 +3467,8 @@ def _audit_browser_waves(
     missing_evidence: list[str] | None = None,
     strict_wave_gate: bool = False,
     fatal_schema_errors: list[str] | None = None,
+    normalized_its_by_file: dict[str, list[dict[str, Any]]] | None = None,
+    normalized_base_its: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Deterministically audit short-wave browser session handoffs to catch zero-omission gaps across waves."""
 
@@ -3454,11 +3487,38 @@ def _audit_browser_waves(
                 v = str(raw_item.get(k) or "").strip()
                 if v:
                     return v
-            hub_v = str(raw_item.get("hub") or "").strip().upper()
-            dt_v = str(raw_item.get("date") or "").strip()
-            if hub_v and dt_v:
-                return f"{hub_v}:{dt_v}"
-            return hub_v
+            src_p = str(raw_item.get("source") or raw_item.get("provider") or "").strip()
+            route_v = str(raw_item.get("route") or "").strip()
+            if not route_v:
+                orig_v = str(raw_item.get("origin") or raw_item.get("dep_iata") or "").strip().upper()
+                dest_v = str(raw_item.get("destination") or raw_item.get("arr_iata") or "").strip().upper()
+                if orig_v and dest_v:
+                    route_v = f"{orig_v}-{dest_v}"
+            hub_v = str(raw_item.get("hub") or raw_item.get("airport") or raw_item.get("city") or "").strip().upper()
+            flt_v = str(raw_item.get("flight") or raw_item.get("flight_no") or "").strip().upper()
+            dep_dt_v = str(raw_item.get("date") or raw_item.get("dep_date") or "").strip()
+            ret_dt_v = str(raw_item.get("return_date") or raw_item.get("ret_date") or "").strip()
+            if dep_dt_v and ret_dt_v and ".." not in dep_dt_v:
+                dt_v = f"{dep_dt_v[:10]}..{ret_dt_v[:10]}"
+            else:
+                dt_v = dep_dt_v
+            dir_v = str(raw_item.get("direction") or "").strip().upper()
+            parts: list[str] = []
+            if src_p:
+                parts.append(src_p.lower())
+            core_v = route_v or hub_v or flt_v
+            if core_v:
+                parts.append(core_v)
+            if dt_v:
+                parts.append(dt_v)
+            if dir_v and core_v:
+                parts.append(dir_v)
+            if parts and core_v:
+                return ":".join(parts)
+            url_v = str(raw_item.get("url") or raw_item.get("booking_url") or "").strip()
+            if url_v:
+                return url_v
+            return core_v
         return ""
 
     def _parse_nonneg_int(val: Any) -> int | None:
@@ -3487,30 +3547,118 @@ def _audit_browser_waves(
         return None
 
     def _is_captcha_or_waf(reason: str) -> bool:
-        ru = str(reason or "").upper()
-        return any(
+        """True ONLY for genuine CAPTCHA / anti-bot challenges (excludes negated phrases like 'not a CAPTCHA' / 'no reCAPTCHA', plain LOGIN_WALL/403, or bare vendor mentions)."""
+        cleaned = re.sub(
+            r"\b(?:no|not|without|non)(?:\s+(?:a|an|the))?[\s_-]*(?:re|h)?(?:captcha|waf|anti[\s_-]*bot|bot[\s_-]*check|human[\s_-]*verification|challenge|turnstile|datadome|perimeterx)\b|无验证码|非验证码|不含验证码|不是验证码|非人机验证|无人机验证",
+            " ",
+            str(reason or ""),
+            flags=re.IGNORECASE,
+        )
+        if re.search(r"人机验证|滑块验证|滑动验证|点选验证|安全验证|反爬验证|图形验证|验证您是真人|请完成验证|完成人机验证", cleaned):
+            return True
+        ru = cleaned.upper()
+        if any(
             tok in ru
             for tok in (
                 "CAPTCHA",
+                "RECAPTCHA",
+                "HCAPTCHA",
                 "WAF",
-                "LOGIN_WALL",
-                "LOGIN_REQUIRED",
-                "AUTH_WALL",
                 "ANTI_BOT",
                 "BOT_CHECK",
                 "HUMAN_VERIFICATION",
+                "VERIFY_HUMAN",
                 "TURNSTILE",
                 "PERIMETERX",
-                "CLOUDFLARE",
                 "SLIDER",
-                "FORBIDDEN",
-                "403",
+                "DATADOME",
+                "CAPTCHA-DELIVERY",
+                "WHALEGUARD",
             )
+        ):
+            return True
+        if re.search(
+            r"\b(?:PLEASE\s+)?(?:VERIFY|CONFIRM|PROVE)\s+(?:THAT\s+)?YOU(?:'RE|\s+ARE)\s+(?:A\s+)?HUMAN\b"
+            r"|\bARE\s+YOU\s+(?:A\s+)?(?:HUMAN|ROBOT)\b"
+            r"|\b(?:PLEASE\s+)?SOLVE\s+(?:THE\s+)?(?:CAPTCHA|PUZZLE|CHALLENGE)\b"
+            r"|\bBOT\s+VERIFICATION\b|\bPRESS\s+AND\s+HOLD\b|\bUNUSUAL\s+TRAFFIC\b|\bI\s+AM\s+NOT\s+A\s+ROBOT\b",
+            ru,
+        ):
+            return True
+        if "CLOUDFLARE" in ru and re.search(
+            r"CLOUDFLARE[^,;\n]{0,40}(?:CHALLENGE|TURNSTILE|RAY|BLOCK|BOT|HUMAN|VERIFY|WAF|CAPTCHA)|(?:CHALLENGE|TURNSTILE|BLOCK|WAF|CAPTCHA)[^,;\n]{0,40}CLOUDFLARE|CF-TURNSTILE|CF_CHL",
+            ru,
+        ):
+            return True
+        return False
+
+    def _is_login_or_access_wall(reason: str) -> bool:
+        ru = str(reason or "").upper()
+        return any(tok in ru for tok in ("LOGIN_WALL", "LOGIN_REQUIRED", "AUTH_WALL", "ACCESS_DENIED", "FORBIDDEN", "403", "RATE_LIMITED", "429"))
+
+    def _is_unexecuted_disclosure(raw_entry: Any, reason: str) -> bool:
+        if isinstance(raw_entry, dict):
+            att = raw_entry.get("attempted")
+            if att in (0, False, "0", "false", "False"):
+                return True
+            st_u = str(raw_entry.get("status") or "").strip().upper()
+            if st_u.startswith(("SKIPPED_", "UNEXECUTED", "NOT_ATTEMPTED", "DISCLOSED_")):
+                return True
+        ru = str(reason or "").upper()
+        return any(
+            tok in ru
+            for tok in ("SKIPPED_SOURCE_BLOCKED", "SKIPPED_BLOCKED", "SKIPPED_BY_BREAKER", "SKIPPED_CAPTCHA", "SKIPPED_HOST_LOGIN_WALL", "NOT_ATTEMPTED", "UNEXECUTED")
         )
+
+    def _is_transient_timeout(reason: str) -> bool:
+        ru = str(reason or "").upper()
+        if "TIMEOUT_RETRY_EXHAUSTED" in ru:
+            return False
+        return any(tok in ru for tok in ("TIMEOUT", "TIMED_OUT", "NETWORK_RESET", "CONNECTION_RESET", "TRANSIENT_TIMEOUT", "GATEWAY_TIMEOUT", "504"))
 
     def _is_terminal_block(reason: str) -> bool:
         ru = str(reason or "").upper()
-        return _is_captcha_or_waf(ru) or any(tok in ru for tok in ("EXHAUSTED", "PERMANENT"))
+        return _is_captcha_or_waf(ru) or _is_login_or_access_wall(ru) or any(tok in ru for tok in ("EXHAUSTED", "PERMANENT", "SKIPPED_SOURCE_BLOCKED", "SKIPPED_BLOCKED", "SKIPPED_BY_BREAKER", "SKIPPED_CAPTCHA"))
+
+    def _is_timeout_exhausted(reason: str) -> bool:
+        ru = str(reason or "").upper()
+        return "TIMEOUT_RETRY_EXHAUSTED" in ru
+
+    def _is_prose_dynamic_lead(raw_dl: Any, extracted_key: str) -> bool:
+        """Distinguish explanatory free-text prose notes from machine-resolvable dynamic lead unit keys."""
+        if isinstance(raw_dl, dict):
+            return False
+        s = str(extracted_key or "").strip()
+        if not s:
+            return False
+        s_norm = re.sub(r"\s*([:/]|->|→|<->|⇄)\s*", r"\1", s)
+        if re.search(r"[\u4e00-\u9fff，。；！？（）]", s_norm):
+            return True
+        if (
+            re.match(
+                r"^(?:gf|google[_ -]?flights?|trip(?:\.com)?|l[123]|kiwi|air|airline|explore|route|hub|batch|diy[23]?|open[_-]?jaw)[a-z0-9_.-]*[:/][^\s]+",
+                s_norm,
+                flags=re.IGNORECASE,
+            )
+            and len(s_norm.split()) <= 3
+        ):
+            return False
+        if re.search(r"(?<![A-Za-z])[A-Z]{3}(?:->|→|<->|⇄|-)[A-Z]{3}(?![A-Za-z])", s_norm) and len(s_norm.split()) <= 3:
+            return False
+        if (
+            re.search(r"(?<![A-Za-z0-9])[A-Z0-9]{2}\d{2,4}(?![A-Za-z0-9])", s_norm)
+            and re.search(r"\b20\d{2}-\d{2}-\d{2}\b", s_norm)
+            and len(s_norm.split()) <= 4
+        ):
+            return False
+        if " " not in s_norm and (":" in s_norm or "/" in s_norm or "_" in s_norm or "-" in s_norm) and not re.search(r"[,;!?]", s_norm):
+            return False
+        if len(s_norm.split()) >= 2:
+            return True
+        return False
+
+    def _extract_iata_tokens(text: str) -> set[str]:
+        return set(re.findall(r"(?<![A-Z])[A-Z]{3}(?![A-Z])", str(text or "").upper()))
 
     def _mentions_trip_com(text: str) -> bool:
         cleaned = re.sub(r"(?:(?<=[^A-Za-z])|^)(?:round|multi|one[_-]?way)[_-]?trip(?=$|[^A-Za-z])", " ", str(text or ""), flags=re.IGNORECASE)
@@ -3524,7 +3672,129 @@ def _audit_browser_waves(
             return "TRIP"
         if _mentions_google_flights(text):
             return "GF"
+        tl = str(text or "").lower()
+        if "kiwi" in tl:
+            return "KIWI"
+        if "ryanair" in tl:
+            return "RYANAIR"
+        if "wizz" in tl:
+            return "WIZZAIR"
         return str(text or "BROWSER").strip().upper() or "BROWSER"
+
+    _MULTI_LABEL_PUBLIC_SUFFIXES = {
+        "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk",
+        "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp",
+        "com.au", "net.au", "org.au", "edu.au", "gov.au",
+        "com.hk", "org.hk", "edu.hk", "gov.hk",
+        "com.tw", "org.tw", "edu.tw", "gov.tw",
+        "com.sg", "org.sg", "edu.sg", "gov.sg",
+        "co.kr", "or.kr", "ne.kr",
+        "com.my", "com.br", "com.mx", "com.tr", "co.nz", "co.za", "co.in", "com.vn", "co.th", "com.ph", "co.id",
+    }
+
+    def _registrable_domain(raw_host: str) -> str:
+        host = str(raw_host or "").split(":")[0].strip().lower().rstrip(".")
+        if not host:
+            return ""
+        labels = [p for p in host.split(".") if p]
+        if len(labels) <= 2:
+            return ".".join(labels)
+        last2 = ".".join(labels[-2:])
+        if last2 in _MULTI_LABEL_PUBLIC_SUFFIXES:
+            return ".".join(labels[-3:]) if len(labels) >= 3 else host
+        return last2
+
+    def _scope_from_host(raw_host: str) -> str:
+        dom = _registrable_domain(raw_host)
+        if not dom:
+            return ""
+        if dom in ("google.com", "google.co.uk", "google.com.hk", "google.cn") or dom.startswith("google."):
+            return "GF"
+        if dom in ("trip.com", "ctrip.com"):
+            return "TRIP"
+        if dom == "kiwi.com":
+            return "KIWI"
+        if dom == "ryanair.com":
+            return "RYANAIR"
+        if dom == "wizzair.com":
+            return "WIZZAIR"
+        return f"DOMAIN:{dom.upper()}"
+
+    def _captcha_source_scope(unit_disp: str, fallback_source: str = "", fallback_phase: str = "", extra_url: str = "") -> str:
+        """Resolve source-level CAPTCHA halt scope (GF / TRIP / KIWI / RYANAIR / WIZZAIR / DOMAIN:<reg_domain> / AIRLINE:<carrier>)."""
+        u = str(unit_disp or "").strip()
+        ul = u.lower()
+        for url_cand in (u, str(extra_url or "").strip(), str(fallback_source or "").strip()):
+            m_url = re.search(r"https?://([^/\s:?#]+)", url_cand.lower())
+            if m_url:
+                sc_h = _scope_from_host(m_url.group(1))
+                if sc_h:
+                    return sc_h
+        # Preserve already-canonicalized scopes idempotently (ONLY AFTER URL resolution, and normalize flight-no suffixes!)
+        for _can_raw in (u, str(fallback_source or "").strip()):
+            _can_u = _can_raw.upper()
+            if _can_u in ("GF", "TRIP", "KIWI", "RYANAIR", "WIZZAIR"):
+                return _can_u
+            if re.fullmatch(r"DOMAIN:[A-Z0-9-]+(?:\.[A-Z0-9-]+)+", _can_u):
+                return _can_u
+            if _can_u.startswith("AIRLINE:") and not re.search(r"\s", _can_u):
+                _at = _can_u.split(":", 1)[1].strip()
+                if _at and "." in _at:
+                    sc_ad = _scope_from_host(_at)
+                    if sc_ad:
+                        return sc_ad
+                m_afn = re.match(r"^([A-Z]{2}|[A-Z]\d|\d[A-Z])\d{2,4}$", _at)
+                if m_afn:
+                    return f"AIRLINE:{m_afn.group(1)}"
+                if _at and _at not in ("CHECKOUT", "TICKET", "VERIFY"):
+                    return f"AIRLINE:{_at}"
+        if _mentions_google_flights(u):
+            return "GF"
+        if _mentions_trip_com(u):
+            return "TRIP"
+        if "kiwi" in ul:
+            return "KIWI"
+        if "ryanair" in ul:
+            return "RYANAIR"
+        if "wizz" in ul:
+            return "WIZZAIR"
+        m_air_explicit = re.match(r"^(?:air|airline|direct[_-]?airline)[:/_-]+([a-z0-9_.-]+)", ul)
+        if m_air_explicit:
+            tok = m_air_explicit.group(1).strip().upper()
+            if tok and tok not in ("CHECKOUT", "TICKET", "VERIFY"):
+                if "." in tok:
+                    return _scope_from_host(tok)
+                m_fn = re.match(r"^([A-Z]{2}|[A-Z]\d|\d[A-Z])\d{2,4}$", tok)
+                return f"AIRLINE:{m_fn.group(1) if m_fn else tok}"
+        # Prioritize structured fallback_source (e.g. source="Trip.com" on l3:MF811:...) BEFORE l3:<flight_no>!
+        fb_s = str(fallback_source or "").strip()
+        if fb_s:
+            fam_s = _norm_source_family(fb_s)
+            if fam_s in ("GF", "TRIP", "KIWI", "RYANAIR", "WIZZAIR"):
+                return fam_s
+            if "." in fb_s and not re.search(r"\s", fb_s):
+                sc_d = _scope_from_host(fb_s)
+                if sc_d:
+                    return sc_d
+            if fb_s.upper() not in ("L3", "L3_CHECKOUT", "CHECKOUT", "BROWSER", "AIRLINE", "OTA", "DIRECT", "DIRECT_AIRLINE"):
+                return f"AIRLINE:{fb_s.upper()}"
+        fam_p = _norm_source_family(fallback_phase)
+        if fam_p in ("GF", "TRIP", "KIWI", "RYANAIR", "WIZZAIR"):
+            return fam_p
+        # Bare hostname without scheme inside unit_disp (e.g. "l3:www.airchina.com.cn:2027-02-05")
+        m_bare_dom = re.search(r"\b([a-z0-9-]+(?:\.[a-z0-9-]+)+)\b", ul)
+        if m_bare_dom and not re.match(r"^\d+\.\d+$", m_bare_dom.group(1)):
+            sc_bd = _scope_from_host(m_bare_dom.group(1))
+            if sc_bd:
+                return sc_bd
+        m_l3 = re.match(r"^l3[:/_-]+([a-z0-9_.-]+)", ul)
+        if m_l3:
+            tok = m_l3.group(1).strip().upper()
+            if tok and tok not in ("CHECKOUT", "TICKET", "VERIFY"):
+                m_fn = re.match(r"^([A-Z]{2}|[A-Z]\d|\d[A-Z])\d{2,4}$", tok)
+                return f"AIRLINE:{m_fn.group(1) if m_fn else tok}"
+        return ""
 
     def _norm_direction(val: Any, *, fallback: str = "") -> str:
         d = str(val or "").strip().upper()
@@ -3552,13 +3822,21 @@ def _audit_browser_waves(
     def _parse_blocked_entry(raw_b: Any) -> tuple[str, str]:
         if isinstance(raw_b, dict):
             uk = _extract_unit_key(raw_b)
+            # Inspect ALL of status, reason, error; genuine CAPTCHA/WAF status ALWAYS takes priority over plain HTTP 403/reason!
+            fields = [str(raw_b.get(k) or "").strip() for k in ("status", "reason", "error") if str(raw_b.get(k) or "").strip()]
+            for fv in fields:
+                if _is_captcha_or_waf(fv):
+                    return uk, fv
+            for fv in fields:
+                if _is_terminal_block(fv):
+                    return uk, fv
             rsn = str(raw_b.get("reason") or raw_b.get("status") or raw_b.get("error") or "BLOCKED_OR_FAILED").strip() or "BLOCKED_OR_FAILED"
             return uk, rsn
         if isinstance(raw_b, str):
             s = raw_b.strip()
             if not s:
                 return "", "BLOCKED_OR_FAILED"
-            _rsn_rx = r"(?:CAPTCHA|WAF|LOGIN_WALL|LOGIN_REQUIRED|AUTH_WALL|ANTI_BOT|BOT_CHECK|HUMAN_VERIFICATION|TURNSTILE|PERIMETERX|CLOUDFLARE|SLIDER|FORBIDDEN|403|TIMEOUT|ERROR|FAILED|EXHAUSTED|PERMANENT|BLOCKED)"
+            _rsn_rx = r"(?:CAPTCHA|RECAPTCHA|HCAPTCHA|DATADOME|WAF|LOGIN_WALL|LOGIN_REQUIRED|AUTH_WALL|ACCESS_DENIED|RATE_LIMITED|ANTI_BOT|BOT_CHECK|HUMAN_VERIFICATION|TURNSTILE|PERIMETERX|CLOUDFLARE|SLIDER|FORBIDDEN|403|429|NETWORK_RESET|CONNECTION_RESET|TIMEOUT_RETRY_EXHAUSTED|TIMED_OUT|TIMEOUT|SSL_ERROR|ERROR|FAILED|EXHAUSTED|PERMANENT|BLOCKED|人机验证|滑块验证|安全验证)"
             m_par = re.match(r"^(.*?)\s*\(([^()]+)\)$", s)
             if m_par and re.search(_rsn_rx, m_par.group(2), flags=re.IGNORECASE):
                 return m_par.group(1).strip(), m_par.group(2).strip()
@@ -3614,37 +3892,75 @@ def _audit_browser_waves(
     default_dir = "OUTBOUND" if (q_meta and not ret_s_base) else ""
 
     base_gf_batch_hubs: dict[str, list[str]] = {}
-    for bb in (bvp_meta.get("google_flights_batches") or []):
+    q_orig_pool = {_norm_hub_code(x) for x in (q_meta.get("origins") or []) if _norm_hub_code(x)}
+    q_dest_pool = {_norm_hub_code(x) for x in (q_meta.get("destinations") or []) if _norm_hub_code(x)}
+    _all_planned_gf_batches = list(bvp_meta.get("google_flights_batches") or []) + list(
+        ((bop_meta.get("stage2_deep_dive") or {}).get("google_flights_batches") or [])
+        if isinstance(bop_meta.get("stage2_deep_dive"), dict)
+        else []
+    )
+    for bb in _all_planned_gf_batches:
         if not isinstance(bb, dict):
             continue
         bb_origs = [_norm_hub_code(x) for x in (bb.get("origins") or []) if _norm_hub_code(x)]
         bb_dests = [_norm_hub_code(x) for x in (bb.get("destinations") or []) if _norm_hub_code(x)]
-        bb_hubs = bb_dests if bb_dests else bb_origs
+        bb_dside = str(bb.get("direction_side") or "").strip().lower()
+        if bb_dside == "origins" and bb_origs:
+            bb_hubs = bb_origs
+        elif bb_dside == "destinations" and bb_dests:
+            bb_hubs = bb_dests
+        elif bb_origs and not bb_dests:
+            bb_hubs = bb_origs
+        elif bb_dests and not bb_origs:
+            bb_hubs = bb_dests
+        elif len(q_orig_pool) > len(q_dest_pool) and bb_origs:
+            bb_hubs = bb_origs
+        else:
+            bb_hubs = bb_dests if bb_dests else bb_origs
         if not bb_hubs:
             continue
         bno = bb.get("batch_no")
         if bno is not None and not isinstance(bno, bool):
             bno_s = str(bno).strip().lower()
-            for alias_k in (bno_s, f"b{bno_s}", f"batch_{bno_s}", f"batch-{bno_s}"):
+            for alias_k in (bno_s, f"b{bno_s}", f"batch_{bno_s}", f"batch-{bno_s}", f"gf:b{bno_s}", f"gf:batch_{bno_s}"):
                 base_gf_batch_hubs[alias_k] = bb_hubs
         bid_b = str(bb.get("batch_id") or "").strip().lower()
         if bid_b:
             base_gf_batch_hubs[bid_b] = bb_hubs
+            base_gf_batch_hubs[f"gf:{bid_b}"] = bb_hubs
+
+    def _unit_linked_hubs(disp_str: str) -> set[str]:
+        hubs = _extract_iata_tokens(disp_str)
+        low = str(disp_str or "").strip().lower()
+        for tok in [low, *re.split(r"[:/\s]+", low)]:
+            if tok and tok in base_gf_batch_hubs:
+                hubs.update(base_gf_batch_hubs[tok])
+        m_bn = re.search(r"(?:^|[:/_-])(?:b|batch[_-]?)(\d+)(?:$|[:/_-])", low)
+        if m_bn and f"b{m_bn.group(1)}" in base_gf_batch_hubs:
+            hubs.update(base_gf_batch_hubs[f"b{m_bn.group(1)}"])
+        return hubs
 
     blocking_gaps: list[str] = []
     disclosed_gaps: list[str] = []
     hygiene_warnings: list[str] = []
 
-    collected_waves: list[tuple[str, dict[str, Any], list[dict[str, Any]], int]] = []
+    collected_waves: list[tuple[int, str, dict[str, Any], list[dict[str, Any]], int]] = []
+    collected_cdp_audits: list[tuple[int, str, dict[str, Any], dict[str, Any]]] = []
     missing_audit_files: list[str] = []
 
-    for fname, ex_data in extra_wave_records:
-        file_its = list(ex_data.get("itineraries") or []) if isinstance(ex_data.get("itineraries"), list) else []
+    norm_map = normalized_its_by_file or {}
+    for idx_f, (fname, ex_data) in enumerate(extra_wave_records, start=1):
+        file_its = list(norm_map[fname]) if fname in norm_map else (list(ex_data.get("itineraries") or []) if isinstance(ex_data.get("itineraries"), list) else [])
         has_single = "wave_audit" in ex_data
         has_multi = "wave_audits" in ex_data
         if not has_single and not has_multi:
-            missing_audit_files.append(fname)
+            if isinstance(ex_data.get("cdp_audit_summary"), dict):
+                collected_cdp_audits.append((idx_f, fname, ex_data["cdp_audit_summary"], ex_data))
+            else:
+                missing_audit_files.append(fname)
             continue
+        if has_single and next(iter(ex_data.keys()), "") != "wave_audit":
+            _add_unique(hygiene_warnings, f"WAVE_AUDIT_NOT_FIRST_KEY({fname})")
         file_audits: list[dict[str, Any]] = []
         if has_single:
             wa_s = ex_data.get("wave_audit")
@@ -3659,9 +3975,11 @@ def _audit_browser_waves(
             else:
                 _add_unique(blocking_gaps, f"WAVE_AUDIT_INVALID({fname})")
         for wa in file_audits:
-            collected_waves.append((fname, wa, file_its, len(file_audits)))
+            collected_waves.append((idx_f, fname, wa, file_its, len(file_audits)))
 
-    if not collected_waves and not blocking_gaps and not require_wave_audit:
+    base_its_for_ev = normalized_base_its if normalized_base_its is not None else ((base_data.get("itineraries") or []) if isinstance(base_data, dict) else [])
+
+    if not collected_waves and not collected_cdp_audits and not blocking_gaps and not require_wave_audit:
         # Even in legacy non-wave mode, --strict-wave-gate still enforces L3 evidence honesty & fatal schema integrity
         if strict_wave_gate:
             for me_item in (missing_evidence or []):
@@ -3669,8 +3987,20 @@ def _audit_browser_waves(
             for fe_item in (fatal_schema_errors or []):
                 if "BOOKING_CHECKED_MISSING_EVIDENCE_PATH" not in fe_item:
                     _add_unique(blocking_gaps, f"FATAL_SCHEMA_ERROR({fe_item})")
+            for raw_it_b in base_its_for_ev:
+                if not isinstance(raw_it_b, dict):
+                    continue
+                it_lbl_b = str(raw_it_b.get("itinerary_id") or "base").strip() or "base"
+                for tk_it_b in (raw_it_b.get("tickets") or []):
+                    if not isinstance(tk_it_b, dict):
+                        continue
+                    vt_u_b = str(tk_it_b.get("verification_tier") or "").strip().upper()
+                    if vt_u_b in ("BOOKING_CHECKED", "CHECKOUT_SCREENSHOT"):
+                        if not any(str(tk_it_b.get(ek) or "").strip() for ek in ("evidence_path", "evidence", "screenshot_path")):
+                            _add_unique(blocking_gaps, f"L3_MISSING_EVIDENCE_PATH({it_lbl_b})")
             for fname_it, ex_d_it in extra_wave_records:
-                for raw_it in (ex_d_it.get("itineraries") or []):
+                src_its_leg = norm_map[fname_it] if fname_it in norm_map else (ex_d_it.get("itineraries") or [])
+                for raw_it in src_its_leg:
                     if not isinstance(raw_it, dict):
                         continue
                     it_lbl = str(raw_it.get("itinerary_id") or fname_it).strip() or fname_it
@@ -3685,6 +4015,7 @@ def _audit_browser_waves(
             return {
                 "gate_status": "NOT_APPLICABLE",
                 "waves_audited": 0,
+                "cdp_files_audited": 0,
                 "planned_units_count": 0,
                 "checked_units_count": 0,
                 "blocking_gaps_count": 0,
@@ -3696,10 +4027,12 @@ def _audit_browser_waves(
                 "unresolved_starved_hubs": [],
                 "resolved_starved_hubs": [],
                 "unresolved_dynamic_leads": [],
+                "disclosed_gap_records": [],
             }
         return {
             "gate_status": "BLOCKED_BY_GAPS",
             "waves_audited": 0,
+            "cdp_files_audited": 0,
             "planned_units_count": 0,
             "checked_units_count": 0,
             "blocking_gaps_count": len(blocking_gaps),
@@ -3711,6 +4044,7 @@ def _audit_browser_waves(
             "unresolved_starved_hubs": [],
             "resolved_starved_hubs": [],
             "unresolved_dynamic_leads": [],
+            "disclosed_gap_records": [],
         }
 
     if require_wave_audit and not extra_wave_records:
@@ -3722,19 +4056,123 @@ def _audit_browser_waves(
     planned_units: dict[str, str] = {}   # canon_key -> display
     checked_units: dict[str, str] = {}   # canon_key -> display
     blocked_units: dict[str, tuple[str, str]] = {}  # canon_key -> (display, reason)
+    blocked_unit_unexec: dict[str, bool] = {}  # canon_key -> True if ONLY unexecuted disclosures
     wave_meta_for_captcha: list[dict[str, Any]] = []
     starved_scopes: dict[tuple[str, str, str], None] = {}
     resolved_starved_scopes: dict[tuple[str, str, str], None] = {}
     open_dynamic_leads: dict[str, str] = {}  # canon_key -> display
     resolved_dynamic_leads: set[str] = set()
     uninspected_vbest_items: dict[str, str] = {}  # canon_key -> display
-    incomplete_window_waves: list[tuple[str, list[str]]] = []
+    incomplete_window_waves: list[tuple[str, list[str], list[str], list[str], list[tuple[str, str, str]]]] = []
     split_hub_windows: dict[tuple[str, str, str], bool] = {}
+    split_hub_terminally_blocked: dict[tuple[str, str, str], bool] = {}
+    all_checked_gf_batch_nums: set[str] = set()
+    any_gf_wave_audited = False
+    cumulative_trip_hubs: set[str] = set()
+    cumulative_trip_views = 0
+    disclosed_gap_records: list[dict[str, Any]] = []
 
-    # Multi-audit file tracking (P1-2)
-    file_audit_tracker: dict[str, dict[str, Any]] = {}
+    def _record_disclosed_gap_rec(unit_disp: str, reason: str, *, source_hint: str = "", attempted: int = 1) -> None:
+        src_fam = _captcha_source_scope(unit_disp, source_hint, "") or _norm_source_family(source_hint or unit_disp)
+        src_map = {"GF": "Google_Flights", "TRIP": "Trip.com", "KIWI": "Kiwi", "RYANAIR": "Ryanair", "WIZZAIR": "WizzAir"}
+        src_lbl = src_map.get(src_fam, src_fam or "Browser")
+        rsn_u = str(reason or "BLOCKED").strip()
+        if _is_captcha_or_waf(rsn_u):
+            st_norm = "BLOCKED_BY_CAPTCHA"
+        elif _is_timeout_exhausted(rsn_u):
+            st_norm = "TIMEOUT_RETRY_EXHAUSTED"
+        elif "LOGIN_WALL" in rsn_u.upper() or "LOGIN_REQUIRED" in rsn_u.upper() or "AUTH_WALL" in rsn_u.upper():
+            st_norm = "BLOCKED_BY_LOGIN_WALL"
+        elif "ACCESS_DENIED" in rsn_u.upper() or "FORBIDDEN" in rsn_u.upper() or "403" in rsn_u.upper():
+            st_norm = "BLOCKED_BY_ACCESS_DENIED"
+        elif "RATE_LIMITED" in rsn_u.upper() or "429" in rsn_u.upper():
+            st_norm = "RATE_LIMITED"
+        elif "SKIPPED" in rsn_u.upper() or "UNEXECUTED" in rsn_u.upper():
+            st_norm = "SKIPPED_SOURCE_BLOCKED"
+        else:
+            st_norm = rsn_u[:48]
+        disclosed_gap_records.append({
+            "unit_key": f"WAVE_GAP|{src_lbl}|{unit_disp}",
+            "source": src_lbl,
+            "unit_disp": unit_disp,
+            "status": st_norm,
+            "error_detail": rsn_u,
+            "attempted": int(attempted),
+        })
 
-    for idx_w, (fname, wa, file_its, audits_in_file) in enumerate(collected_waves, start=1):
+    # Seed base search captcha_blocked_sources as earliest-stage breaker events (so later executed manual waves cannot retry a CAPTCHA-halted source!)
+    base_cap_srcs: set[str] = set()
+    for raw_bcs in [
+        *((base_data.get("captcha_blocked_sources") or []) if isinstance(base_data, dict) else []),
+        *(bvp_meta.get("captcha_blocked_sources") or []),
+    ]:
+        sc_base = _captcha_source_scope(str(raw_bcs), str(raw_bcs), "")
+        if sc_base:
+            base_cap_srcs.add(sc_base)
+    if base_cap_srcs:
+        wave_meta_for_captcha.append({
+            "idx": 0,
+            "wid": "base_search",
+            "wnum": 0,
+            "order_key": (0, 0, 0, 0),
+            "source_u": "BASE_SEARCH",
+            "phase_u": "BASE_SEARCH",
+            "planned": [],
+            "checked": [],
+            "blocked": [],
+            "captcha_keys": set(),
+            "captcha_sources": base_cap_srcs,
+            "exhausted_keys": set(),
+            "transient_timeout_keys": [],
+        })
+
+    # Harvest CDP audit summaries (mixed CDP extra.json + manual wave_*.json support)
+    for idx_cf, c_fname, cdp_sum, cdp_raw in collected_cdp_audits:
+        c_blocked_srcs: set[str] = set()
+        for bs in (cdp_sum.get("blocked_sources") or []):
+            sc_b = _captcha_source_scope(str(bs), str(bs), "")
+            if sc_b:
+                c_blocked_srcs.add(sc_b)
+                _add_unique(disclosed_gaps, f"cdp:{c_fname}:{sc_b}:BLOCKED_BY_CAPTCHA")
+                _record_disclosed_gap_rec(f"cdp:{c_fname}:{sc_b}", "BLOCKED_BY_CAPTCHA", source_hint=sc_b, attempted=1)
+        for u_field, lbl_prefix in (
+            ("unexecuted_tasks", "cdp_unexecuted_task"),
+            ("unexecuted_starved_followups", "cdp_unexecuted_starved_followup"),
+            ("unexecuted_explore_urls", "cdp_unexecuted_explore"),
+            ("unexecuted_l3_tasks", "cdp_unexecuted_l3"),
+        ):
+            for ut in (cdp_sum.get(u_field) or []):
+                uk_c = _extract_unit_key(ut) or (str(ut)[:80] if ut else "")
+                if not uk_c:
+                    continue
+                rsn_c = str(ut.get("reason") or ut.get("status") or "UNEXECUTED_CDP_TASK") if isinstance(ut, dict) else "UNEXECUTED_CDP_TASK"
+                _add_unique(disclosed_gaps, f"{lbl_prefix}:{uk_c}:{rsn_c}")
+                _record_disclosed_gap_rec(f"{lbl_prefix}:{uk_c}", rsn_c, source_hint=str(ut.get("source") or "") if isinstance(ut, dict) else "", attempted=0)
+        if int(cdp_sum.get("date_resolution_failed_count") or 0) > 0:
+            _add_unique(disclosed_gaps, f"cdp:{c_fname}:DATE_RESOLUTION_FAILED({cdp_sum['date_resolution_failed_count']})")
+        if cdp_sum.get("plan_parse_warning"):
+            _add_unique(disclosed_gaps, f"cdp:{c_fname}:PLAN_PARSE_WARNING({cdp_sum['plan_parse_warning']})")
+        if c_blocked_srcs:
+            wave_meta_for_captcha.append({
+                "idx": idx_cf,
+                "wid": f"cdp:{c_fname}",
+                "wnum": idx_cf,
+                "order_key": (1, 50, idx_cf, idx_cf),
+                "source_u": "CDP",
+                "phase_u": "CDP",
+                "planned": [],
+                "checked": [],
+                "blocked": [],
+                "captcha_keys": set(),
+                "captcha_sources": c_blocked_srcs,
+                "exhausted_keys": set(),
+                "transient_timeout_keys": [],
+            })
+
+    # Multi-audit file tracking (P1-2) keyed by unique (file_index, fname) to avoid cross-folder basename collisions
+    file_audit_tracker: dict[tuple[int, str], dict[str, Any]] = {}
+
+    for idx_w, (idx_f, fname, wa, file_its, audits_in_file) in enumerate(collected_waves, start=1):
         wid = str(wa.get("wave_id") or f"{fname}#w{idx_w}").strip()
         if wid in seen_wave_ids:
             _add_unique(hygiene_warnings, f"DUPLICATE_WAVE_ID({wid})")
@@ -3742,11 +4180,13 @@ def _audit_browser_waves(
             seen_wave_ids.add(wid)
 
         f_track = file_audit_tracker.setdefault(
-            fname,
+            (idx_f, fname),
             {
+                "fname": fname,
                 "file_its": file_its,
                 "audits_in_file": audits_in_file,
                 "trip_reset_ok": False,
+                "trip_adult_ok": False,
                 "gf_counts_present": False,
                 "l3_audit_count": 0,
             },
@@ -3755,36 +4195,55 @@ def _audit_browser_waves(
         phase_u = str(wa.get("phase") or "").strip().upper()
         source_u = str(wa.get("source") or "").strip().upper()
 
-        w_planned: list[tuple[str, str]] = []
+        w_planned: list[tuple[str, str, str, str]] = []  # (ck, disp, src_hint, url_hint)
         for raw_u in _ensure_list_field(wa, "planned_units", wid, blocking_gaps):
             uk = _extract_unit_key(raw_u)
             ck = _canon_key(uk)
             if ck:
-                w_planned.append((ck, uk))
+                u_sh = str(raw_u.get("source") or "") if isinstance(raw_u, dict) else ""
+                u_uh = str(raw_u.get("url") or raw_u.get("booking_url") or "") if isinstance(raw_u, dict) else ""
+                w_planned.append((ck, uk, u_sh, u_uh))
                 planned_units.setdefault(ck, uk)
 
-        w_checked: list[tuple[str, str]] = []
+        w_checked: list[tuple[str, str, str, str]] = []  # (ck, disp, src_hint, url_hint)
         for raw_u in _ensure_list_field(wa, "checked_units", wid, blocking_gaps):
             uk = _extract_unit_key(raw_u)
             ck = _canon_key(uk)
             if ck:
-                w_checked.append((ck, uk))
+                u_sh = str(raw_u.get("source") or "") if isinstance(raw_u, dict) else ""
+                u_uh = str(raw_u.get("url") or raw_u.get("booking_url") or "") if isinstance(raw_u, dict) else ""
+                w_checked.append((ck, uk, u_sh, u_uh))
                 checked_units.setdefault(ck, uk)
 
-        w_blocked: list[tuple[str, str, str]] = []
+        w_blocked: list[tuple[str, str, str, bool, str, str]] = []  # (ck, disp, rsn, is_unexec, src_hint, url_hint)
         w_captcha_keys: set[str] = set()
+        w_captcha_sources: set[str] = set()
+        w_exhausted_keys: set[str] = set()
+        w_transient_timeout_keys: list[tuple[str, str]] = []
         for raw_b in _ensure_list_field(wa, "blocked_or_failed_units", wid, blocking_gaps):
             uk, rsn = _parse_blocked_entry(raw_b)
             ck = _canon_key(uk)
             if not ck:
                 continue
-            w_blocked.append((ck, uk, rsn))
-            if _is_captcha_or_waf(rsn):
-                w_captcha_keys.add(ck)
+            b_sh = str(raw_b.get("source") or "") if isinstance(raw_b, dict) else ""
+            b_uh = str(raw_b.get("url") or raw_b.get("booking_url") or "") if isinstance(raw_b, dict) else ""
+            is_unexec = _is_unexecuted_disclosure(raw_b, rsn)
+            w_blocked.append((ck, uk, rsn, is_unexec, b_sh, b_uh))
+            if not is_unexec:
+                if _is_captcha_or_waf(rsn):
+                    w_captcha_keys.add(ck)
+                    c_src = _captcha_source_scope(uk, b_sh or source_u, phase_u, extra_url=b_uh)
+                    if c_src:
+                        w_captcha_sources.add(c_src)
+                if _is_timeout_exhausted(rsn):
+                    w_exhausted_keys.add(ck)
+                elif _is_transient_timeout(rsn):
+                    w_transient_timeout_keys.append((ck, uk))
             # Never downgrade a terminal block (CAPTCHA/WAF/EXHAUSTED) to a non-terminal reason regardless of --extra order
             prev_blk = blocked_units.get(ck)
             if prev_blk is None or (not _is_terminal_block(prev_blk[1]) and _is_terminal_block(rsn)) or (not _is_terminal_block(prev_blk[1])):
                 blocked_units[ck] = (uk, rsn)
+            blocked_unit_unexec[ck] = blocked_unit_unexec.get(ck, True) and is_unexec
 
         # Validate gf_batch_card_counts strictly (P0-2)
         gf_batches_list: list[dict[str, Any]] = []
@@ -3804,8 +4263,10 @@ def _audit_browser_waves(
         if not w_planned and not w_checked and not w_blocked and not gf_batches_list and not trip_hubs_raw:
             _add_unique(blocking_gaps, f"EMPTY_WAVE_AUDIT({wid})")
 
-        # Google Flights 300-card starvation & near-starvation check (P0-1, P1-1, P2-1)
+        # Google Flights 300-card starvation & near-starvation check (P0-1, P1-1, P2-1, R2-P1-16/18)
         logical_gf_batch_ids: set[str] = set()
+        reported_gf_batch_nums: set[str] = set()
+        reported_gf_batch_num_dates: set[tuple[str, str]] = set()
         for b_idx, b_rec in enumerate(gf_batches_list, start=1):
             bid = str(b_rec.get("batch_id") or f"batch#{b_idx}").strip()
             bid_base = re.sub(r"(?:[_-]d\d+|[_-]\d{4}-\d{2}-\d{2})$", "", bid.lower())
@@ -3813,12 +4274,23 @@ def _audit_browser_waves(
             logical_bid = f"no:{bno_val}" if (bno_val is not None and not isinstance(bno_val, bool)) else bid_base
             logical_gf_batch_ids.add(logical_bid)
             dt_s = _norm_date_key(b_rec.get("date"))
+            if bno_val is not None and not isinstance(bno_val, bool):
+                bn_norm = str(bno_val).strip()
+                reported_gf_batch_nums.add(bn_norm)
+                if dt_s:
+                    reported_gf_batch_num_dates.add((bn_norm, dt_s))
+            m_bid_n = re.search(r"(?:^|[:/_-])(?:b|batch[_-]?)(\d+)(?:$|[:/_-])", bid.lower())
+            if m_bid_n:
+                bn_norm2 = m_bid_n.group(1)
+                reported_gf_batch_nums.add(bn_norm2)
+                if dt_s:
+                    reported_gf_batch_num_dates.add((bn_norm2, dt_s))
             dir_s = _norm_direction(b_rec.get("direction"), fallback=default_dir)
             tot_n = _parse_nonneg_int(b_rec.get("total_cards"))
             counts = b_rec.get("card_counts_by_hub")
             no_flights_ok = _parse_bool_strict(b_rec.get("no_flights_confirmed")) is True
 
-            # Collect expected hubs (P0-1 / R2-P0-2: catch 0-card starved hubs omitted from DOM/card_counts_by_hub)
+            # Collect expected hubs respecting direction_side (so reverse regional batches LAX,SFO -> PVG,SHA never check PVG/SHA!)
             expected_hubs: list[str] = []
             for eh_key in ("batch_hubs", "expected_hubs", "hubs"):
                 eh_val = b_rec.get(eh_key)
@@ -3827,13 +4299,10 @@ def _audit_browser_waves(
                         hn = _norm_hub_code(h_item)
                         if hn and hn not in expected_hubs:
                             expected_hubs.append(hn)
-            if not expected_hubs:
-                rec_dests = [_norm_hub_code(h) for h in (b_rec.get("destinations") or []) if _norm_hub_code(h)] if isinstance(b_rec.get("destinations"), list) else []
-                rec_origs = [_norm_hub_code(h) for h in (b_rec.get("origins") or []) if _norm_hub_code(h)] if isinstance(b_rec.get("origins"), list) else []
-                for hn in (rec_dests if rec_dests else rec_origs):
-                    if hn not in expected_hubs:
-                        expected_hubs.append(hn)
-            if not expected_hubs:
+            is_followup_or_solo = any(tok in phase_u for tok in ("FOLLOWUP", "FOLLOW_UP", "SOLO")) or any(
+                tok in bid.upper() for tok in ("FOLLOWUP", "FOLLOW_UP", "SOLO")
+            )
+            if (not is_followup_or_solo) or (not expected_hubs):
                 for lk_cand in (
                     str(bno_val).strip().lower() if (bno_val is not None and not isinstance(bno_val, bool)) else "",
                     bid.lower(),
@@ -3844,6 +4313,25 @@ def _audit_browser_waves(
                             if hn not in expected_hubs:
                                 expected_hubs.append(hn)
                         break
+            if not expected_hubs:
+                rec_dests = [_norm_hub_code(h) for h in (b_rec.get("destinations") or []) if _norm_hub_code(h)] if isinstance(b_rec.get("destinations"), list) else []
+                rec_origs = [_norm_hub_code(h) for h in (b_rec.get("origins") or []) if _norm_hub_code(h)] if isinstance(b_rec.get("origins"), list) else []
+                rec_dside = str(b_rec.get("direction_side") or "").strip().lower()
+                if rec_dside == "origins" and rec_origs:
+                    chosen_side = rec_origs
+                elif rec_dside == "destinations" and rec_dests:
+                    chosen_side = rec_dests
+                elif rec_origs and not rec_dests:
+                    chosen_side = rec_origs
+                elif rec_dests and not rec_origs:
+                    chosen_side = rec_dests
+                elif len(q_orig_pool) > len(q_dest_pool) and rec_origs:
+                    chosen_side = rec_origs
+                else:
+                    chosen_side = rec_dests if rec_dests else rec_origs
+                for hn in chosen_side:
+                    if hn not in expected_hubs:
+                        expected_hubs.append(hn)
 
             explicit_starved: set[str] = set()
             for sh_raw in (b_rec.get("starved_hubs") or []) if isinstance(b_rec.get("starved_hubs"), list) else []:
@@ -3891,7 +4379,19 @@ def _audit_browser_waves(
         is_pure_l3 = ("L3" in phase_u or "CHECKOUT" in phase_u) and ("L1" not in phase_u and "L2" not in phase_u)
         if is_pure_l3:
             f_track["l3_audit_count"] += 1
-        is_pure_explore = ("EXPLORE" in phase_u) and ("L1" not in phase_u) and ("BATCH" not in phase_u)
+        has_non_explore_checked = any(
+            _mentions_google_flights(u_disp)
+            or _mentions_trip_com(u_disp)
+            or bool(re.match(r"^(?:gf|trip|l[123])[:/_-]", u_disp, flags=re.IGNORECASE))
+            for _, u_disp, _, _ in w_checked
+        )
+        is_pure_explore = (
+            ("EXPLORE" in phase_u)
+            and not any(tok in phase_u for tok in ("L1", "L2", "L3", "BATCH", "FOLLOWUP", "FOLLOW_UP", "DEEP", "TRIP", "SOLO"))
+            and not gf_batches_list
+            and not trip_hubs_raw
+            and not has_non_explore_checked
+        )
 
         has_trip_ticket = (audits_in_file == 1) and any(
             "trip.com" in str(t.get("seller") or "").lower()
@@ -3912,29 +4412,53 @@ def _audit_browser_waves(
             or _mentions_trip_com(source_u)
             or bool(trip_hubs_raw)
             or has_trip_ticket
-            or any(_mentions_trip_com(u_disp) for _, u_disp in w_checked)
+            or any(_mentions_trip_com(u_disp) for _, u_disp, _, _ in w_checked)
         )
         touches_gf_l1_l2 = (not is_pure_l3) and (not is_pure_explore) and (
             _mentions_google_flights(phase_u)
             or _mentions_google_flights(source_u)
             or has_gf_ticket
-            or any(_mentions_google_flights(u_disp) for _, u_disp in w_checked)
+            or any(_mentions_google_flights(u_disp) for _, u_disp, _, _ in w_checked)
         )
+        if touches_gf_l1_l2:
+            any_gf_wave_audited = True
+            all_checked_gf_batch_nums.update(reported_gf_batch_nums)
 
-        # P0-2: GF L1/follow-up waves with checked units MUST report gf_batch_card_counts
-        if touches_gf_l1_l2 and w_checked and not gf_batches_list:
-            _add_unique(blocking_gaps, f"GF_BATCH_CARD_COUNTS_MISSING({wid})")
+        # P0-2 + R2-P1-18 + R3 exact date-pair match: GF L1/follow-up waves with checked units or GF tickets MUST report gf_batch_card_counts for EVERY checked (batch, full_date)
+        if touches_gf_l1_l2 and (w_checked or has_gf_ticket):
+            if not gf_batches_list:
+                _add_unique(blocking_gaps, f"GF_BATCH_CARD_COUNTS_MISSING({wid})")
+            else:
+                for _, u_disp, _, _ in w_checked:
+                    if not (_mentions_google_flights(u_disp) or _mentions_google_flights(phase_u) or _mentions_google_flights(source_u)):
+                        continue
+                    m_cbn = re.search(r"(?:^|[:/_-])(?:b|batch[_-]?)(\d+)(?:$|[:/_-])", u_disp.lower())
+                    if not m_cbn:
+                        continue
+                    cbn = m_cbn.group(1)
+                    all_checked_gf_batch_nums.add(cbn)
+                    m_cdt_pair = re.search(r"\b(20\d{2}-\d{2}-\d{2}\.\.20\d{2}-\d{2}-\d{2})\b", u_disp)
+                    m_cdt_single = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", u_disp)
+                    cdt = m_cdt_pair.group(1) if m_cdt_pair else (m_cdt_single.group(1) if m_cdt_single else "")
+                    if cbn not in reported_gf_batch_nums:
+                        _add_unique(blocking_gaps, f"GF_BATCH_CARD_COUNTS_INCOMPLETE({wid}:b{cbn})")
+                    elif cdt and is_multi_day_query and not any(
+                        r_bn == cbn and r_dt == cdt for r_bn, r_dt in reported_gf_batch_num_dates
+                    ):
+                        _add_unique(blocking_gaps, f"GF_BATCH_CARD_COUNTS_INCOMPLETE({wid}:b{cbn}@{cdt})")
 
-        # P0-3, P1-6 & R2-P1-1: Enforce Trip.com filter reset & standard adult strictly when Trip L1/L2 actually checked/extracted data
+        # P0-3, P1-6 & R2-P1-18: Enforce Trip.com filter reset AND standard adult strictly when Trip L1/L2 actually executed
         trip_reset_val = _parse_bool_strict(wa.get("trip_filter_reset_confirmed"))
+        trip_adult_val = _parse_bool_strict(wa.get("trip_standard_adult_confirmed"))
         if trip_reset_val is True and not is_pure_l3:
             f_track["trip_reset_ok"] = True
+        if trip_adult_val is True and not is_pure_l3:
+            f_track["trip_adult_ok"] = True
         if touches_trip_l1_l2 and (w_checked or has_trip_ticket or bool(trip_hubs_raw)):
             if trip_reset_val is not True:
                 _add_unique(blocking_gaps, f"TRIP_FILTER_RESET_UNCONFIRMED({wid})")
-            if "trip_standard_adult_confirmed" in wa and wa.get("trip_standard_adult_confirmed") is not None:
-                if _parse_bool_strict(wa.get("trip_standard_adult_confirmed")) is not True:
-                    _add_unique(blocking_gaps, f"TRIP_STANDARD_ADULT_UNCONFIRMED({wid})")
+            if trip_adult_val is not True:
+                _add_unique(blocking_gaps, f"TRIP_STANDARD_ADULT_UNCONFIRMED({wid})")
 
         # P0-5 & R2-P1-4: Multi-day Branch-and-Bound completeness & atomic hub window guards
         wave_uninspected_c_keys: list[str] = []
@@ -3947,15 +4471,10 @@ def _audit_browser_waves(
 
         md_present = "multi_day_window_complete" in wa and wa["multi_day_window_complete"] is not None
         md_val = _parse_bool_strict(wa.get("multi_day_window_complete")) if md_present else None
-        if md_val is False:
-            incomplete_window_waves.append((wid, wave_uninspected_c_keys))
-        elif md_present and md_val is None:
-            _add_unique(blocking_gaps, f"WAVE_AUDIT_INVALID_FIELD({wid}:multi_day_window_complete)")
-        elif is_multi_day_query and (not is_pure_l3) and w_checked and md_val is not True:
-            _add_unique(blocking_gaps, f"MULTI_DAY_WINDOW_UNCONFIRMED({wid})")
 
         # Same-wave hub_windows_checked combines with AND; cross-wave resolution allowed by a later wave with all-True
         wave_hw_status: dict[tuple[str, str, str], bool] = {}
+        wave_hw_term_blk: dict[tuple[str, str, str], bool] = {}
         for hw in _ensure_list_field(wa, "hub_windows_checked", wid, blocking_gaps):
             if isinstance(hw, dict) and str(hw.get("hub") or "").strip():
                 hw_src = _norm_source_family(str(hw.get("source") or phase_u or "BROWSER"))
@@ -3967,26 +4486,87 @@ def _audit_browser_waves(
                     wave_hw_status[hw_key] = wave_hw_status[hw_key] and hw_done
                 else:
                     wave_hw_status[hw_key] = hw_done
+                hw_rsn = " ".join(str(hw.get(k) or "") for k in ("status", "reason", "error")).strip()
+                if _is_terminal_block(hw_rsn):
+                    wave_hw_term_blk[hw_key] = True
+                elif not hw_done and any(
+                    _is_terminal_block(b_rsn)
+                    and (hw_hub in _unit_linked_hubs(b_disp))
+                    and (hw_src == "BROWSER" or _norm_source_family(b_disp) == hw_src)
+                    for _, b_disp, b_rsn, _, _, _ in w_blocked
+                ):
+                    wave_hw_term_blk[hw_key] = True
         for hw_key, hw_all_done in wave_hw_status.items():
             split_hub_windows[hw_key] = bool(split_hub_windows.get(hw_key)) or hw_all_done
+            if wave_hw_term_blk.get(hw_key):
+                split_hub_terminally_blocked[hw_key] = True
 
-        # Dynamic leads (P0-4: CAPTCHA/BLOCKED leads MUST be disclosed and guard against CAPTCHA retry)
-        for dl in _ensure_list_field(wa, "dynamic_leads", wid, blocking_gaps):
+        if md_val is False:
+            incomplete_window_waves.append(
+                (wid, wave_uninspected_c_keys, [ck for ck, _, _, _ in w_planned], [ck for ck, _, _, _ in w_checked], list(wave_hw_status.keys()))
+            )
+        elif md_present and md_val is None:
+            _add_unique(blocking_gaps, f"WAVE_AUDIT_INVALID_FIELD({wid}:multi_day_window_complete)")
+        elif is_multi_day_query and (not is_pure_l3) and (not is_pure_explore) and w_checked and md_val is not True:
+            _add_unique(blocking_gaps, f"MULTI_DAY_WINDOW_UNCONFIRMED({wid})")
+
+        # Dynamic leads (P0-4 + R2-P0-6 + R3 execution timeline & structured dict key check; A3 prose hygiene note)
+        for dl_idx, dl in enumerate(_ensure_list_field(wa, "dynamic_leads", wid, blocking_gaps), start=1):
             lk = _extract_unit_key(dl)
             lck = _canon_key(lk)
             if not lck:
+                if isinstance(dl, dict):
+                    _add_unique(blocking_gaps, f"DYNAMIC_LEAD_UNPARSEABLE_STRUCTURED({wid}:#{dl_idx})")
                 continue
-            dl_st = str(dl.get("status") or "OPEN").strip().upper() if isinstance(dl, dict) else "OPEN"
-            if dl_st in {"RESOLVED", "CHECKED", "DISMISSED"}:
+            if _is_prose_dynamic_lead(dl, lk):
+                snip = lk[:48] + ("..." if len(lk) > 48 else "")
+                _add_unique(hygiene_warnings, f"DYNAMIC_LEAD_PROSE_NOTE({wid}:{snip}; move prose to 'notes')")
+                continue
+            if isinstance(dl, dict):
+                dl_st_raw = str(dl.get("status") or "OPEN").strip().upper()
+                dl_fields = [str(dl.get(k) or "").strip() for k in ("status", "reason", "error") if str(dl.get(k) or "").strip()]
+                dl_cap_rsn = next((fv for fv in dl_fields if _is_captcha_or_waf(fv)), "")
+                dl_lgn_rsn = next((fv for fv in dl_fields if _is_login_or_access_wall(fv)), "")
+                dl_trm_rsn = next((fv for fv in dl_fields if _is_terminal_block(fv)), "")
+                dl_tto_rsn = next((fv for fv in dl_fields if _is_transient_timeout(fv)), "")
+                dl_src_h = str(dl.get("source") or dl.get("provider") or "")
+                dl_url_h = str(dl.get("url") or dl.get("booking_url") or "")
+                dl_is_unexec = _is_unexecuted_disclosure(dl, " ".join(dl_fields))
+            else:
+                dl_st_raw = "OPEN"
+                dl_cap_rsn = dl_lgn_rsn = dl_trm_rsn = dl_tto_rsn = dl_src_h = dl_url_h = ""
+                dl_is_unexec = False
+            if dl_st_raw in {"CHECKED", "PRICED", "VERIFIED", "DONE", "NO_FARE", "FOUND"} and not dl_cap_rsn and not dl_is_unexec:
                 resolved_dynamic_leads.add(lck)
-            elif dl_st in {"BLOCKED", "BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF"} or _is_captcha_or_waf(dl_st):
+                w_checked.append((lck, lk, dl_src_h, dl_url_h))
+                checked_units.setdefault(lck, lk)
+            elif dl_st_raw in {"RESOLVED", "DISMISSED"} and not dl_cap_rsn:
                 resolved_dynamic_leads.add(lck)
-                _add_unique(disclosed_gaps, f"{lk}:{dl_st}")
-                if _is_captcha_or_waf(dl_st):
-                    w_captcha_keys.add(lck)
-                    prev_b = blocked_units.get(lck)
-                    if prev_b is None or not _is_terminal_block(prev_b[1]):
-                        blocked_units[lck] = (lk, dl_st)
+            elif dl_cap_rsn or dl_lgn_rsn or dl_trm_rsn or dl_st_raw in {"BLOCKED", "BLOCKED_BY_CAPTCHA", "BLOCKED_BY_WAF"}:
+                eff_dl_rsn = dl_cap_rsn or dl_lgn_rsn or dl_trm_rsn or dl_st_raw
+                resolved_dynamic_leads.add(lck)
+                _add_unique(disclosed_gaps, f"{lk}:{eff_dl_rsn}")
+                _record_disclosed_gap_rec(lk, eff_dl_rsn, source_hint=dl_src_h or source_u, attempted=0 if dl_is_unexec else 1)
+                w_blocked.append((lck, lk, eff_dl_rsn, dl_is_unexec, dl_src_h, dl_url_h))
+                if not dl_is_unexec:
+                    if _is_captcha_or_waf(eff_dl_rsn):
+                        w_captcha_keys.add(lck)
+                        c_src_dl = _captcha_source_scope(lk, dl_src_h or source_u, phase_u, extra_url=dl_url_h)
+                        if c_src_dl:
+                            w_captcha_sources.add(c_src_dl)
+                    elif _is_timeout_exhausted(eff_dl_rsn):
+                        w_exhausted_keys.add(lck)
+                prev_b = blocked_units.get(lck)
+                if prev_b is None or not _is_terminal_block(prev_b[1]):
+                    blocked_units[lck] = (lk, eff_dl_rsn)
+                blocked_unit_unexec[lck] = blocked_unit_unexec.get(lck, True) and dl_is_unexec
+            elif dl_tto_rsn and not dl_is_unexec:
+                w_blocked.append((lck, lk, dl_tto_rsn, False, dl_src_h, dl_url_h))
+                w_transient_timeout_keys.append((lck, lk))
+                prev_b = blocked_units.get(lck)
+                if prev_b is None or not _is_terminal_block(prev_b[1]):
+                    blocked_units[lck] = (lk, dl_tto_rsn)
+                blocked_unit_unexec[lck] = False
             else:
                 open_dynamic_leads.setdefault(lck, lk)
         for rl in _ensure_list_field(wa, "resolved_leads", wid, blocking_gaps):
@@ -3994,35 +4574,84 @@ def _audit_browser_waves(
             if rk:
                 resolved_dynamic_leads.add(rk)
 
+        # Same-wave contradiction guard (R2-P0-6 / P1-17): same key cannot be BOTH CAPTCHA/EXHAUSTED-blocked AND checked in one wave
+        w_checked_map = {ck: disp for ck, disp, _, _ in w_checked}
+        for ck_cap in sorted(w_captcha_keys):
+            if ck_cap in w_checked_map:
+                _add_unique(blocking_gaps, f"CAPTCHA_SAME_WAVE_CONTRADICTION({wid}:{w_checked_map[ck_cap]})")
+        for ck_exh in sorted(w_exhausted_keys):
+            if ck_exh in w_checked_map:
+                _add_unique(blocking_gaps, f"TIMEOUT_EXHAUSTED_SAME_WAVE_CONTRADICTION({wid}:{w_checked_map[ck_exh]})")
+
+        # Cross-stage deterministic execution order key (EXPLORE=90 < GF=100 < TRIP=200 < L3=300); honor explicit phase first!
+        wid_low = wid.lower()
+        if is_pure_l3 or re.search(r"(?:^|[_-])l3(?:$|[_-])", wid_low):
+            stage_rank = 300
+        elif is_pure_explore:
+            stage_rank = 90
+        elif _mentions_google_flights(phase_u) and not _mentions_trip_com(phase_u):
+            stage_rank = 100
+        elif _mentions_trip_com(phase_u) and not _mentions_google_flights(phase_u):
+            stage_rank = 200
+        elif touches_trip_l1_l2 and not touches_gf_l1_l2:
+            stage_rank = 200
+        elif touches_gf_l1_l2 and not touches_trip_l1_l2:
+            stage_rank = 100
+        else:
+            stage_rank = 100
+        explicit_seq = _parse_nonneg_int(wa.get("global_wave_seq") if wa.get("global_wave_seq") is not None else wa.get("wave_seq"))
+        wnum_val = _extract_wave_num(wid)
+        if explicit_seq is not None:
+            w_order_key = (0, explicit_seq, wnum_val if wnum_val is not None else idx_w, idx_w)
+        else:
+            w_order_key = (1, stage_rank, wnum_val if wnum_val is not None else idx_w, idx_w)
+
         wave_meta_for_captcha.append(
             {
                 "idx": idx_w,
                 "wid": wid,
-                "wnum": _extract_wave_num(wid),
+                "wnum": wnum_val,
+                "order_key": w_order_key,
+                "source_u": source_u,
+                "phase_u": phase_u,
                 "planned": w_planned,
                 "checked": w_checked,
                 "blocked": w_blocked,
                 "captcha_keys": w_captcha_keys,
+                "captcha_sources": w_captcha_sources,
+                "exhausted_keys": w_exhausted_keys,
+                "transient_timeout_keys": w_transient_timeout_keys,
             }
         )
 
-        # Short-wave capacity hygiene checks (P2-1: count distinct logical GF batches)
+        # Short-wave capacity hygiene checks (P2-1: count distinct logical GF batches) & cumulative Trip.com budget tracking
         if len(logical_gf_batch_ids) > 3:
             _add_unique(hygiene_warnings, f"WAVE_CAPACITY_EXCEEDED({wid}:gf_batches={len(logical_gf_batch_ids)}>3)")
+        wave_trip_hub_set: set[str] = set()
         if trip_hubs_raw:
-            trip_hub_n = len({_norm_hub_code(h) for h in trip_hubs_raw if _norm_hub_code(h)})
+            wave_trip_hub_set.update(_norm_hub_code(h) for h in trip_hubs_raw if _norm_hub_code(h))
         elif touches_trip_l1_l2:
-            trip_hub_set: set[str] = set()
-            for _, u_disp in w_checked:
+            for _, u_disp, _, _ in w_checked:
                 u_clean = re.sub(r"(?:(?<=[^A-Za-z])|^)(?:round|multi|one[_-]?way)[_-]?trip(?=$|[^A-Za-z])", " ", u_disp, flags=re.IGNORECASE)
                 m_th = re.search(r"(?:^|[:/_.\-\s])trip(?:\.com)?[:/_-]([A-Za-z]{3})(?:$|[:/_.\-\s])", u_clean, flags=re.IGNORECASE)
                 if m_th:
-                    trip_hub_set.add(m_th.group(1).upper())
-            trip_hub_n = len(trip_hub_set)
-        else:
-            trip_hub_n = 0
+                    wave_trip_hub_set.add(m_th.group(1).upper())
+        trip_hub_n = len(wave_trip_hub_set)
         if trip_hub_n > 6:
             _add_unique(hygiene_warnings, f"WAVE_CAPACITY_EXCEEDED({wid}:trip_hubs={trip_hub_n}>6)")
+        if touches_trip_l1_l2 and not is_pure_l3:
+            cumulative_trip_hubs.update(wave_trip_hub_set)
+            # Count actual executed Trip views (checked + executed blocked retries)
+            exec_trip_views_w = sum(
+                1 for _, u_d, u_sh, _ in w_checked if (_mentions_trip_com(u_d) or _mentions_trip_com(u_sh) or _mentions_trip_com(phase_u) or _mentions_trip_com(source_u))
+            ) + sum(
+                1 for _, b_d, _, is_unex, b_sh, _ in w_blocked
+                if (not is_unex) and (_mentions_trip_com(b_d) or _mentions_trip_com(b_sh) or _mentions_trip_com(phase_u) or _mentions_trip_com(source_u))
+            )
+            explicit_tv = _parse_nonneg_int(wa.get("trip_views_executed"))
+            if explicit_tv is not None:
+                exec_trip_views_w = max(exec_trip_views_w, explicit_tv)
+            cumulative_trip_views += exec_trip_views_w
         if is_pure_l3:
             l3_explicit = _parse_nonneg_int(wa.get("l3_candidates_checked")) or 0
             l3_file_cnt = (
@@ -4044,7 +4673,7 @@ def _audit_browser_waves(
                 _add_unique(hygiene_warnings, f"L3_WAVE_CAPACITY_EXCEEDED({wid}:l3_items={l3_n}>2)")
 
     # P1-2: Multi-audit file-level seller checks (prevents wave_audits:[...] from bypassing Trip/GF/L3 checks)
-    for fn_m, ft in file_audit_tracker.items():
+    for (_, fn_m), ft in file_audit_tracker.items():
         if ft["audits_in_file"] <= 1:
             continue
         f_its = ft["file_its"]
@@ -4058,6 +4687,8 @@ def _audit_browser_waves(
         )
         if has_non_l3_trip and not ft["trip_reset_ok"]:
             _add_unique(blocking_gaps, f"TRIP_FILTER_RESET_UNCONFIRMED({fn_m})")
+        if has_non_l3_trip and not ft["trip_adult_ok"]:
+            _add_unique(blocking_gaps, f"TRIP_STANDARD_ADULT_UNCONFIRMED({fn_m})")
         has_non_l3_gf = any(
             "google" in str(t.get("seller") or "").lower()
             and str(t.get("verification_tier") or "").strip().upper() not in ("BOOKING_CHECKED", "CHECKOUT_SCREENSHOT")
@@ -4081,26 +4712,144 @@ def _audit_browser_waves(
         if ft["l3_audit_count"] > 0 and l3_file_total > 2 * ft["l3_audit_count"]:
             _add_unique(hygiene_warnings, f"L3_WAVE_CAPACITY_EXCEEDED({fn_m}:l3_items={l3_file_total}>{2 * ft['l3_audit_count']})")
 
-    # P0-4: Order-independent cross-wave CAPTCHA anti-bypass gate
-    for wm_src in wave_meta_for_captcha:
-        if not wm_src["captcha_keys"]:
+    # Cumulative Trip.com budget check across waves (hard caps: <=20 hubs, <=70 views)
+    if len(cumulative_trip_hubs) > 20:
+        _add_unique(blocking_gaps, f"TRIP_BUDGET_EXCEEDED(hubs={len(cumulative_trip_hubs)}>20)")
+    if cumulative_trip_views > 70:
+        _add_unique(blocking_gaps, f"TRIP_BUDGET_EXCEEDED(views={cumulative_trip_views}>70)")
+
+    # Cross-wave cumulative transient timeout tracking (in global execution order: 2 failures -> exhausted; 3rd attempt -> blocked!)
+    ordered_waves = sorted(wave_meta_for_captcha, key=lambda w: w["order_key"])
+    timeout_fail_counts: dict[str, int] = {}
+    auto_exhausted_by_wave: set[str] = set()
+    for wm_t in ordered_waves:
+        # Check any executed check/blocked attempt on keys already exhausted in earlier waves
+        for ck_e, disp_e, _, _ in wm_t["checked"]:
+            if ck_e in auto_exhausted_by_wave:
+                _add_unique(blocking_gaps, f"TIMEOUT_RETRY_LIMIT_EXCEEDED({wm_t['wid']}:{disp_e})")
+        for ck_b, disp_b, _, is_unex_b, _, _ in wm_t["blocked"]:
+            if (not is_unex_b) and ck_b in auto_exhausted_by_wave:
+                _add_unique(blocking_gaps, f"TIMEOUT_RETRY_LIMIT_EXCEEDED({wm_t['wid']}:{disp_b})")
+        # Advance cumulative transient timeout counter for this wave
+        for ck_tt, _ in wm_t.get("transient_timeout_keys") or []:
+            timeout_fail_counts[ck_tt] = timeout_fail_counts.get(ck_tt, 0) + 1
+            if timeout_fail_counts[ck_tt] >= 2:
+                auto_exhausted_by_wave.add(ck_tt)
+                wm_t["exhausted_keys"].add(ck_tt)
+        for ck_ex in wm_t["exhausted_keys"]:
+            auto_exhausted_by_wave.add(ck_ex)
+
+    # P0-4 + R2-P0-6 + R3 cross-stage ordering & no retroactive blocking & unexecuted disclosure exclusion:
+    for wm_src in ordered_waves:
+        if not wm_src["captcha_keys"] and not wm_src["captcha_sources"] and not wm_src["exhausted_keys"]:
             continue
-        for wm_dst in wave_meta_for_captcha:
-            if wm_dst["idx"] == wm_src["idx"]:
+        for wm_dst in ordered_waves:
+            if wm_dst["idx"] == wm_src["idx"] and wm_dst["wid"] == wm_src["wid"]:
                 continue
-            # Rule A (order-independent): ANY other wave checking a CAPTCHA-blocked unit is ALWAYS forbidden
-            for ck, disp in wm_dst["checked"]:
+            if wm_dst["order_key"] <= wm_src["order_key"]:
+                continue
+            # Build set of keys in wm_dst that ONLY appear as unexecuted disclosures (attempted=0 / SKIPPED_*)
+            dst_exec_checked_keys = {ck for ck, _, _, _ in wm_dst["checked"]}
+            dst_exec_blocked_keys = {ck for ck, _, _, is_unex, _, _ in wm_dst["blocked"] if not is_unex}
+            dst_unexec_only_keys = {
+                ck for ck, _, _, is_unex, _, _ in wm_dst["blocked"]
+                if is_unex and ck not in dst_exec_checked_keys and ck not in dst_exec_blocked_keys
+            }
+            dst_events: list[tuple[str, str, str, str]] = []
+            for ck, disp, sh, uh in wm_dst["planned"]:
+                if ck not in dst_unexec_only_keys:
+                    dst_events.append((ck, disp, sh, uh))
+            for ck, disp, sh, uh in wm_dst["checked"]:
+                dst_events.append((ck, disp, sh, uh))
+            for ck, disp, _, is_unex, sh, uh in wm_dst["blocked"]:
+                if not is_unex:
+                    dst_events.append((ck, disp, sh, uh))
+            for ck, disp, sh, uh in dst_events:
                 if ck in wm_src["captcha_keys"]:
                     _add_unique(blocking_gaps, f"CAPTCHA_RETRY_FORBIDDEN({wm_dst['wid']}:{disp})")
-            # Rule B: A later-ordered wave planning/re-hitting a CAPTCHA-blocked unit is forbidden (tie-break equal wnum by idx)
-            is_later = (
-                (wm_src["wnum"] is not None and wm_dst["wnum"] is not None and (wm_dst["wnum"], wm_dst["idx"]) > (wm_src["wnum"], wm_src["idx"]))
-                or ((wm_src["wnum"] is None or wm_dst["wnum"] is None) and wm_dst["idx"] > wm_src["idx"])
-            )
-            if is_later:
-                for ck, disp in [*wm_dst["planned"], *((b[0], b[1]) for b in wm_dst["blocked"])]:
-                    if ck in wm_src["captcha_keys"]:
-                        _add_unique(blocking_gaps, f"CAPTCHA_RETRY_FORBIDDEN({wm_dst['wid']}:{disp})")
+                elif wm_src["captcha_sources"]:
+                    dst_src = _captcha_source_scope(disp, sh or wm_dst["source_u"], wm_dst["phase_u"], extra_url=uh)
+                    if dst_src and dst_src in wm_src["captcha_sources"]:
+                        _add_unique(blocking_gaps, f"CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES({wm_dst['wid']}:{dst_src}:{disp})")
+                if ck in wm_src["exhausted_keys"]:
+                    _add_unique(blocking_gaps, f"TIMEOUT_RETRY_LIMIT_EXCEEDED({wm_dst['wid']}:{disp})")
+
+    # Base GF planned batch reconciliation: track uncovered planned batches into disclosed_gaps & uncovered_planned_gf_batches
+    # Strictly reconcile against GF units & card counts ONLY (never let Trip.com or a different fixed-anchor group like PVG..WNZ falsely cover YIW!)
+    gf_was_captcha_halted = any("GF" in (wm.get("captcha_sources") or set()) for wm in ordered_waves)
+    planned_gf_batch_recs: list[tuple[str, set[str], set[str]]] = []
+    seen_planned_bno: set[str] = set()
+    for bb in _all_planned_gf_batches:
+        if isinstance(bb, dict) and bb.get("batch_no") is not None and not isinstance(bb.get("batch_no"), bool):
+            bn_s = str(bb.get("batch_no")).strip()
+            if bn_s and bn_s not in seen_planned_bno:
+                seen_planned_bno.add(bn_s)
+                bb_o = {_norm_hub_code(x) for x in (bb.get("origins") or []) if _norm_hub_code(x)}
+                bb_d = {_norm_hub_code(x) for x in (bb.get("destinations") or []) if _norm_hub_code(x)}
+                planned_gf_batch_recs.append((bn_s, bb_o, bb_d))
+    uncovered_planned_gf_batches: list[str] = []
+    if planned_gf_batch_recs and (any_gf_wave_audited or (require_wave_audit and extra_wave_records)):
+        gf_only_units: list[str] = []
+        for wm_gf in ordered_waves:
+            for _, u_d, u_sh, _ in [*wm_gf["planned"], *wm_gf["checked"]]:
+                if _mentions_google_flights(u_d) or _mentions_google_flights(u_sh) or _mentions_google_flights(wm_gf["source_u"]) or _mentions_google_flights(wm_gf["phase_u"]):
+                    gf_only_units.append(u_d)
+            for _, b_d, _, _, b_sh, _ in wm_gf["blocked"]:
+                if _mentions_google_flights(b_d) or _mentions_google_flights(b_sh) or _mentions_google_flights(wm_gf["source_u"]) or _mentions_google_flights(wm_gf["phase_u"]):
+                    gf_only_units.append(b_d)
+        gf_only_text = " ".join(gf_only_units).lower()
+        distinct_orig_groups = {frozenset(o_s) for _, o_s, _ in planned_gf_batch_recs if o_s}
+        single_orig_group = next(iter(distinct_orig_groups)) if len(distinct_orig_groups) == 1 else set()
+        distinct_dest_groups = {frozenset(d_s) for _, _, d_s in planned_gf_batch_recs if d_s}
+        single_dest_group = next(iter(distinct_dest_groups)) if len(distinct_dest_groups) == 1 else set()
+        covered_gf_od_pairs: set[tuple[str, str]] = set()
+        for u_v in gf_only_units:
+            u_str = str(u_v or "").strip()
+            if not u_str:
+                continue
+            m_arrow = re.split(r"<->|->|→|⇄|(?<=[A-Z]{3})-(?=[A-Z]{3})", u_str)
+            if len(m_arrow) >= 2:
+                u_o_toks = _extract_iata_tokens(m_arrow[0])
+                u_d_toks = _extract_iata_tokens(m_arrow[1])
+                for o_t in u_o_toks:
+                    for d_t in u_d_toks:
+                        if o_t != d_t:
+                            covered_gf_od_pairs.add((o_t, d_t))
+                            if "<->" in u_str or "⇄" in u_str:
+                                covered_gf_od_pairs.add((d_t, o_t))
+                continue
+            seg_parts = [p for p in re.split(r"[:|/]", u_str) if p.strip()]
+            ap_groups = [_extract_iata_tokens(p) for p in seg_parts]
+            ap_groups = [g for g in ap_groups if g]
+            if len(ap_groups) >= 2:
+                for o_t in ap_groups[0]:
+                    for d_t in ap_groups[1]:
+                        if o_t != d_t:
+                            covered_gf_od_pairs.add((o_t, d_t))
+            elif len(ap_groups) == 1:
+                # Single-airport follow-up unit (e.g. "gf:MAD:2027-02-05") ONLY covers pairs when the fixed anchor side has 1 unambiguous group!
+                if single_orig_group and not (ap_groups[0] <= single_orig_group):
+                    for o_t in single_orig_group:
+                        for d_t in ap_groups[0]:
+                            if o_t != d_t:
+                                covered_gf_od_pairs.add((o_t, d_t))
+                elif single_dest_group and not (ap_groups[0] <= single_dest_group):
+                    for o_t in ap_groups[0]:
+                        for d_t in single_dest_group:
+                            if o_t != d_t:
+                                covered_gf_od_pairs.add((o_t, d_t))
+        for bn_req, bb_o, bb_d in planned_gf_batch_recs:
+            if bn_req in all_checked_gf_batch_nums:
+                continue
+            if re.search(rf"(?:^|[:/_.\-\s])(?:b|batch[_-]?){re.escape(bn_req)}(?:$|[:/_.\-\s])", gf_only_text):
+                continue
+            req_pairs = {(o, d) for o in bb_o for d in bb_d if o != d}
+            if req_pairs and req_pairs.issubset(covered_gf_od_pairs):
+                continue
+            uncovered_planned_gf_batches.append(f"b{bn_req}")
+            rsn_u_gf = "SKIPPED_SOURCE_BLOCKED" if gf_was_captcha_halted else "GF_PLANNED_BATCH_UNCOVERED"
+            _add_unique(disclosed_gaps, f"gf:b{bn_req}:{rsn_u_gf}")
+            _record_disclosed_gap_rec(f"gf:b{bn_req}", rsn_u_gf, source_hint="GF", attempted=0)
 
     # Cross-wave gap aggregation
     for ck, u_disp in planned_units.items():
@@ -4108,29 +4857,66 @@ def _audit_browser_waves(
             _add_unique(blocking_gaps, f"UNCHECKED_PLANNED_UNIT({u_disp})")
 
     for ck, (u_disp, rsn) in blocked_units.items():
-        if ck in checked_units:
+        if ck in checked_units and not _is_timeout_exhausted(rsn) and not _is_captcha_or_waf(rsn):
             continue
         _add_unique(disclosed_gaps, f"{u_disp}:{rsn}")
-        if not _is_terminal_block(rsn):
+        _record_disclosed_gap_rec(u_disp, rsn, attempted=0 if blocked_unit_unexec.get(ck) else 1)
+        if not _is_terminal_block(rsn) and ck not in checked_units:
             _add_unique(blocking_gaps, f"UNRESOLVED_FAILED_UNIT({u_disp}:{rsn})")
 
     resolved_starved_list: list[str] = []
     unresolved_starved_list: list[str] = []
     for sc in starved_scopes:
         lbl = _fmt_starved_scope(*sc)
+        s_hub, s_dt, s_dir = sc
+        def _blocked_dir_matches(b_disp_s: str, target_dir: str) -> bool:
+            if not target_dir:
+                return True
+            bu = str(b_disp_s or "").upper()
+            has_in = bool(re.search(r"(?:^|[:/_\-\s])(INBOUND|RETURN|RET)(?:$|[:/_\-\s])", bu))
+            has_out = bool(re.search(r"(?:^|[:/_\-\s])(OUTBOUND|DEPART|DEP)(?:$|[:/_\-\s])", bu))
+            if target_dir == "OUTBOUND" and has_in and not has_out:
+                return False
+            if target_dir == "INBOUND" and has_out and not has_in:
+                return False
+            return True
         if sc in resolved_starved_scopes:
             resolved_starved_list.append(lbl)
+        elif any(
+            _is_terminal_block(b_rsn)
+            and _mentions_google_flights(b_disp)
+            and (s_hub in _unit_linked_hubs(b_disp))
+            and (not s_dt or s_dt in b_disp)
+            and _blocked_dir_matches(b_disp, s_dir)
+            for b_disp, b_rsn in blocked_units.values()
+        ):
+            _add_unique(disclosed_gaps, f"GF_STARVED_FOLLOWUP_BLOCKED({lbl})")
+            _record_disclosed_gap_rec(f"gf:{lbl}", "GF_STARVED_FOLLOWUP_BLOCKED", source_hint="GF", attempted=0)
         else:
             unresolved_starved_list.append(lbl)
             _add_unique(blocking_gaps, f"UNRESOLVED_GF_STARVED_HUB({lbl})")
 
-    # P0-5: Clear multi_day_window_complete=False ONLY if wave listed uninspected_dates_below_vbest AND every one was resolved
-    for wid_inc, uv_keys in incomplete_window_waves:
-        all_closed = bool(uv_keys) and all(
+    # P0-5 + R4/A2 (tightened per R3): Clear multi_day_window_complete=False ONLY when:
+    # (a) 100%-terminally-blocked empty wave (0 checked units AND every planned unit terminally blocked), OR
+    # (b) wave listed uninspected_dates_below_vbest AND every listed date was checked (resolved) OR (every listed date terminally blocked AND every checked unit in that wave was backed by completed hub_windows_checked).
+    for wid_inc, uv_keys, w_pl_keys, w_chk_keys, w_hw_keys in incomplete_window_waves:
+        all_uv_closed = bool(uv_keys) and all(
             (uk in checked_units) or (uk in blocked_units and _is_terminal_block(blocked_units[uk][1]))
             for uk in uv_keys
         )
-        if not all_closed:
+        any_uv_checked = any(uk in checked_units for uk in uv_keys)
+        all_hw_complete = bool(w_hw_keys) and all(split_hub_windows.get(hk) is True for hk in w_hw_keys)
+        mixed_uv_verified = all_uv_closed and (len(w_chk_keys) == 0 or any_uv_checked or all_hw_complete)
+        all_planned_terminally_blocked_empty = (
+            bool(w_pl_keys)
+            and len(w_chk_keys) == 0
+            and (not uv_keys or all_uv_closed)
+            and all(
+                (pk in blocked_units and _is_terminal_block(blocked_units[pk][1]))
+                for pk in w_pl_keys
+            )
+        )
+        if not (mixed_uv_verified or all_planned_terminally_blocked_empty):
             _add_unique(blocking_gaps, f"MULTI_DAY_WINDOW_INCOMPLETE({wid_inc})")
 
     for uv_ck, uv_disp in uninspected_vbest_items.items():
@@ -4140,7 +4926,18 @@ def _audit_browser_waves(
     for (hw_src, hw_hub, hw_dir), is_done in split_hub_windows.items():
         if not is_done:
             hw_lbl = f"{hw_src}:{hw_hub}/{hw_dir}" if hw_dir else f"{hw_src}:{hw_hub}"
-            _add_unique(blocking_gaps, f"SPLIT_HUB_WINDOW_INCOMPLETE({hw_lbl})")
+            has_unblocked_planned_for_hub = any(
+                (pk not in checked_units)
+                and not (pk in blocked_units and _is_terminal_block(blocked_units[pk][1]))
+                and (hw_hub in _unit_linked_hubs(p_disp))
+                and (hw_src == "BROWSER" or _norm_source_family(p_disp) == hw_src)
+                for pk, p_disp in planned_units.items()
+            )
+            if split_hub_terminally_blocked.get((hw_src, hw_hub, hw_dir)) and not has_unblocked_planned_for_hub:
+                _add_unique(disclosed_gaps, f"SPLIT_HUB_TERMINALLY_BLOCKED({hw_lbl})")
+                _record_disclosed_gap_rec(hw_lbl, "SPLIT_HUB_TERMINALLY_BLOCKED", source_hint=hw_src, attempted=0)
+            else:
+                _add_unique(blocking_gaps, f"SPLIT_HUB_WINDOW_INCOMPLETE({hw_lbl})")
 
     unresolved_leads: list[str] = []
     for lck, l_disp in open_dynamic_leads.items():
@@ -4148,14 +4945,28 @@ def _audit_browser_waves(
             unresolved_leads.append(l_disp)
             _add_unique(blocking_gaps, f"UNRESOLVED_DYNAMIC_LEAD({l_disp})")
 
-    # P1-4, P0-6 & R2-P1-2: L3 evidence honesty & fatal schema errors MUST block gate_status
+    # P1-4, P0-6 & R3 unified base+extra L3 evidence honesty & fatal schema errors MUST block gate_status
     for me_item in (missing_evidence or []):
         _add_unique(blocking_gaps, f"L3_EVIDENCE_FILE_MISSING_OR_EMPTY({me_item})")
     for fe_item in (fatal_schema_errors or []):
-        if "BOOKING_CHECKED_MISSING_EVIDENCE_PATH" not in fe_item:
+        if "BOOKING_CHECKED_MISSING_EVIDENCE_PATH" in fe_item:
+            _add_unique(blocking_gaps, f"L3_MISSING_EVIDENCE_PATH({fe_item.split(':', 1)[0]})")
+        else:
             _add_unique(blocking_gaps, f"FATAL_SCHEMA_ERROR({fe_item})")
+    for raw_it_b in base_its_for_ev:
+        if not isinstance(raw_it_b, dict):
+            continue
+        it_lbl_b = str(raw_it_b.get("itinerary_id") or "base").strip() or "base"
+        for tk_it_b in (raw_it_b.get("tickets") or []):
+            if not isinstance(tk_it_b, dict):
+                continue
+            vt_u_b = str(tk_it_b.get("verification_tier") or "").strip().upper()
+            if vt_u_b in ("BOOKING_CHECKED", "CHECKOUT_SCREENSHOT"):
+                if not any(str(tk_it_b.get(ek) or "").strip() for ek in ("evidence_path", "evidence", "screenshot_path")):
+                    _add_unique(blocking_gaps, f"L3_MISSING_EVIDENCE_PATH({it_lbl_b})")
     for fname_it, ex_d_it in extra_wave_records:
-        for raw_it in (ex_d_it.get("itineraries") or []):
+        src_its_ev = norm_map[fname_it] if fname_it in norm_map else (ex_d_it.get("itineraries") or [])
+        for raw_it in src_its_ev:
             if not isinstance(raw_it, dict):
                 continue
             it_lbl = str(raw_it.get("itinerary_id") or fname_it).strip() or fname_it
@@ -4175,11 +4986,15 @@ def _audit_browser_waves(
     else:
         gate_status = "PASS"
 
+    all_wave_captcha_sources = sorted({sc for wm in ordered_waves for sc in (wm.get("captcha_sources") or set())})
     return {
         "gate_status": gate_status,
         "waves_audited": len(collected_waves),
+        "cdp_files_audited": len(collected_cdp_audits),
         "planned_units_count": len(planned_units),
         "checked_units_count": len(checked_units),
+        "cumulative_trip_hubs_count": len(cumulative_trip_hubs),
+        "cumulative_trip_views_count": cumulative_trip_views,
         "blocking_gaps_count": len(blocking_gaps),
         "blocking_gaps": blocking_gaps,
         "disclosed_gaps_count": len(disclosed_gaps),
@@ -4189,6 +5004,9 @@ def _audit_browser_waves(
         "unresolved_starved_hubs": unresolved_starved_list,
         "resolved_starved_hubs": resolved_starved_list,
         "unresolved_dynamic_leads": unresolved_leads,
+        "uncovered_planned_gf_batches": uncovered_planned_gf_batches,
+        "wave_captcha_sources": all_wave_captcha_sources,
+        "disclosed_gap_records": disclosed_gap_records,
     }
 
 
@@ -4219,7 +5037,7 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
     upstream_drift_alerts = list(base_data.get("upstream_drift_alerts") or [])
     calendar_points = list(base_data.get("calendar_points") or [])
     search_mode = base_data.get("search_mode") or "hybrid"
-    extra_files = list(getattr(args, "extra", None) or [])
+    extra_files = _expand_extra_paths(getattr(args, "extra", None))
     keep_base_ts = bool(getattr(args, "keep_base_timestamp", False))
     now_merge_dt = datetime.now(timezone.utc)
     now_merge_utc = now_merge_dt.isoformat(timespec="seconds")
@@ -4285,6 +5103,88 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         m = re.match(r"^([A-Z0-9]{2}?)(?=\d)", s)
         return m.group(1) if m else s[:2]
 
+    def _normalize_seg_aliases(raw_seg: dict[str, Any]) -> dict[str, Any]:
+        seg: dict[str, Any] = {k: v for k, v in raw_seg.items() if k not in _FLAT_ALIAS_KEYS_TO_DROP}
+        fno = str(
+            raw_seg.get("operating_flight_no")
+            or raw_seg.get("flight_no")
+            or raw_seg.get("flight")
+            or raw_seg.get("flight_number")
+            or ""
+        ).strip()
+        if fno:
+            seg["operating_flight_no"] = fno
+        dep_c = str(
+            raw_seg.get("dep_iata")
+            or raw_seg.get("origin")
+            or raw_seg.get("from")
+            or raw_seg.get("dep_airport")
+            or raw_seg.get("departure_airport")
+            or ""
+        ).strip().upper()
+        if dep_c:
+            seg["dep_iata"] = dep_c
+        arr_c = str(
+            raw_seg.get("arr_iata")
+            or raw_seg.get("dest")
+            or raw_seg.get("destination")
+            or raw_seg.get("to")
+            or raw_seg.get("arr_airport")
+            or raw_seg.get("arrival_airport")
+            or ""
+        ).strip().upper()
+        if arr_c:
+            seg["arr_iata"] = arr_c
+        dep_ts = _norm_local_ts(
+            raw_seg.get("dep_local")
+            or raw_seg.get("dep")
+            or raw_seg.get("departure")
+            or raw_seg.get("dep_time")
+            or raw_seg.get("departure_time")
+        )
+        if dep_ts:
+            seg["dep_local"] = dep_ts
+        arr_ts = _norm_local_ts(
+            raw_seg.get("arr_local")
+            or raw_seg.get("arr")
+            or raw_seg.get("arrival")
+            or raw_seg.get("arr_time")
+            or raw_seg.get("arrival_time")
+        )
+        if arr_ts:
+            seg["arr_local"] = arr_ts
+        raw_car = str(raw_seg.get("airline") or raw_seg.get("carrier") or "").strip()
+        car_v = raw_car.upper() if (raw_car and len(raw_car) <= 3) else raw_car
+        if not car_v and fno:
+            car_v = _carrier_pref_m(fno)
+        if car_v:
+            seg["airline"] = car_v
+        return seg
+
+    _flat_q_meta = base_data.get("query") if isinstance(base_data.get("query"), dict) else {}
+    _flat_ret_start = str(_flat_q_meta.get("return_date") or "")[:10]
+    _flat_ret_end = str(_flat_q_meta.get("return_date_end") or "")[:10] or None
+    _flat_ret_dates: set[str] = set()
+    if len(_flat_ret_start) == 10:
+        try:
+            from search_engine import _resolve_date_window as _se_resolve_date_window
+            _flat_ret_dates = set((_se_resolve_date_window(_flat_ret_start, _flat_ret_end, per_day=True) or {}).get("allowed_dates") or [_flat_ret_start])
+        except Exception:
+            _flat_ret_dates = {_flat_ret_start}
+    _flat_hub_hints: set[str] = set()
+    for _fk in ("origins", "destinations", "origin", "destination"):
+        _fv = _flat_q_meta.get(_fk)
+        if isinstance(_fv, list):
+            for _x in _fv:
+                _c = normalize_airport_alias(str(_x or "").strip().upper())
+                if _c:
+                    _flat_hub_hints.add(_c)
+        elif isinstance(_fv, str) and _fv.strip():
+            for _x in re.split(r"[,/\s]+", _fv):
+                _c = normalize_airport_alias(_x.strip().upper())
+                if _c:
+                    _flat_hub_hints.add(_c)
+
     def _normalize_flat_legs(item: dict[str, Any]) -> None:
         nonlocal flat_legs_normalized
         lgs = item.get("legs")
@@ -4296,67 +5196,62 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             return
         out_segs: list[dict[str, Any]] = []
         in_segs: list[dict[str, Any]] = []
+        has_explicit_dir = False
         for raw_seg in lgs:
-            seg: dict[str, Any] = {k: v for k, v in raw_seg.items() if k not in _FLAT_ALIAS_KEYS_TO_DROP}
-            fno = str(
-                raw_seg.get("operating_flight_no")
-                or raw_seg.get("flight_no")
-                or raw_seg.get("flight")
-                or raw_seg.get("flight_number")
-                or ""
-            ).strip()
-            if fno:
-                seg["operating_flight_no"] = fno
-            dep_c = str(
-                raw_seg.get("dep_iata")
-                or raw_seg.get("origin")
-                or raw_seg.get("from")
-                or raw_seg.get("dep_airport")
-                or raw_seg.get("departure_airport")
-                or ""
-            ).strip().upper()
-            if dep_c:
-                seg["dep_iata"] = dep_c
-            arr_c = str(
-                raw_seg.get("arr_iata")
-                or raw_seg.get("dest")
-                or raw_seg.get("destination")
-                or raw_seg.get("to")
-                or raw_seg.get("arr_airport")
-                or raw_seg.get("arrival_airport")
-                or ""
-            ).strip().upper()
-            if arr_c:
-                seg["arr_iata"] = arr_c
-            dep_ts = _norm_local_ts(
-                raw_seg.get("dep_local")
-                or raw_seg.get("dep")
-                or raw_seg.get("departure")
-                or raw_seg.get("dep_time")
-                or raw_seg.get("departure_time")
-            )
-            if dep_ts:
-                seg["dep_local"] = dep_ts
-            arr_ts = _norm_local_ts(
-                raw_seg.get("arr_local")
-                or raw_seg.get("arr")
-                or raw_seg.get("arrival")
-                or raw_seg.get("arr_time")
-                or raw_seg.get("arrival_time")
-            )
-            if arr_ts:
-                seg["arr_local"] = arr_ts
-            raw_car = str(raw_seg.get("airline") or raw_seg.get("carrier") or "").strip()
-            car_v = raw_car.upper() if (raw_car and len(raw_car) <= 3) else raw_car
-            if not car_v and fno:
-                car_v = _carrier_pref_m(fno)
-            if car_v:
-                seg["airline"] = car_v
+            seg = _normalize_seg_aliases(raw_seg)
             dir_tok = str(raw_seg.get("direction") or raw_seg.get("leg_id") or "").strip().lower()
+            if dir_tok:
+                has_explicit_dir = True
             if dir_tok in _RET_DIR_MARKERS:
                 in_segs.append(seg)
             else:
                 out_segs.append(seg)
+        # Directionless flat round-trip loop (e.g. PVG->DXB +1d ->OTP ->PVG): split at scored turnaround hub!
+        if (not in_segs) and (not has_explicit_dir) and len(out_segs) >= 2:
+            try:
+                from search_engine import _same_metro_or_iata_rt as _se_same_metro_rt
+            except Exception:
+                _se_same_metro_rt = lambda a, b: str(a or "").upper() == str(b or "").upper()
+            o0 = normalize_airport_alias(str(out_segs[0].get("dep_iata") or "").strip().upper())
+            a_end = normalize_airport_alias(str(out_segs[-1].get("arr_iata") or "").strip().upper())
+            if o0 and a_end and _se_same_metro_rt(o0, a_end):
+                _flat_open_jaw = bool(_flat_q_meta.get("open_jaw", True))
+                if len(out_segs) == 2:
+                    p0_a = normalize_airport_alias(str(out_segs[0].get("arr_iata") or "").strip().upper())
+                    p1_d = normalize_airport_alias(str(out_segs[1].get("dep_iata") or "").strip().upper())
+                    t1_d = str(out_segs[1].get("dep_local") or "").strip()[:10]
+                    t0_d = str(out_segs[0].get("dep_local") or "").strip()[:10]
+                    hub_ok = bool(p0_a and p1_d and (_se_same_metro_rt(p0_a, p1_d) or (_flat_open_jaw and (not _flat_hub_hints or p1_d in _flat_hub_hints))))
+                    date_ok = (not (len(t0_d) == 10 and len(t1_d) == 10 and t1_d < t0_d)) and (not _flat_ret_dates or not len(t1_d) == 10 or t1_d in _flat_ret_dates)
+                    if hub_ok and date_ok:
+                        in_segs = [out_segs[1]]
+                        out_segs = [out_segs[0]]
+                else:
+                    cand_splits: list[tuple[int, int, int, int]] = []
+                    for idx_sp in range(1, len(out_segs)):
+                        prev_a = normalize_airport_alias(str(out_segs[idx_sp - 1].get("arr_iata") or "").strip().upper())
+                        cur_d = normalize_airport_alias(str(out_segs[idx_sp].get("dep_iata") or "").strip().upper())
+                        if not (prev_a and cur_d and _se_same_metro_rt(prev_a, cur_d) and not _se_same_metro_rt(prev_a, o0)):
+                            continue
+                        t_prev_d = str(out_segs[idx_sp - 1].get("arr_local") or "").strip()[:10]
+                        t_cur_d = str(out_segs[idx_sp].get("dep_local") or "").strip()[:10]
+                        if _flat_ret_dates and len(t_cur_d) == 10 and t_cur_d not in _flat_ret_dates:
+                            continue
+                        ret_match = 1 if (_flat_ret_dates and len(t_cur_d) == 10 and t_cur_d in _flat_ret_dates) else 0
+                        hub_match = 1 if (prev_a in _flat_hub_hints) else 0
+                        gap_days = 0
+                        if len(t_prev_d) == 10 and len(t_cur_d) == 10:
+                            try:
+                                gap_days = (date.fromisoformat(t_cur_d) - date.fromisoformat(t_prev_d)).days
+                            except Exception:
+                                gap_days = 0
+                        if ret_match or gap_days > 0:
+                            cand_splits.append((ret_match, hub_match, gap_days, idx_sp))
+                    if cand_splits:
+                        cand_splits.sort(reverse=True)
+                        best_sp = cand_splits[0][3]
+                        in_segs = list(out_segs[best_sp:])
+                        out_segs = list(out_segs[:best_sp])
         new_legs: list[dict[str, Any]] = []
         if out_segs:
             new_legs.append({"leg_id": "out", "segments": out_segs})
@@ -4404,37 +5299,270 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 return cand
         return None
 
-    # Build strict alignment indices from base itineraries (only populated when --align-schedule-from-base is set)
-    base_by_fnos_date: dict[tuple[tuple[str, ...], str], dict[str, list[dict[str, Any]]]] = {}
-    base_by_route_date_car: dict[tuple[str, str, str, str], dict[str, list[dict[str, Any]]]] = {}
+    # Build cross-wave real-schedule catalog (per-leg, evidence-verified weakest-ticket authority, distinct physical flight grouping)
+    from datetime import date as _date_cls, timedelta as _td_cls
+    from ranking_engine import assign_segments_to_tickets
 
-    def _index_base_item(item: dict[str, Any]) -> None:
+    catalog_by_fnos_date_route: dict[tuple[tuple[str, ...], str, str, str], dict[str, tuple[int, list[dict[str, Any]]]]] = {}
+    base_by_fnos_date: dict[tuple[tuple[str, ...], str], dict[str, tuple[int, list[dict[str, Any]]]]] = {}
+    base_by_route_date_car: dict[tuple[str, str, str, str], dict[str, tuple[int, list[dict[str, Any]]]]] = {}
+    verified_ev_ticket_ids: set[int] = set()
+
+    def _parse_wall_seconds(ts: str) -> int | None:
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?", str(ts or "").strip())
+        if not m:
+            return None
+        try:
+            d_obj = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6) or 0))
+            return int((d_obj - datetime(1970, 1, 1)).total_seconds())
+        except Exception:
+            return None
+
+    def _adjacent_iso_dates(iso_d: str) -> list[str]:
+        if len(iso_d) != 10:
+            return [iso_d] if iso_d else []
+        try:
+            d0 = _date_cls.fromisoformat(iso_d)
+            return [d0.isoformat(), (d0 - _td_cls(days=1)).isoformat(), (d0 + _td_cls(days=1)).isoformat()]
+        except Exception:
+            return [iso_d]
+
+    def _seg_chain_key(segs_l: list[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
+        return tuple(
+            (normalize_airport_alias(s.get("dep_iata")) or "", normalize_airport_alias(s.get("arr_iata")) or "")
+            for s in segs_l
+        )
+
+    def _resolve_item_evidence_pass1(item: dict[str, Any], *, is_extra: bool) -> None:
+        iid = _item_diag_label(item)
+        for tk in item.get("tickets") or []:
+            if not isinstance(tk, dict):
+                continue
+            ev_p_raw = str(tk.get("evidence_path") or "").strip()
+            if ev_p_raw:
+                ev_p = Path(ev_p_raw)
+                ev_was_relative = not ev_p.is_absolute()
+                if ev_was_relative and ev_dir is not None:
+                    ev_p = (ev_dir / ev_p).resolve()
+                resolved_ev = _resolve_evidence_file(ev_p)
+                if resolved_ev is not None:
+                    tk["evidence_path"] = str(resolved_ev)
+                    verified_ev_ticket_ids.add(id(tk))
+                else:
+                    if ev_was_relative and ev_dir is not None:
+                        tk["evidence_path"] = str(ev_p)
+                    missing_evidence.append(f"{iid}:{ev_p}")
+            elif str(tk.get("verification_tier") or "").strip().upper() in ("BOOKING_CHECKED", "CHECKOUT_SCREENSHOT"):
+                schema_warnings.append(f"{iid}:BOOKING_CHECKED_MISSING_EVIDENCE_PATH")
+
+    _VALID_SCHEDULE_TIERS = {
+        "BOOKING_CHECKED", "CHECKOUT_SCREENSHOT", "VERIFIED", "REFRESHED",
+        "DISCOVERED", "API_LIVE", "LIVE_VERIFIED",
+    }
+
+    def _ticket_authority_rank(tk: dict[str, Any]) -> int:
+        vt = str(tk.get("verification_tier") or "").strip().upper()
+        if vt not in _VALID_SCHEDULE_TIERS:
+            return 0
+        st = str(tk.get("seller_type") or "").strip().upper()
+        slr = str(tk.get("seller") or "").strip().lower()
+        if vt in ("BOOKING_CHECKED", "CHECKOUT_SCREENSHOT") and id(tk) in verified_ev_ticket_ids:
+            return 3
+        if st in ("DIRECT_AIRLINE", "AIRLINE", "AIRLINE_DIRECT") or any(tok in slr for tok in ("trip.com", "kiwi", "ryanair", "wizz")):
+            return 2
+        return 1
+
+    def _segment_authority_ranks(item: dict[str, Any], leg_seg_indices: list[int], *, for_protection: bool = False) -> list[int]:
+        """Compute per-segment schedule authority. When `for_protection=True`, top-level `approximate_intermediate_times` NEVER strips rank-3 BOOKING_CHECKED protection from individually verified segments, AND explicit per-ticket `segment_indices` are always honored even if sibling tickets omit them!"""
+        is_approx_top = bool(item.get("approximate_intermediate_times") is True or item.get("synthetic_schedule") is True)
+        if is_approx_top and not for_protection:
+            return [0 for _ in leg_seg_indices]
+        tks = [t for t in (item.get("tickets") or []) if isinstance(t, dict)]
+        if not tks:
+            return [0 for _ in leg_seg_indices]
+        tk_ranks = [_ticket_authority_rank(t) for t in tks]
+        seg_to_ranks: dict[int, list[int]] = {}
+        # Always preserve explicit valid per-ticket segment_indices first (e.g. DIY3 Ticket 0 BOOKING_CHECKED segment_indices=[0] while Tickets 1-2 omit indices!)
+        total_segs_item = sum(len((lg.get("segments") or [])) for lg in (item.get("legs") or []) if isinstance(lg, dict))
+        for ti, tk in enumerate(tks):
+            raw_si = tk.get("segment_indices")
+            if isinstance(raw_si, list) and raw_si:
+                for si_val in raw_si:
+                    if isinstance(si_val, int) and not isinstance(si_val, bool) and 0 <= si_val < total_segs_item:
+                        seg_to_ranks.setdefault(si_val, []).append(tk_ranks[ti])
+        try:
+            seg_map, is_auth = assign_segments_to_tickets(item.get("legs") or [], tks, return_authoritative=True)
+            if is_auth:
+                for ti, s_idx_l in enumerate(seg_map):
+                    for si in s_idx_l:
+                        if si not in seg_to_ranks:
+                            seg_to_ranks.setdefault(si, []).append(tk_ranks[ti])
+        except Exception:
+            pass
+        fallback_r = (0 if is_approx_top else (min(tk_ranks) if tk_ranks else 0))
+        out_ranks: list[int] = []
+        for si in leg_seg_indices:
+            if si in seg_to_ranks:
+                sr = max(seg_to_ranks[si])
+                out_ranks.append(sr if (not is_approx_top or sr >= 3) else 0)
+            else:
+                out_ranks.append(fallback_r)
+        return out_ranks
+
+    def _schedule_authority_rank(item: dict[str, Any], *, leg_seg_indices: set[int] | None = None) -> int:
+        if item.get("approximate_intermediate_times") is True or item.get("synthetic_schedule") is True:
+            return 0
+        tks = [t for t in (item.get("tickets") or []) if isinstance(t, dict)]
+        if not tks:
+            return 0
+        if leg_seg_indices:
+            per_s = _segment_authority_ranks(item, sorted(leg_seg_indices), for_protection=False)
+            return min(per_s) if per_s else 0
+        ranks = [_ticket_authority_rank(tk) for tk in tks]
+        return min(ranks) if ranks else 0
+
+    def _pick_unique_physical_flight(
+        cands_raw: list[tuple[int, list[dict[str, Any]]]],
+        *,
+        min_rank: int = 1,
+        expected_dep: str = "",
+        expected_arr: str = "",
+        expected_chain: tuple[tuple[str, str], ...] | None = None,
+        expected_partial_chain: tuple[tuple[str, str], ...] | None = None,
+        expected_stops: int | None = None,
+        target_dep_sec: int | None = None,
+        target_arr_sec: int | None = None,
+        target_seg_times: list[tuple[int | None, int | None]] | None = None,
+        max_endpoint_drift_sec: int = 300,
+    ) -> tuple[list[dict[str, Any]] | None, int, int]:
+        """Group candidates into distinct physical flights first; returns (matched_segs, top_authority_rank, n_clusters_or_ties)."""
+        filtered: list[tuple[int, list[dict[str, Any]], tuple[str, ...], tuple[tuple[str, str], ...], list[tuple[int, int]], str]] = []
+        for r, segs in cands_raw:
+            if r < min_rank or not segs:
+                continue
+            if expected_stops is not None and (len(segs) - 1) != expected_stops:
+                continue
+            d_i = normalize_airport_alias(segs[0].get("dep_iata")) or ""
+            a_i = normalize_airport_alias(segs[-1].get("arr_iata")) or ""
+            if expected_dep and d_i != expected_dep:
+                continue
+            if expected_arr and a_i != expected_arr:
+                continue
+            chain = _seg_chain_key(segs)
+            if expected_chain is not None and chain != expected_chain:
+                continue
+            if expected_partial_chain is not None:
+                if len(chain) != len(expected_partial_chain):
+                    continue
+                if any((ed and gd != ed) or (ea and ga != ea) for (ed, ea), (gd, ga) in zip(expected_partial_chain, chain)):
+                    continue
+            seg_times: list[tuple[int, int]] = []
+            ts_ok = True
+            for s in segs:
+                ds = _parse_wall_seconds(str(s.get("dep_local") or ""))
+                as_ = _parse_wall_seconds(str(s.get("arr_local") or ""))
+                if ds is None or as_ is None:
+                    ts_ok = False
+                    break
+                seg_times.append((ds, as_))
+            if not ts_ok or not seg_times:
+                continue
+            d_sec, a_sec = seg_times[0][0], seg_times[-1][1]
+            if target_dep_sec is not None and abs(d_sec - target_dep_sec) > max_endpoint_drift_sec:
+                continue
+            if target_arr_sec is not None and abs(a_sec - target_arr_sec) > max_endpoint_drift_sec:
+                continue
+            if target_seg_times is not None and len(target_seg_times) == len(seg_times):
+                seg_mismatch = False
+                for (td_s, ta_s), (cd_s, ca_s) in zip(target_seg_times, seg_times):
+                    if td_s is not None and abs(cd_s - td_s) > max_endpoint_drift_sec:
+                        seg_mismatch = True
+                        break
+                    if ta_s is not None and abs(ca_s - ta_s) > max_endpoint_drift_sec:
+                        seg_mismatch = True
+                        break
+                if seg_mismatch:
+                    continue
+            fnos_k = tuple(_norm_fno_m(s.get("operating_flight_no") or s.get("flight_no")) for s in segs)
+            sig = "|".join(
+                f"{_norm_fno_m(s.get('operating_flight_no') or s.get('flight_no'))}:{normalize_airport_alias(s.get('dep_iata'))}->{normalize_airport_alias(s.get('arr_iata'))}:{str(s.get('dep_local') or '')[:19]}:{str(s.get('arr_local') or '')[:19]}"
+                for s in segs
+            )
+            filtered.append((r, segs, fnos_k, chain, seg_times, sig))
+        if not filtered:
+            return None, 0, 0
+        clusters: list[list[tuple[int, list[dict[str, Any]], tuple[str, ...], tuple[tuple[str, str], ...], list[tuple[int, int]], str]]] = []
+        for entry in filtered:
+            placed = False
+            for cl in clusters:
+                rep = cl[0]
+                if (
+                    entry[2] == rep[2]
+                    and entry[3] == rep[3]
+                    and len(entry[4]) == len(rep[4])
+                    and all(abs(e_d - r_d) <= 300 and abs(e_a - r_a) <= 300 for (e_d, e_a), (r_d, r_a) in zip(entry[4], rep[4]))
+                ):
+                    cl.append(entry)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([entry])
+        if len(clusters) != 1:
+            return None, 0, len(clusters)
+        cl0 = clusters[0]
+        top_r = max(e[0] for e in cl0)
+        by_sig: dict[str, list[dict[str, Any]]] = {}
+        for e in cl0:
+            if e[0] == top_r:
+                by_sig[e[5]] = e[1]
+        if len(by_sig) == 1:
+            return next(iter(by_sig.values())), top_r, 1
+        return None, top_r, len(by_sig)
+
+    def _index_schedule_item(item: dict[str, Any]) -> None:
         if not align_from_base:
             return
         lgs = item.get("legs") or []
-        if len(lgs) != 1:
-            return
-        segs = lgs[0].get("segments") or []
-        if not segs or not all(s.get("dep_local") and s.get("arr_local") for s in segs):
-            return
-        fnos = tuple(_norm_fno_m(s.get("operating_flight_no") or s.get("flight_no")) for s in segs)
-        dep_d = str(segs[0].get("dep_local") or "")[:10]
-        dep_i = normalize_airport_alias(segs[0].get("dep_iata"))
-        arr_i = normalize_airport_alias(segs[-1].get("arr_iata"))
-        sig = "|".join(
-            f"{_norm_fno_m(s.get('operating_flight_no') or s.get('flight_no'))}:{normalize_airport_alias(s.get('dep_iata'))}->{normalize_airport_alias(s.get('arr_iata'))}:{str(s.get('dep_local') or '')[:16]}:{str(s.get('arr_local') or '')[:16]}"
-            for s in segs
-        )
-        tmpl = json.loads(json.dumps(segs, ensure_ascii=False))
-        if all(fnos) and len(dep_d) == 10:
-            base_by_fnos_date.setdefault((fnos, dep_d), {})[sig] = tmpl
-            base_by_fnos_date.setdefault((fnos, ""), {})[sig] = tmpl
-        raw_al0 = str(segs[0].get("airline") or "").strip().upper()
-        pref0 = _carrier_pref_m(fnos[0] if fnos else "")
-        car_keys = {ck for ck in (raw_al0, pref0) if ck}
-        if dep_i and arr_i and len(dep_d) == 10 and car_keys and len(segs) == 1:
-            for ck in car_keys:
-                base_by_route_date_car.setdefault((dep_i, arr_i, dep_d, ck), {})[sig] = tmpl
+        seg_off = 0
+        for lg in lgs:
+            if not isinstance(lg, dict):
+                continue
+            segs = lg.get("segments") or []
+            n_s = len(segs)
+            leg_indices = set(range(seg_off, seg_off + n_s))
+            seg_off += n_s
+            if not segs or not all(s.get("dep_local") and s.get("arr_local") for s in segs):
+                continue
+            auth_r = _schedule_authority_rank(item, leg_seg_indices=leg_indices)
+            if auth_r <= 0:
+                continue
+            fnos = tuple(_norm_fno_m(s.get("operating_flight_no") or s.get("flight_no")) for s in segs)
+            dep_d = str(segs[0].get("dep_local") or "")[:10]
+            dep_i = normalize_airport_alias(segs[0].get("dep_iata"))
+            arr_i = normalize_airport_alias(segs[-1].get("arr_iata"))
+            sig = "|".join(
+                f"{_norm_fno_m(s.get('operating_flight_no') or s.get('flight_no'))}:{normalize_airport_alias(s.get('dep_iata'))}->{normalize_airport_alias(s.get('arr_iata'))}:{str(s.get('dep_local') or '')[:19]}:{str(s.get('arr_local') or '')[:19]}"
+                for s in segs
+            )
+            tmpl = json.loads(json.dumps(segs, ensure_ascii=False))
+
+            def _store(bucket: dict[Any, dict[str, tuple[int, list[dict[str, Any]]]]], key: Any) -> None:
+                slot = bucket.setdefault(key, {})
+                prev = slot.get(sig)
+                if prev is None or auth_r > prev[0]:
+                    slot[sig] = (auth_r, tmpl)
+
+            if all(fnos) and len(dep_d) == 10:
+                _store(base_by_fnos_date, (fnos, dep_d))
+                _store(base_by_fnos_date, (fnos, ""))
+                if dep_i and arr_i:
+                    _store(catalog_by_fnos_date_route, (fnos, dep_d, dep_i, arr_i))
+            raw_al0 = str(segs[0].get("airline") or "").strip().upper()
+            pref0 = _carrier_pref_m(fnos[0] if fnos else "")
+            car_keys = {ck for ck in (raw_al0, pref0) if ck}
+            if dep_i and arr_i and len(dep_d) == 10 and car_keys and len(segs) == 1:
+                for ck in car_keys:
+                    _store(base_by_route_date_car, (dep_i, arr_i, dep_d, ck))
 
     def _item_diag_label(item: dict[str, Any]) -> str:
         raw_iid = str(item.get("itinerary_id") or "").strip()
@@ -4458,63 +5586,385 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         slr = str(tk0.get("seller") or "").strip()
         return slr or "?"
 
+    def _apply_aligned_leg_segments(
+        item: dict[str, Any],
+        lg_idx: int | None,
+        matched_segs: list[dict[str, Any]],
+        *,
+        seg_auth_ranks: list[int] | None = None,
+        cand_auth: int = 0,
+        iid: str = "",
+    ) -> bool:
+        """Patch ONLY verified schedule fields onto target leg, respecting per-segment ticket authority & preserving transfer/recheck semantics."""
+        ps_u = str(item.get("purchase_structure") or "").strip().upper()
+        item_st = item.get("self_transfer")
+
+        def _clone_matched_respecting_semantics() -> list[dict[str, Any]]:
+            cloned = json.loads(json.dumps(matched_segs, ensure_ascii=False))
+            strip_st = (item_st is False) or (ps_u == "SINGLE" and item_st is not True)
+            for ms in cloned:
+                ms.pop("baggage_recheck_required", None)
+                if strip_st:
+                    ms.pop("self_transfer", None)
+                    ms.pop("self_transfer_after", None)
+                elif not ps_u.startswith("DIY") and item_st is not True:
+                    ms.pop("self_transfer", None)
+                    ms.pop("self_transfer_after", None)
+            if item_st is True and len(cloned) >= 2 and not any(ms.get("self_transfer") or ms.get("self_transfer_after") for ms in cloned):
+                if len(cloned) == 2:
+                    cloned[1]["self_transfer"] = True
+                else:
+                    for ms in cloned[1:]:
+                        ms["self_transfer"] = True
+            if item.get("baggage_recheck_required") is True and len(cloned) >= 2:
+                for ms in cloned[:-1]:
+                    ms["baggage_recheck_required"] = True
+            return cloned
+
+        if lg_idx is not None:
+            lgs_e = item.get("legs") or []
+            if 0 <= lg_idx < len(lgs_e) and isinstance(lgs_e[lg_idx], dict):
+                orig_segs = lgs_e[lg_idx].get("segments") or []
+                if len(orig_segs) == len(matched_segs):
+                    mutated = False
+                    for idx_s, (osg, nsg) in enumerate(zip(orig_segs, matched_segs)):
+                        own_r = seg_auth_ranks[idx_s] if (seg_auth_ranks and idx_s < len(seg_auth_ranks)) else 0
+                        is_protected_seg = bool(own_r >= 3 or (cand_auth > 0 and own_r >= cand_auth))
+                        for ts_k in ("dep_local", "arr_local"):
+                            cur_v = str(osg.get(ts_k) or "").strip()
+                            new_v = str(nsg.get(ts_k) or "").strip()
+                            if not new_v:
+                                continue
+                            if cur_v and is_protected_seg:
+                                if cur_v[:19] != new_v[:19]:
+                                    alignment_warnings.append(f"{iid or _item_diag_label(item)}:leg{lg_idx}:seg{idx_s}:ALIGNMENT_CONFLICT_PROTECTED_SEGMENT")
+                            elif cur_v[:19] != new_v[:19]:
+                                osg[ts_k] = new_v
+                                mutated = True
+                        for k_fill in ("dep_iata", "arr_iata", "dep_tz", "arr_tz", "airline", "operating_flight_no", "duration_min"):
+                            if not osg.get(k_fill) and nsg.get(k_fill) is not None:
+                                osg[k_fill] = nsg[k_fill]
+                    return mutated
+                lgs_e[lg_idx]["segments"] = _clone_matched_respecting_semantics()
+                return True
+        item["legs"] = [{"leg_id": "out", "segments": _clone_matched_respecting_semantics()}]
+        return True
+
     def _try_align_extra(item: dict[str, Any]) -> None:
         nonlocal aligned_count
         if not align_from_base:
             return
         iid = _item_diag_label(item)
         lgs = item.get("legs") or []
-        has_full_segs = bool(lgs) and all(
-            bool(lg.get("segments")) and all(s.get("dep_local") and s.get("arr_local") for s in (lg.get("segments") or []))
-            for lg in lgs
-        )
-        if has_full_segs:
+
+        # Case 1: Empty legs (top-level `flights` shorthand without `legs[]`)
+        # Date-only shorthand has NO time-of-day: strictly match exact `dep_d` (NEVER shift across +/-1d!).
+        if not lgs:
+            raw_flts = item.get("flights")
+            if isinstance(raw_flts, str):
+                raw_flts = [x.strip() for x in re.split(r"[+,/\s]+", raw_flts) if x.strip()]
+            fnos = tuple(_norm_fno_m(f) for f in (raw_flts or []) if _norm_fno_m(f))
+            dep_d = str(item.get("dep_date") or "")[:10]
+            arr_d_hint = str(item.get("arrival_date") or item.get("arr_date") or "")[:10]
+            dep_i = normalize_airport_alias(item.get("dep_iata")) or ""
+            arr_i = normalize_airport_alias(item.get("arr_iata")) or ""
+            car = str(item.get("airline") or item.get("carrier") or "").strip().upper()
+            raw_stops = item.get("stops")
+            exp_stops: int | None = None
+            if raw_stops not in (None, "") and not isinstance(raw_stops, bool):
+                try:
+                    exp_stops = int(str(raw_stops).strip())
+                except Exception:
+                    exp_stops = None
+            is_nonstop_hint = (exp_stops in (None, 0))
+
+            def _shorthand_ts_iso(raw_t: Any, base_d: str) -> str:
+                ts_s = str(raw_t or "").strip()
+                if not ts_s:
+                    return ""
+                norm_s = _norm_local_ts(ts_s)
+                if re.match(r"^\d{4}-\d{2}-\d{2}T", norm_s):
+                    return norm_s
+                m_hm = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", ts_s)
+                if m_hm and len(base_d) == 10:
+                    return f"{base_d}T{int(m_hm.group(1)):02d}:{m_hm.group(2)}:{m_hm.group(3) or '00'}"
+                return ""
+
+            sh_dep_iso = _shorthand_ts_iso(item.get("dep_local") or item.get("dep_time") or item.get("departure_time"), dep_d)
+            sh_arr_iso = _shorthand_ts_iso(item.get("arr_local") or item.get("arr_time") or item.get("arrival_time"), arr_d_hint or dep_d)
+            sh_dep_sec = _parse_wall_seconds(sh_dep_iso) if sh_dep_iso else None
+            sh_arr_sec = _parse_wall_seconds(sh_arr_iso) if sh_arr_iso else None
+            raw_cands: list[tuple[int, list[dict[str, Any]]]] = []
+            if fnos:
+                if dep_d:
+                    raw_cands.extend((base_by_fnos_date.get((fnos, dep_d)) or {}).values())
+                else:
+                    raw_cands.extend((base_by_fnos_date.get((fnos, "")) or {}).values())
+            elif dep_i and arr_i and len(dep_d) == 10 and car and is_nonstop_hint:
+                raw_cands.extend((base_by_route_date_car.get((dep_i, arr_i, dep_d, car)) or {}).values())
+            matched_segs, cand_auth, n_cands = _pick_unique_physical_flight(
+                raw_cands,
+                min_rank=1,
+                expected_dep=dep_i,
+                expected_arr=arr_i,
+                expected_stops=exp_stops,
+                target_dep_sec=sh_dep_sec,
+                target_arr_sec=sh_arr_sec,
+                max_endpoint_drift_sec=300,
+            )
+            if matched_segs is not None and n_cands == 1:
+                got_dep_d = str(matched_segs[0].get("dep_local") or "")[:10]
+                got_arr_d = str(matched_segs[-1].get("arr_local") or "")[:10]
+                if len(dep_d) == 10 and got_dep_d and got_dep_d != dep_d:
+                    alignment_warnings.append(f"{iid}:DEP_DATE_MISMATCH({dep_d}!={got_dep_d})")
+                    return
+                if len(arr_d_hint) == 10 and got_arr_d and got_arr_d != arr_d_hint:
+                    alignment_warnings.append(f"{iid}:ARR_DATE_MISMATCH({arr_d_hint}!={got_arr_d})")
+                    return
+                _apply_aligned_leg_segments(item, None, matched_segs, cand_auth=cand_auth, iid=iid)
+                # Preserve verified shorthand endpoint timestamps when shorthand ticket authority >= 3 or >= template authority!
+                sh_tks = [t for t in (item.get("tickets") or []) if isinstance(t, dict)]
+                sh_own_r = max((_ticket_authority_rank(t) for t in sh_tks), default=0)
+                if (sh_own_r >= 3 or (cand_auth > 0 and sh_own_r >= cand_auth)) and item.get("legs") and item["legs"][0].get("segments"):
+                    al_segs0 = item["legs"][0]["segments"]
+                    if sh_dep_iso and str(al_segs0[0].get("dep_local") or "")[:19] != sh_dep_iso[:19]:
+                        al_segs0[0]["dep_local"] = sh_dep_iso
+                        alignment_warnings.append(f"{iid}:leg0:seg0:ALIGNMENT_CONFLICT_PROTECTED_SEGMENT")
+                    if sh_arr_iso and str(al_segs0[-1].get("arr_local") or "")[:19] != sh_arr_iso[:19]:
+                        al_segs0[-1]["arr_local"] = sh_arr_iso
+                        alignment_warnings.append(f"{iid}:leg0:seg{len(al_segs0)-1}:ALIGNMENT_CONFLICT_PROTECTED_SEGMENT")
+                if got_dep_d and item.get("dep_date") is not None:
+                    item["dep_date"] = got_dep_d
+                item.pop("approximate_intermediate_times", None)
+                item.pop("synthetic_schedule", None)
+                aligned_count += 1
+            elif n_cands > 1:
+                alignment_warnings.append(f"{iid}:AMBIGUOUS_BASE_CANDIDATES({n_cands})")
+            else:
+                alignment_warnings.append(f"{iid}:NO_BASE_MATCH")
             return
-        # Extract hints from either shorthand top-level fields or partial legs[0].segments
-        part_segs = (lgs[0].get("segments") or []) if lgs else []
-        raw_flts = item.get("flights") or [s.get("operating_flight_no") or s.get("flight_no") for s in part_segs if (s.get("operating_flight_no") or s.get("flight_no"))]
-        if isinstance(raw_flts, str):
-            raw_flts = [x.strip() for x in re.split(r"[+,/\s]+", raw_flts) if x.strip()]
-        fnos = tuple(_norm_fno_m(f) for f in (raw_flts or []) if _norm_fno_m(f))
-        dep_d = str(item.get("dep_date") or (part_segs[0].get("dep_local") if part_segs else "") or "")[:10]
-        dep_i = normalize_airport_alias(item.get("dep_iata") or (part_segs[0].get("dep_iata") if part_segs else ""))
-        arr_i = normalize_airport_alias(item.get("arr_iata") or (part_segs[-1].get("arr_iata") if part_segs else ""))
-        car = str(item.get("airline") or item.get("carrier") or (part_segs[0].get("airline") if part_segs else "") or "").strip().upper()
 
-        cands: dict[str, list[dict[str, Any]]] = {}
-        raw_stops = item.get("stops")
-        is_nonstop_hint = (raw_stops in (None, "", 0, "0"))
-        if fnos:
-            cands = base_by_fnos_date.get((fnos, dep_d)) or (base_by_fnos_date.get((fnos, "")) if not dep_d else {})
-        elif dep_i and arr_i and len(dep_d) == 10 and car and is_nonstop_hint:
-            cands = base_by_route_date_car.get((dep_i, arr_i, dep_d, car)) or {}
+        # Case 2: Per-leg alignment (preserves multi-leg RT / open-jaw legs, per-segment ticket authority, and strict 300s endpoints!)
+        is_explicit_approx = bool(item.get("approximate_intermediate_times") is True or item.get("synthetic_schedule") is True)
+        seg_off = 0
+        any_leg_aligned = False
+        all_legs_complete_after = True
+        for lg_idx, lg in enumerate(lgs):
+            if not isinstance(lg, dict):
+                continue
+            segs_cur = lg.get("segments") or []
+            n_s = len(segs_cur)
+            leg_seg_idx_list = list(range(seg_off, seg_off + n_s))
+            seg_off += n_s
+            leg_has_full_ts = bool(segs_cur) and all(s.get("dep_local") and s.get("arr_local") for s in segs_cur)
 
-        if len(cands) == 1:
-            matched_segs = json.loads(json.dumps(next(iter(cands.values())), ensure_ascii=False))
-            # If the extra quote explicitly declares SINGLE through-ticket (and no baggage_recheck_required=True),
-            # clear base DIY self_transfer markers so interline tickets aren't falsely treated as self-transfer!
-            ps_u = str(item.get("purchase_structure") or "").strip().upper()
-            has_recheck_true = any(t.get("baggage_recheck_required") is True for t in (item.get("tickets") or []))
-            if ps_u == "SINGLE" and not has_recheck_true:
-                for ms in matched_segs:
-                    if ms.get("self_transfer"):
-                        ms["self_transfer"] = False
-            item["legs"] = [{"leg_id": "out", "segments": matched_segs}]
+            if leg_has_full_ts:
+                if len(segs_cur) < 2:
+                    continue
+                seg_ranks = _segment_authority_ranks(item, leg_seg_idx_list, for_protection=True)
+                min_seg_auth = min(seg_ranks) if seg_ranks else 0
+                if min_seg_auth >= 3:
+                    continue
+                fnos_c = tuple(_norm_fno_m(s.get("operating_flight_no") or s.get("flight_no")) for s in segs_cur)
+                dep_d_c = str(segs_cur[0].get("dep_local") or "")[:10]
+                dep_i_c = normalize_airport_alias(segs_cur[0].get("dep_iata")) or ""
+                arr_i_c = normalize_airport_alias(segs_cur[-1].get("arr_iata")) or ""
+                chain_c = _seg_chain_key(segs_cur)
+                d_cur_s = _parse_wall_seconds(str(segs_cur[0].get("dep_local") or ""))
+                a_cur_s = _parse_wall_seconds(str(segs_cur[-1].get("arr_local") or ""))
+                if not (all(fnos_c) and len(dep_d_c) == 10 and dep_i_c and arr_i_c and d_cur_s is not None and a_cur_s is not None):
+                    if is_explicit_approx:
+                        all_legs_complete_after = False
+                    continue
+                raw_cands_l: list[tuple[int, list[dict[str, Any]]]] = []
+                for d_adj in _adjacent_iso_dates(dep_d_c):
+                    raw_cands_l.extend((catalog_by_fnos_date_route.get((fnos_c, d_adj, dep_i_c, arr_i_c)) or {}).values())
+                min_r = max(1, min_seg_auth + 1)
+                max_seg_auth = max(seg_ranks) if seg_ranks else 0
+                is_gf_l1_rough_2seg = (
+                    len(segs_cur) == 2
+                    and str(item.get("purchase_structure") or "").strip().upper() == "SINGLE"
+                    and all(
+                        "google" in str(t.get("seller") or "").lower()
+                        for t in (item.get("tickets") or [])
+                        if isinstance(t, dict)
+                    )
+                    and bool(item.get("tickets"))
+                )
+                interm_times = None
+                if not is_explicit_approx:
+                    if len(segs_cur) >= 3:
+                        interm_times = [
+                            (_parse_wall_seconds(str(s.get("dep_local") or "")), _parse_wall_seconds(str(s.get("arr_local") or "")))
+                            for s in segs_cur
+                        ]
+                    elif len(segs_cur) == 2 and not is_gf_l1_rough_2seg:
+                        # Enforce strict per-segment operating times on every REFRESHED (rank 2) or non-protected segment;
+                        # rank >=3 segments still go through _apply_aligned_leg_segments write-protection (emitting ALIGNMENT_CONFLICT_PROTECTED_SEGMENT),
+                        # while rank <=1 DISCOVERED sibling segments can be filled when another segment is rank >=3.
+                        if max_seg_auth < 3 or any(r == 2 for r in seg_ranks):
+                            interm_times = [
+                                (
+                                    (_parse_wall_seconds(str(s.get("dep_local") or "")), _parse_wall_seconds(str(s.get("arr_local") or "")))
+                                    if (max_seg_auth < 3 or (i_sr < len(seg_ranks) and seg_ranks[i_sr] == 2))
+                                    else (None, None)
+                                )
+                                for i_sr, s in enumerate(segs_cur)
+                            ]
+                matched_segs, cand_auth, n_cands = _pick_unique_physical_flight(
+                    raw_cands_l,
+                    min_rank=min_r,
+                    expected_dep=dep_i_c,
+                    expected_arr=arr_i_c,
+                    expected_chain=chain_c,
+                    target_dep_sec=d_cur_s,
+                    target_arr_sec=a_cur_s,
+                    target_seg_times=interm_times,
+                    max_endpoint_drift_sec=300,
+                )
+                if n_cands > 1:
+                    alignment_warnings.append(f"{iid}:leg{lg_idx}:AMBIGUOUS_SCHEDULE_CANDIDATES({n_cands})")
+                    if is_explicit_approx:
+                        all_legs_complete_after = False
+                    continue
+                if not matched_segs or len(matched_segs) != len(segs_cur):
+                    if is_explicit_approx:
+                        all_legs_complete_after = False
+                    continue
+                changed = any(
+                    (str(cs.get("dep_local") or "")[:19] != str(ms.get("dep_local") or "")[:19])
+                    or (str(cs.get("arr_local") or "")[:19] != str(ms.get("arr_local") or "")[:19])
+                    for cs, ms in zip(segs_cur, matched_segs)
+                )
+                if changed:
+                    if _apply_aligned_leg_segments(item, lg_idx, matched_segs, seg_auth_ranks=seg_ranks, cand_auth=cand_auth, iid=iid):
+                        any_leg_aligned = True
+                continue
+
+            # Partial / missing timestamps in this specific leg
+            fnos_raw = [s.get("operating_flight_no") or s.get("flight_no") for s in segs_cur]
+            if not any(fnos_raw) and len(lgs) == 1 and item.get("flights"):
+                rf_l = item.get("flights")
+                fnos_raw = rf_l if isinstance(rf_l, list) else [x.strip() for x in re.split(r"[+,/\s]+", str(rf_l)) if x.strip()]
+            if segs_cur and any(fnos_raw) and not all(fnos_raw):
+                alignment_warnings.append(f"{iid}:leg{lg_idx}:PARTIAL_SEGMENT_FLIGHT_NUMBERS")
+                all_legs_complete_after = False
+                continue
+            fnos = tuple(_norm_fno_m(f) for f in fnos_raw if _norm_fno_m(f))
+            dep_d = str(
+                (segs_cur[0].get("dep_local") if segs_cur else "")
+                or (item.get("dep_date") if lg_idx == 0 else "")
+                or ""
+            )[:10]
+            dep_i = normalize_airport_alias((segs_cur[0].get("dep_iata") if segs_cur else "") or (item.get("dep_iata") if lg_idx == 0 else "")) or ""
+            arr_i = normalize_airport_alias((segs_cur[-1].get("arr_iata") if segs_cur else "") or (item.get("arr_iata") if lg_idx == 0 else "")) or ""
+            exp_chain = _seg_chain_key(segs_cur) if (segs_cur and all(s.get("dep_iata") and s.get("arr_iata") for s in segs_cur)) else None
+            exp_partial = _seg_chain_key(segs_cur) if (segs_cur and exp_chain is None and any(s.get("dep_iata") or s.get("arr_iata") for s in segs_cur)) else None
+            t_dep_s = _parse_wall_seconds(str(segs_cur[0].get("dep_local") or "")) if segs_cur else None
+            t_arr_s = _parse_wall_seconds(str(segs_cur[-1].get("arr_local") or "")) if segs_cur else None
+            car = str((segs_cur[0].get("airline") if segs_cur else "") or (item.get("airline") or item.get("carrier") if lg_idx == 0 else "") or "").strip().upper()
+            raw_stops = item.get("stops") if len(lgs) == 1 else (len(segs_cur) - 1 if segs_cur else None)
+            is_nonstop_hint = (raw_stops in (None, "", 0, "0")) and (len(segs_cur) <= 1)
+
+            raw_cands_p: list[tuple[int, list[dict[str, Any]]]] = []
+            if fnos:
+                if dep_d:
+                    for d_cand in (_adjacent_iso_dates(dep_d) if t_dep_s is not None else [dep_d]):
+                        raw_cands_p.extend((base_by_fnos_date.get((fnos, d_cand)) or {}).values())
+                else:
+                    raw_cands_p.extend((base_by_fnos_date.get((fnos, "")) or {}).values())
+            elif dep_i and arr_i and len(dep_d) == 10 and car and is_nonstop_hint:
+                raw_cands_p.extend((base_by_route_date_car.get((dep_i, arr_i, dep_d, car)) or {}).values())
+
+            seg_ranks_p = _segment_authority_ranks(item, leg_seg_idx_list, for_protection=True) if segs_cur else []
+            part_seg_times = None
+            if not is_explicit_approx and segs_cur:
+                part_seg_times = [
+                    (_parse_wall_seconds(str(s.get("dep_local") or "")), _parse_wall_seconds(str(s.get("arr_local") or "")))
+                    for s in segs_cur
+                ]
+            matched_segs, cand_auth, n_cands = _pick_unique_physical_flight(
+                raw_cands_p,
+                min_rank=1,
+                expected_dep=dep_i,
+                expected_arr=arr_i,
+                expected_chain=exp_chain,
+                expected_partial_chain=exp_partial,
+                target_dep_sec=t_dep_s,
+                target_arr_sec=t_arr_s,
+                target_seg_times=part_seg_times,
+                max_endpoint_drift_sec=300,
+            )
+            if matched_segs is not None and n_cands == 1:
+                _apply_aligned_leg_segments(item, lg_idx, matched_segs, seg_auth_ranks=seg_ranks_p, cand_auth=cand_auth, iid=iid)
+                any_leg_aligned = True
+            else:
+                all_legs_complete_after = False
+                if n_cands > 1:
+                    alignment_warnings.append(f"{iid}:leg{lg_idx}:AMBIGUOUS_BASE_CANDIDATES({n_cands})")
+                else:
+                    alignment_warnings.append(f"{iid}:leg{lg_idx}:NO_BASE_MATCH")
+
+        if any_leg_aligned:
             aligned_count += 1
-        elif len(cands) > 1:
-            alignment_warnings.append(f"{iid}:AMBIGUOUS_BASE_CANDIDATES({len(cands)})")
-        else:
-            alignment_warnings.append(f"{iid}:NO_BASE_MATCH")
+            if all_legs_complete_after:
+                item.pop("approximate_intermediate_times", None)
+                item.pop("synthetic_schedule", None)
 
-    def _norm_it(it: dict[str, Any], *, is_extra: bool) -> dict[str, Any]:
+    _DIRECT_ST_ALIASES = {"DIRECT_AIRLINE", "AIRLINE", "AIRLINE_DIRECT", "DIRECT", "CARRIER"}
+
+    def _pre_normalize_it(it: dict[str, Any]) -> dict[str, Any]:
         nonlocal aliases_normalized, baggage_aliases_backfilled, tier_aliases_normalized, evidence_aliases_normalized
         item = json.loads(json.dumps(it, ensure_ascii=False))
         _normalize_flat_legs(item)
-        if is_extra:
-            _try_align_extra(item)
-        iid = _item_diag_label(item)
+        # Compact wave JSON single-ticket shorthand normalization (honest: NEVER guesses currency or upgrades verification_tier!)
+        if not item.get("tickets") and (item.get("price_orig") is not None or item.get("price") is not None):
+            sh_tk: dict[str, Any] = {
+                "seller": str(item.get("seller") or item.get("provider") or "Browser").strip(),
+                "seller_type": str(item.get("seller_type") or "OTA").strip().upper(),
+                "verification_tier": str(item.get("verification_tier") or "DISCOVERED").strip().upper(),
+                "currency": str(item.get("currency") or "").strip().upper(),
+                "price_orig": item.get("price_orig") if item.get("price_orig") is not None else item.get("price"),
+            }
+            for src_k, dst_k in (
+                ("booking_url", "booking_url"),
+                ("url", "booking_url"),
+                ("baggage_summary", "baggage_summary"),
+                ("baggage", "baggage_summary"),
+                ("baggage_note", "baggage_summary"),
+                ("evidence_path", "evidence_path"),
+                ("evidence", "evidence_path"),
+                ("screenshot_path", "evidence_path"),
+                ("fare_class", "fare_class"),
+                ("note", "note"),
+            ):
+                if not sh_tk.get(dst_k) and str(item.get(src_k) or "").strip():
+                    sh_tk[dst_k] = str(item.get(src_k)).strip()
+            for passthrough_k in (
+                "mandatory_fee_orig",
+                "requested_baggage_fee_orig",
+                "requested_baggage_included",
+                "hidden_city",
+                "baggage_recheck_required",
+                "baggage_recheck_airports",
+                "segment_indices",
+            ):
+                if passthrough_k in item and item[passthrough_k] is not None:
+                    sh_tk[passthrough_k] = item[passthrough_k]
+            for b_k in ("checked_baggage_included", "checked_bag_included"):
+                if isinstance(item.get(b_k), bool):
+                    sh_tk["checked_baggage_included"] = item[b_k]
+                    break
+            item["tickets"] = [sh_tk]
+        # Normalize nested segment aliases identically to flat legs (R2-P1-20)
         for lg in item.get("legs") or []:
-            for seg in lg.get("segments") or []:
+            if not isinstance(lg, dict) or not isinstance(lg.get("segments"), list):
+                continue
+            norm_sgs: list[dict[str, Any]] = []
+            for raw_sg in lg.get("segments") or []:
+                if not isinstance(raw_sg, dict):
+                    continue
+                seg = _normalize_seg_aliases(raw_sg)
                 for fld in ("dep_iata", "arr_iata"):
                     raw_c = str(seg.get(fld) or "").strip().upper()
                     norm_c = normalize_airport_alias(raw_c)
@@ -4527,16 +5977,35 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                         norm_ts = _norm_local_ts(raw_ts)
                         if norm_ts and norm_ts != raw_ts:
                             seg[tfld] = norm_ts
+                norm_sgs.append(seg)
+            lg["segments"] = norm_sgs
         for tk in item.get("tickets") or []:
-            # Rev 18 compatibility layer: normalize CHECKOUT_SCREENSHOT -> BOOKING_CHECKED (evidence check still enforced below)
+            if not isinstance(tk, dict):
+                continue
+            if tk.get("price_orig") is None and tk.get("price") is not None:
+                tk["price_orig"] = tk["price"]
+            if not str(tk.get("booking_url") or "").strip() and str(tk.get("url") or "").strip():
+                tk["booking_url"] = str(tk["url"]).strip()
+            raw_st = str(tk.get("seller_type") or "").strip().upper()
+            if raw_st in _DIRECT_ST_ALIASES:
+                tk["seller_type"] = "DIRECT_AIRLINE"
             if str(tk.get("verification_tier") or "").strip().upper() == "CHECKOUT_SCREENSHOT":
                 tk["verification_tier"] = "BOOKING_CHECKED"
                 tier_aliases_normalized += 1
-            # #2 Schema tolerance: backfill baggage_summary from baggage_note when missing (never overwrite explicit field!)
-            if not str(tk.get("baggage_summary") or "").strip() and str(tk.get("baggage_note") or "").strip():
-                tk["baggage_summary"] = str(tk["baggage_note"]).strip()
-                baggage_aliases_backfilled += 1
-            # Backfill read-only evidence/screenshot_path aliases into evidence_path (strict physical file check still enforced!)
+            if not str(tk.get("baggage_summary") or "").strip():
+                for _bg_alias in ("baggage_note", "baggage"):
+                    if str(tk.get(_bg_alias) or "").strip():
+                        tk["baggage_summary"] = str(tk[_bg_alias]).strip()
+                        baggage_aliases_backfilled += 1
+                        break
+            if tk.get("checked_baggage_included") is None:
+                if isinstance(tk.get("checked_bag_included"), bool):
+                    tk["checked_baggage_included"] = tk["checked_bag_included"]
+                elif len(item.get("tickets") or []) == 1:
+                    for _tb_k in ("checked_baggage_included", "checked_bag_included"):
+                        if isinstance(item.get(_tb_k), bool):
+                            tk["checked_baggage_included"] = item[_tb_k]
+                            break
             if not str(tk.get("evidence_path") or "").strip():
                 for _ev_alias in ("evidence", "screenshot_path"):
                     _ev_val = str(tk.get(_ev_alias) or "").strip()
@@ -4544,35 +6013,87 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                         tk["evidence_path"] = _ev_val
                         evidence_aliases_normalized += 1
                         break
-            ev_p_raw = str(tk.get("evidence_path") or "").strip()
-            if ev_p_raw:
-                ev_p = Path(ev_p_raw)
-                ev_was_relative = not ev_p.is_absolute()
-                if ev_was_relative and ev_dir is not None:
-                    ev_p = (ev_dir / ev_p).resolve()
-                resolved_ev = _resolve_evidence_file(ev_p)
-                if resolved_ev is not None:
-                    tk["evidence_path"] = str(resolved_ev)
-                else:
-                    if ev_was_relative and ev_dir is not None:
-                        tk["evidence_path"] = str(ev_p)
-                    missing_evidence.append(f"{iid}:{ev_p}")
-            elif is_extra and str(tk.get("verification_tier") or "").strip().upper() == "BOOKING_CHECKED":
-                schema_warnings.append(f"{iid}:BOOKING_CHECKED_MISSING_EVIDENCE_PATH")
+        # Multi-leg top-level self_transfer & baggage_recheck_required propagation (R2-P0-10 + R3 authoritative mapping guard)
+        if item.get("self_transfer") is True:
+            lgs_st = item.get("legs") or []
+            tks_st = [t for t in (item.get("tickets") or []) if isinstance(t, dict)]
+            boundary_global_indices: set[int] = set()
+            has_auth_st = False
+            if len(tks_st) >= 2:
+                try:
+                    seg_map_st, is_auth_st = assign_segments_to_tickets(lgs_st, tks_st, return_authoritative=True)
+                    if is_auth_st:
+                        has_auth_st = True
+                        seg_to_tk: dict[int, int] = {}
+                        for ti_st, s_l in enumerate(seg_map_st):
+                            for si_st in s_l:
+                                seg_to_tk[si_st] = ti_st
+                        g_off = 0
+                        for lg_st in lgs_st:
+                            sgs_st = (lg_st.get("segments") or []) if isinstance(lg_st, dict) else []
+                            for k_s in range(1, len(sgs_st)):
+                                t_prev = seg_to_tk.get(g_off + k_s - 1)
+                                t_cur = seg_to_tk.get(g_off + k_s)
+                                if t_prev is not None and t_cur is not None and t_prev != t_cur:
+                                    boundary_global_indices.add(g_off + k_s)
+                            g_off += len(sgs_st)
+                except Exception:
+                    pass
+            g_off = 0
+            for lg_i_st, lg_st in enumerate(lgs_st):
+                if not isinstance(lg_st, dict):
+                    continue
+                sgs_st = lg_st.get("segments") or []
+                if len(sgs_st) >= 2 and not any(sg.get("self_transfer") or sg.get("self_transfer_after") for sg in sgs_st):
+                    leg_bounds = [k_s for k_s in range(1, len(sgs_st)) if (g_off + k_s) in boundary_global_indices]
+                    if leg_bounds:
+                        for k_b in leg_bounds:
+                            sgs_st[k_b]["self_transfer"] = True
+                    elif has_auth_st:
+                        # Authoritative ticket mapping proves all segments in this leg are on the SAME ticket -> do NOT fabricate self_transfer!
+                        pass
+                    elif len(sgs_st) == 2:
+                        sgs_st[1]["self_transfer"] = True
+                    else:
+                        for k_s in range(1, len(sgs_st)):
+                            sgs_st[k_s]["self_transfer"] = True
+                        schema_warnings.append(f"{_item_diag_label(item)}:leg{lg_i_st}:AMBIGUOUS_SELF_TRANSFER_BOUNDARY")
+                g_off += len(sgs_st)
+        if item.get("baggage_recheck_required") is True:
+            for tk_r in (item.get("tickets") or []):
+                if isinstance(tk_r, dict) and tk_r.get("baggage_recheck_required") is None:
+                    tk_r["baggage_recheck_required"] = True
+            for lg_r in (item.get("legs") or []):
+                if isinstance(lg_r, dict):
+                    sgs_r = lg_r.get("segments") or []
+                    if len(sgs_r) >= 2 and not any(sg.get("baggage_recheck_required") for sg in sgs_r):
+                        for sg_r in sgs_r[:-1]:
+                            sg_r["baggage_recheck_required"] = True
+        return item
+
+    def _finalize_it(item: dict[str, Any], *, is_extra: bool) -> dict[str, Any]:
+        if is_extra:
+            _try_align_extra(item)
+        iid = _item_diag_label(item)
         ps_chk = str(item.get("purchase_structure") or "").strip().upper()
         tks_chk_all = item.get("tickets") or []
         if ps_chk == "SINGLE" and len(tks_chk_all) >= 2:
             schema_warnings.append(f"{iid}:SINGLE_STRUCTURE_MULTIPLE_TICKETS({len(tks_chk_all)})")
-        if is_extra:
-            lgs_chk = item.get("legs") or []
-            segs_chk = [s for lg in lgs_chk for s in (lg.get("segments") or [])]
-            if not segs_chk or any((not s.get("dep_local")) or (not s.get("arr_local")) for s in segs_chk):
-                schema_warnings.append(f"{iid}:MISSING_SEGMENT_TIMESTAMPS")
-            tks_chk = tks_chk_all
-            if not tks_chk or any(t.get("price_orig") in (None, "") or not str(t.get("currency") or "").strip() for t in tks_chk):
-                schema_warnings.append(f"{iid}:MISSING_TICKET_PRICE_OR_CURRENCY")
+        lgs_chk = item.get("legs") or []
+        if not lgs_chk:
+            schema_warnings.append(f"{iid}:MISSING_SEGMENT_TIMESTAMPS")
         else:
-            _index_base_item(item)
+            has_missing_ts = False
+            for lg_i_c, lg_c in enumerate(lgs_chk):
+                sgs_c = (lg_c.get("segments") or []) if isinstance(lg_c, dict) else []
+                if not sgs_c:
+                    schema_warnings.append(f"{iid}:leg{lg_i_c}:EMPTY_LEG_SEGMENTS")
+                elif any((not s.get("dep_local")) or (not s.get("arr_local")) for s in sgs_c):
+                    has_missing_ts = True
+            if has_missing_ts:
+                schema_warnings.append(f"{iid}:MISSING_SEGMENT_TIMESTAMPS")
+        if not tks_chk_all or any(t.get("price_orig") in (None, "") or not str(t.get("currency") or "").strip() for t in tks_chk_all):
+            schema_warnings.append(f"{iid}:MISSING_TICKET_PRICE_OR_CURRENCY")
         if is_extra or not base_had_raw:
             rec = _build_raw_search_record(
                 legs=item.get("legs") or [],
@@ -4589,8 +6110,15 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 raw_records.append(rec)
         return item
 
+    # Pass 1: Pre-normalize + resolve evidence FIRST, then build evidence-verified cross-wave schedule catalog
+    staged_items: list[tuple[bool, dict[str, Any]]] = []
+    normalized_base_its: list[dict[str, Any]] = []
     for it in base_data.get("itineraries") or []:
-        itineraries.append(_norm_it(it, is_extra=False))
+        norm_b = _pre_normalize_it(it)
+        _resolve_item_evidence_pass1(norm_b, is_extra=False)
+        _index_schedule_item(norm_b)
+        normalized_base_its.append(norm_b)
+        staged_items.append((False, norm_b))
     coverage.extend(base_data.get("coverage") or [])
 
     def _merge_nearby_gateways(existing: list[dict[str, Any]], incoming: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -4660,12 +6188,30 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         return merged_g
 
     extra_wave_records: list[tuple[str, dict[str, Any]]] = []
-    for extra_raw in extra_files:
+    normalized_its_by_file: dict[str, list[dict[str, Any]]] = {}
+    cdp_audit_summaries: list[dict[str, Any]] = []
+    if isinstance(base_data.get("cdp_audit_summary"), dict):
+        cdp_audit_summaries.append(dict(base_data["cdp_audit_summary"]))
+    unverified_browser_leads: list[dict[str, Any]] = list(base_data.get("unverified_browser_leads") or []) if isinstance(base_data.get("unverified_browser_leads"), list) else []
+    outbound_leads: list[dict[str, Any]] = list(base_data.get("outbound_leads") or []) if isinstance(base_data.get("outbound_leads"), list) else []
+    out_of_region_radar_leads: list[dict[str, Any]] = list(base_data.get("out_of_region_radar_leads") or []) if isinstance(base_data.get("out_of_region_radar_leads"), list) else []
+    captcha_blocked_sources_set: set[str] = {str(x).strip() for x in (base_data.get("captcha_blocked_sources") or []) if str(x).strip()}
+    _extra_basename_counts: dict[str, int] = {}
+    for _ex_r in extra_files:
+        _bn = Path(_ex_r).resolve().name
+        _extra_basename_counts[_bn] = _extra_basename_counts.get(_bn, 0) + 1
+    for _ex_i, extra_raw in enumerate(extra_files, start=1):
         ex_path = Path(extra_raw).resolve()
         ex_data = json.loads(ex_path.read_text(encoding="utf-8"))
-        extra_wave_records.append((ex_path.name, ex_data))
+        file_disp = f"{ex_path.parent.name}/{ex_path.name}#{_ex_i}" if _extra_basename_counts.get(ex_path.name, 0) > 1 else ex_path.name
+        extra_wave_records.append((file_disp, ex_data))
+        file_norm_bucket = normalized_its_by_file.setdefault(file_disp, [])
         for it in ex_data.get("itineraries") or []:
-            itineraries.append(_norm_it(it, is_extra=True))
+            norm_e = _pre_normalize_it(it)
+            _resolve_item_evidence_pass1(norm_e, is_extra=True)
+            _index_schedule_item(norm_e)
+            file_norm_bucket.append(norm_e)
+            staged_items.append((True, norm_e))
         coverage.extend(ex_data.get("coverage") or [])
         for r in ex_data.get("raw_search_records") or []:
             if isinstance(r, dict):
@@ -4673,6 +6219,17 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 if rk and rk not in seen_raw_keys:
                     seen_raw_keys.add(rk)
                     raw_records.append(_norm_raw_rec(r))
+        if isinstance(ex_data.get("cdp_audit_summary"), dict):
+            cdp_audit_summaries.append(dict(ex_data["cdp_audit_summary"]))
+        if isinstance(ex_data.get("unverified_browser_leads"), list):
+            unverified_browser_leads.extend(ex_data["unverified_browser_leads"])
+        if isinstance(ex_data.get("outbound_leads"), list):
+            outbound_leads.extend(ex_data["outbound_leads"])
+        if isinstance(ex_data.get("out_of_region_radar_leads"), list):
+            out_of_region_radar_leads.extend(ex_data["out_of_region_radar_leads"])
+        for bs_x in (ex_data.get("captcha_blocked_sources") or []):
+            if str(bs_x).strip():
+                captcha_blocked_sources_set.add(str(bs_x).strip())
         if ex_data.get("price_insights") and price_insights is None:
             price_insights = ex_data["price_insights"]
         if ex_data.get("mode_comparison") and mode_comparison is None:
@@ -4695,6 +6252,10 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             calendar_points.extend(ex_data["calendar_points"])
         if str(ex_data.get("notes") or "").strip():
             notes_parts.append(str(ex_data["notes"]).strip())
+
+    # Pass 2: Finalize alignment (using unified base+extra schedule catalog), evidence validation & raw records
+    for is_ex_flag, st_item in staged_items:
+        itineraries.append(_finalize_it(st_item, is_extra=is_ex_flag))
 
     # Deduplicate coverage units preserving latest entry per unit_key, then flag aggregated planned != 0/1
     dedup_cov: list[dict[str, Any]] = []
@@ -4727,22 +6288,26 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 c_lbl = str(c.get("unit_key") or f"row#{c_idx}")
                 schema_warnings.append(f"coverage:{c_lbl}:NON_UNIT_PLANNED({raw_p})_MUST_BE_0_OR_1")
 
-    # Defense-in-depth: enforce query.depart_after_local BEFORE ID disambiguation so pruned items never rename survivors
+    # Defense-in-depth: enforce query.depart_after_local AND query.arrive_before_local BEFORE ID disambiguation
     _dep_after_m = str((query_meta or {}).get("depart_after_local") or "").strip() if isinstance(query_meta, dict) else ""
     _dep_after_tz_m = str((query_meta or {}).get("depart_after_tz") or "Asia/Shanghai").strip() if isinstance(query_meta, dict) else "Asia/Shanghai"
+    _arr_before_m = str((query_meta or {}).get("arrive_before_local") or "").strip() if isinstance(query_meta, dict) else ""
+    _arr_before_tz_m = str((query_meta or {}).get("arrive_before_tz") or "Asia/Shanghai").strip() if isinstance(query_meta, dict) else "Asia/Shanghai"
     depart_after_pruned_count = 0
-    if _dep_after_m:
+    arrive_before_pruned_count = 0
+    if _dep_after_m or _arr_before_m:
         try:
             from time_gate import airport_tz as _m_ap_tz, parse_dt_to_utc as _m_parse_utc
 
-            _dep_cut_utc_m = _m_parse_utc(_dep_after_m, _dep_after_tz_m or "Asia/Shanghai")
+            _dep_cut_utc_m = _m_parse_utc(_dep_after_m, _dep_after_tz_m or "Asia/Shanghai") if _dep_after_m else None
+            _arr_cut_utc_m = _m_parse_utc(_arr_before_m, _arr_before_tz_m or "Asia/Shanghai") if _arr_before_m else None
             _kept_m: list[dict[str, Any]] = []
             for _mit in itineraries:
                 _m_lgs = _mit.get("legs") if isinstance(_mit, dict) else None
                 _m_lg0 = _m_lgs[0] if (isinstance(_m_lgs, list) and _m_lgs and isinstance(_m_lgs[0], dict)) else {}
                 _m_segs = _m_lg0.get("segments") if isinstance(_m_lg0.get("segments"), list) else []
                 _m_seg0 = _m_segs[0] if (_m_segs and isinstance(_m_segs[0], dict)) else None
-                if _m_seg0 and _m_seg0.get("dep_local"):
+                if _dep_cut_utc_m is not None and _m_seg0 and _m_seg0.get("dep_local"):
                     try:
                         _m_ap = str(_m_seg0.get("dep_iata") or "").strip().upper()
                         _m_tz = _m_seg0.get("dep_tz") or (_m_ap_tz(_m_ap) if _m_ap else None) or _dep_after_tz_m
@@ -4751,16 +6316,32 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                             continue
                     except Exception:
                         pass
+                _m_lgl = _m_lgs[-1] if (isinstance(_m_lgs, list) and _m_lgs and isinstance(_m_lgs[-1], dict)) else {}
+                _m_segsl = _m_lgl.get("segments") if isinstance(_m_lgl.get("segments"), list) else []
+                _m_segl = _m_segsl[-1] if (_m_segsl and isinstance(_m_segsl[-1], dict)) else None
+                if _arr_cut_utc_m is not None and _m_segl and _m_segl.get("arr_local"):
+                    try:
+                        _m_ap_a = str(_m_segl.get("arr_iata") or "").strip().upper()
+                        _m_tz_a = _m_segl.get("arr_tz") or (_m_ap_tz(_m_ap_a) if _m_ap_a else None) or _arr_before_tz_m
+                        if _m_parse_utc(str(_m_segl["arr_local"]), _m_tz_a) >= _arr_cut_utc_m:
+                            arrive_before_pruned_count += 1
+                            continue
+                    except Exception:
+                        pass
                 _kept_m.append(_mit)
             itineraries = _kept_m
         except Exception:
             pass
-    if isinstance(cutoff_audit, dict):
-        cutoff_audit = dict(cutoff_audit)
+    if isinstance(cutoff_audit, dict) or depart_after_pruned_count > 0 or arrive_before_pruned_count > 0:
+        cutoff_audit = dict(cutoff_audit) if isinstance(cutoff_audit, dict) else {}
         cutoff_audit["total_itineraries"] = len(itineraries)
         if depart_after_pruned_count > 0:
             cutoff_audit["before_depart_cutoff_pruned_count"] = (
                 int(cutoff_audit.get("before_depart_cutoff_pruned_count") or 0) + depart_after_pruned_count
+            )
+        if arrive_before_pruned_count > 0:
+            cutoff_audit["after_arrive_cutoff_pruned_count"] = (
+                int(cutoff_audit.get("after_arrive_cutoff_pruned_count") or 0) + arrive_before_pruned_count
             )
 
     # Disambiguate duplicate itinerary_id across independent short-wave files so ledger_db PK & change tracking never collide
@@ -4790,6 +6371,7 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         itinerary_ids_disambiguated += 1
 
     _FATAL_SCHEMA_TOKENS = (
+        "EMPTY_LEG_SEGMENTS",
         "MISSING_SEGMENT_TIMESTAMPS",
         "MISSING_TICKET_PRICE_OR_CURRENCY",
         "SINGLE_STRUCTURE_MULTIPLE_TICKETS",
@@ -4807,7 +6389,93 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         missing_evidence=missing_evidence,
         strict_wave_gate=strict_wave_gate,
         fatal_schema_errors=fatal_schema_errors,
+        normalized_its_by_file=normalized_its_by_file,
+        normalized_base_its=normalized_base_its,
     )
+
+    for w_cs in (wave_audit_summary.pop("wave_captcha_sources", None) or []):
+        if str(w_cs).strip():
+            captcha_blocked_sources_set.add(str(w_cs).strip())
+    # Synthesize deduplicated coverage rows for wave_audit / CDP terminal gaps not already present in dedup_cov
+    # so ledger_db / cmd_query / brief / prior-round reference ALWAYS disclose gaps (never "Gaps None"!)
+    _existing_cov_sigs = {
+        (str(c.get("source") or "").strip().lower(), str(c.get("unit_key") or "").strip().lower())
+        for c in dedup_cov
+        if isinstance(c, dict)
+    }
+    _existing_cov_uks = {str(c.get("unit_key") or "").strip().lower() for c in dedup_cov if isinstance(c, dict)}
+    for dgr in (wave_audit_summary.pop("disclosed_gap_records", None) or []):
+        uk_g = str(dgr.get("unit_key") or "").strip()
+        if not uk_g or uk_g.lower() in _existing_cov_uks:
+            continue
+        src_g = str(dgr.get("source") or "Browser").strip()
+        udisp_g = str(dgr.get("unit_disp") or "").strip()
+        st_g = str(dgr.get("status") or "BLOCKED").strip()
+        # Avoid duplicating if an equivalent coverage row for the same source + unit/hub + status already exists
+        if any(
+            isinstance(c, dict)
+            and str(c.get("source") or "").strip().lower() == src_g.lower()
+            and str(c.get("status") or "").strip().upper() == st_g.upper()
+            and (udisp_g.lower() in str(c.get("unit_key") or "").lower() or str(c.get("unit_key") or "").lower() in udisp_g.lower())
+            for c in dedup_cov
+        ):
+            continue
+        _existing_cov_uks.add(uk_g.lower())
+        _existing_cov_sigs.add((src_g.lower(), uk_g.lower()))
+        m_dt_g = re.search(r"\b(20\d{2}-\d{2}-\d{2}(?:\.\.20\d{2}-\d{2}-\d{2})?)\b", udisp_g)
+        dedup_cov.append({
+            "unit_key": uk_g,
+            "source": src_g,
+            "purchase_structure": "BROWSER_WAVE",
+            "dep_iata": ",".join((query_meta.get("origins") or [])[:2]) if isinstance(query_meta, dict) else "",
+            "dest_scope": udisp_g[:64],
+            "date_cond": m_dt_g.group(1) if m_dt_g else (str(query_meta.get("departure_date") or "") if isinstance(query_meta, dict) else ""),
+            "planned": 1,
+            "attempted": int(dgr.get("attempted", 1)),
+            "status": st_g,
+            "queried_at_utc": run_utc,
+            "error_detail": str(dgr.get("error_detail") or st_g),
+        })
+
+    # Merge cdp_audit_summary across base & extra files honestly (NEVER drop PARTIAL or unexecuted tasks!)
+    merged_cdp_audit_summary: dict[str, Any] | None = None
+    if cdp_audit_summaries:
+        any_cdp_partial = any(
+            str(cs.get("status") or "").strip().upper() != "COMPLETED" or bool(cs.get("coverage_incomplete"))
+            for cs in cdp_audit_summaries
+        )
+        m_unexec_tasks: list[Any] = []
+        m_unexec_starved: list[Any] = []
+        m_unexec_explore: list[Any] = []
+        m_unexec_l3: list[Any] = []
+        m_blocked_srcs: set[str] = set()
+        m_blocked_lgn: set[str] = set()
+        m_plan_warns: list[str] = []
+        for cs in cdp_audit_summaries:
+            m_unexec_tasks.extend(cs.get("unexecuted_tasks") or [])
+            m_unexec_starved.extend(cs.get("unexecuted_starved_followups") or [])
+            m_unexec_explore.extend(cs.get("unexecuted_explore_urls") or [])
+            m_unexec_l3.extend(cs.get("unexecuted_l3_tasks") or [])
+            m_blocked_srcs.update(str(x) for x in (cs.get("blocked_sources") or []) if str(x).strip())
+            m_blocked_lgn.update(str(x) for x in (cs.get("blocked_login_hosts") or []) if str(x).strip())
+            if cs.get("plan_parse_warning"):
+                m_plan_warns.append(str(cs["plan_parse_warning"]))
+        captcha_blocked_sources_set.update(m_blocked_srcs)
+        merged_cdp_audit_summary = {
+            "status": "PARTIAL" if (any_cdp_partial or m_unexec_tasks or m_unexec_starved or m_unexec_explore or m_unexec_l3 or m_plan_warns) else "COMPLETED",
+            "coverage_incomplete": bool(any_cdp_partial or m_unexec_tasks or m_unexec_starved or m_unexec_explore or m_unexec_l3 or m_plan_warns),
+            "tasks_available": sum(int(cs.get("tasks_available") or 0) for cs in cdp_audit_summaries),
+            "tasks_planned": sum(int(cs.get("tasks_planned") or 0) for cs in cdp_audit_summaries),
+            "unexecuted_tasks_count": len(m_unexec_tasks),
+            "unexecuted_tasks": m_unexec_tasks,
+            "unexecuted_starved_followups": m_unexec_starved,
+            "unexecuted_explore_urls": m_unexec_explore,
+            "unexecuted_l3_tasks": m_unexec_l3,
+            "date_resolution_failed_count": sum(int(cs.get("date_resolution_failed_count") or 0) for cs in cdp_audit_summaries),
+            "blocked_sources": sorted(m_blocked_srcs),
+            "blocked_login_hosts": sorted(m_blocked_lgn),
+            **({"plan_parse_warning": "; ".join(m_plan_warns)} if m_plan_warns else {}),
+        }
 
     merged_payload: dict[str, Any] = {
         "run_utc": run_utc,
@@ -4835,6 +6503,16 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         merged_payload["mode_comparison"] = mode_comparison
     if calendar_points:
         merged_payload["calendar_points"] = calendar_points
+    if merged_cdp_audit_summary is not None:
+        merged_payload["cdp_audit_summary"] = merged_cdp_audit_summary
+    if unverified_browser_leads:
+        merged_payload["unverified_browser_leads"] = unverified_browser_leads
+    if outbound_leads:
+        merged_payload["outbound_leads"] = outbound_leads
+    if out_of_region_radar_leads:
+        merged_payload["out_of_region_radar_leads"] = out_of_region_radar_leads
+    if captcha_blocked_sources_set:
+        merged_payload["captcha_blocked_sources"] = sorted(captcha_blocked_sources_set)
     if wave_audit_summary.get("gate_status") != "NOT_APPLICABLE":
         merged_payload["wave_audit_summary"] = wave_audit_summary
 
@@ -4842,6 +6520,7 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(merged_payload, ensure_ascii=False, indent=2), encoding="utf-8")
     has_wave_gaps = bool(wave_audit_summary.get("blocking_gaps"))
+    has_cdp_partial = bool(merged_cdp_audit_summary and merged_cdp_audit_summary.get("status") != "COMPLETED")
     if missing_evidence and has_wave_gaps:
         merge_status = "WARN_MISSING_EVIDENCE_AND_WAVE_GAPS"
     elif missing_evidence:
@@ -4850,6 +6529,8 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         merge_status = "WARN_WAVE_AUDIT_GAPS"
     elif strict_wave_gate and fatal_schema_errors:
         merge_status = "WARN_FATAL_SCHEMA_ERRORS"
+    elif has_cdp_partial:
+        merge_status = "PARTIAL_WITH_DISCLOSED_GAPS"
     else:
         merge_status = "OK"
     summary = {
@@ -4869,13 +6550,51 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         "schema_warnings": schema_warnings,
         "fatal_schema_errors": fatal_schema_errors,
         "depart_after_pruned_count": depart_after_pruned_count,
+        "arrive_before_pruned_count": arrive_before_pruned_count,
         "missing_evidence_count": len(missing_evidence),
         "missing_evidence": missing_evidence,
         "wave_audit_summary": wave_audit_summary,
+        **({"cdp_audit_summary": merged_cdp_audit_summary} if merged_cdp_audit_summary is not None else {}),
+        "unverified_browser_leads_count": len(unverified_browser_leads),
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if strict_wave_gate and (has_wave_gaps or bool(missing_evidence) or bool(fatal_schema_errors)):
         return 2
+    return 0
+
+
+def cmd_plan_trip_shortlist(args: argparse.Namespace) -> int:
+    """Deterministically generate a post-GF targeted Trip.com shortlist (<=20 hubs / <=70 views) from base + GF waves."""
+    from search_engine import TRIP_COM_MAX_HUBS, TRIP_COM_MAX_TOTAL_VIEWS, build_post_gf_trip_shortlist
+
+    base_path = Path(args.base).resolve()
+    base_data = json.loads(base_path.read_text(encoding="utf-8"))
+    extras: list[dict[str, Any]] = []
+    for ex_raw in _expand_extra_paths(getattr(args, "extra", None)):
+        ex_p = Path(ex_raw).resolve()
+        ex_obj = json.loads(ex_p.read_text(encoding="utf-8"))
+        if isinstance(ex_obj, dict):
+            extras.append(ex_obj)
+    raw_inc = str(getattr(args, "include_hubs", "") or "").strip()
+    inc_hubs = [h.strip().upper() for h in raw_inc.split(",") if h.strip()] if raw_inc else None
+    raw_mh = getattr(args, "max_hubs", None)
+    raw_mv = getattr(args, "max_views", None)
+    raw_ws = getattr(args, "wave_size", None)
+    plan = build_post_gf_trip_shortlist(
+        base_data,
+        extras,
+        max_hubs=int(raw_mh) if raw_mh is not None else TRIP_COM_MAX_HUBS,
+        max_views=int(raw_mv) if raw_mv is not None else TRIP_COM_MAX_TOTAL_VIEWS,
+        explicit_include_hubs=inc_hubs,
+        wave_size=int(raw_ws) if raw_ws is not None else 4,
+    )
+    out_raw = getattr(args, "output", None)
+    if out_raw:
+        out_p = Path(out_raw).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+        plan["output"] = str(out_p)
+    print(json.dumps(plan, ensure_ascii=False, indent=2))
     return 0
 
 
@@ -4901,11 +6620,12 @@ def cmd_sidecar_template(args: argparse.Namespace) -> int:
         f"浏览器慢速稳查 Google Flights（精准 tfs= 直链；Explore 探索地图仅作可选扩池雷达绝不圈定范围）+ Trip.com（亚洲/中国出发压价与免费托运主力）+ 航司官网，对入围 TOP5 完成 ≥2 独立源双源交叉认证与 L3 终核"
         f"（以极致低价 TICKET_TOTAL 为最高优先级；签证按 user_visas 护照国籍/已有签证 + 全球 40+ 护照 / 199 国签证库自动全量打标，默认 ANNOTATE_ONLY，仅显式 HARD_FILTER 时剔除；"
         f"仅使用 Antigravity browser 子代理，禁用无头 agent-browser 跑三家聚合站，并发上限 <=2，严禁触碰用户原有标签页；"
-        f"强制短波次重置子代理对话上下文（每波 GF <=3 批 / Trip.com <=6 城 / L3 <=2 条，单城多日窗原子不拆、保留次优候选、每波原始 JSON + wave_audit 由主代理立即落盘 wave_<N>.json，严禁换波重试 CAPTCHA），"
-        f"全部波次经 merge-quotes --base <search.json> --extra wave_*.json --require-wave-audit --strict-wave-gate 校验零阻断缺口后再入库；"
+        f"强制短波次重置子代理对话上下文（多日窗每波 GF <=2 批、单日 <=3 批 / 后置精准 Trip.com 3-4 城每波且总控 <=20 城与 <=70 次视图 / L3 <=2 条，单城多日窗原子不拆、保留次优候选、wave_audit 置顶为 JSON 首键、每波原始 JSON 由主代理立即落盘 wave_01_gf.json / wave_01_trip.json / wave_01_l3.json，严禁换波重试 CAPTCHA），"
+        f"GF 全量完成后运行 plan-trip-shortlist --base <search.json> --extra wave_*_gf.json 生成后置精准 Trip.com 计划；"
+        f"全部波次经 merge-quotes --base <search.json> --extra wave_*.json --evidence-dir evidence/<run_id> --align-schedule-from-base --require-wave-audit --strict-wave-gate --output <merged.json> 校验零阻断缺口后再入库；"
         f"Trip.com L1/L2 广度扫价与 L3 结算终核解耦（单会话连查 >24 组后勿直接点结算，L3 优先走航司官网与 Kiwi 原生短链，需 Trip.com L3 时用新会话/冷却后再核）；"
-        f"航司官网 L3 优先交替穿插不同航司且同航司连查间隔 >=8–10s 防 Akamai WAF，遇国内站强制登录改切国际站（en-ww/global.*）并如实记录外币 POS 换算；"
-        f"单页超时 30s 或遇 403/空白页立即快速回退不死等；Google Flights 外链 404 时直访航司官网核价；遇 CAPTCHA 立即熔断严禁绕过；"
+        f"航司官网 L3 同样只认成人标准无限制经济舱（剔除 55+ 老年团/学生/青年受限价），优先交替穿插不同航司且同航司连查间隔 >=8–10s 防 Akamai WAF，遇国内站强制登录改切国际站（en-ww/global.*）并如实记录外币 POS 换算；"
+        f"非验证码瞬时超时保留最多 1 次退避重试（15–30s），仍失败记 TIMEOUT_RETRY_EXHAUSTED 如实披露；Google Flights 外链 404 时直访航司官网核价；遇 CAPTCHA 立即熔断严禁绕过；"
         f"进入 L3 核价前先关闭中间搜索标签页，顺序 L3 核价每路子代理复用单一标签页以控内存，截图同步兼容 browser_evidence/<subagent_id>/final_step_<N>.png（内置 webview_browser）与 Chrome DevTools 临时路径并拷贝至 evidence/<run_id>/ 后执行 compress-evidence evidence/<run_id> --in-place 压缩留证；"
         f"全部查票与截图落盘完成后关闭本次自身新开标签页并按精确 ID 清理对应 browser 子代理，严禁 kill_all）-> "
         f"单进程合并执行 ingest {args.task_key} --run-id <run_id> --input <json> --export-excel --export-html --export-ics --render-brief [--lang zh|en] [--display-currency CNY]"
@@ -5059,7 +6779,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_mq = sub.add_parser("merge-quotes", help="Deterministically merge base keyless search JSON + browser/L3 quote JSONs with alias normalization & evidence validation")
     p_mq.add_argument("--base", required=True, help="Base search JSON path")
-    p_mq.add_argument("--extra", action="append", default=[], help="Additional browser/L3 quote JSON path (repeatable)")
+    p_mq.add_argument("--extra", nargs="+", action="extend", default=[], help="Additional browser/L3 quote JSON path(s) or wildcard glob (repeatable)")
     p_mq.add_argument("--evidence-dir", default=None, help="Optional evidence directory for resolving relative evidence_path filenames")
     p_mq.add_argument("--align-schedule-from-base", action="store_true", help="Align shorthand extra browser quotes (missing timestamps) to exact unique flight templates in --base (never guesses on ambiguity)")
     p_mq.add_argument("--keep-base-timestamp", action="store_true", help="Keep --base run_utc instead of refreshing to completion UTC when --extra files are merged")
@@ -5067,6 +6787,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_mq.add_argument("--strict-wave-gate", action="store_true", help="Exit with code 2 when wave_audit blocking gaps or missing L3 evidence are detected (output JSON & diagnostics are still written)")
     p_mq.add_argument("--output", required=True, help="Merged payload JSON output path")
     p_mq.set_defaults(func=cmd_merge_quotes)
+
+    p_pts = sub.add_parser("plan-trip-shortlist", help="Deterministically build a post-GF targeted Trip.com shortlist (<=20 hubs / <=70 views) from base search + GF wave JSONs")
+    p_pts.add_argument("--base", required=True, help="Base keyless search JSON path")
+    p_pts.add_argument("--extra", nargs="+", action="extend", default=[], help="Google Flights / browser wave JSON path(s) or wildcard glob (repeatable)")
+    p_pts.add_argument("--max-hubs", type=int, default=20, help="Maximum Trip.com hubs (default: 20)")
+    p_pts.add_argument("--max-views", type=int, default=70, help="Maximum total Trip.com hub-date views (default: 70)")
+    p_pts.add_argument("--wave-size", type=int, default=4, help="Hubs per Trip.com micro-wave (default: 4)")
+    p_pts.add_argument("--include-hubs", default="", help="Optional comma-separated IATA hubs to force-include even if secondary LCC")
+    p_pts.add_argument("--output", default=None, help="Optional JSON output path")
+    p_pts.set_defaults(func=cmd_plan_trip_shortlist)
 
     p_oj = sub.add_parser("compose-openjaw", help="Compose open-jaw DIY2/DIY3 itineraries from outbound & inbound one-ways")
     p_oj.add_argument("--input", required=True)

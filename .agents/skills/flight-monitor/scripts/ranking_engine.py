@@ -1333,7 +1333,7 @@ def evaluate_itinerary(
         if tier_score == 0:
             reasons.append(f"INDICATIVE_OR_UNVERIFIED_TICKET_{t_idx + 1}")
 
-        seller_type = str(t.get("seller_type") or "OTA").upper()
+        seller_type = _normalize_seller_type(t.get("seller_type"))
         if seller_type == "DIRECT_AIRLINE":
             has_direct = True
         else:
@@ -1345,14 +1345,14 @@ def evaluate_itinerary(
         if orig_price is None or not ccy:
             reasons.append(f"INCOMPLETE_TICKET_PRICE_{t_idx + 1}")
             price_and_fx_complete = False
-            evaluated_tickets.append({**t, "effective_tier": tier_raw, "total_cny": None})
+            evaluated_tickets.append({**t, "seller_type": seller_type, "effective_tier": tier_raw, "total_cny": None})
             continue
 
         orig_dec = _safe_decimal(orig_price)
         if orig_dec is None or orig_dec <= 0:
             reasons.append(f"INVALID_TICKET_PRICE_{t_idx + 1}")
             price_and_fx_complete = False
-            evaluated_tickets.append({**t, "effective_tier": tier_raw, "total_cny": None})
+            evaluated_tickets.append({**t, "seller_type": seller_type, "effective_tier": tier_raw, "total_cny": None})
             continue
 
         # Baggage & mandatory fees
@@ -1360,7 +1360,7 @@ def evaluate_itinerary(
         if mandatory_fee_dec is None or mandatory_fee_dec < 0:
             reasons.append(f"INVALID_MANDATORY_FEE_{t_idx + 1}")
             price_and_fx_complete = False
-            evaluated_tickets.append({**t, "effective_tier": tier_raw, "total_cny": None})
+            evaluated_tickets.append({**t, "seller_type": seller_type, "effective_tier": tier_raw, "total_cny": None})
             continue
 
         baggage_fee_orig = t.get("requested_baggage_fee_orig")
@@ -1375,7 +1375,7 @@ def evaluate_itinerary(
                 if bag_dec is None or bag_dec < 0:
                     reasons.append(f"INVALID_BAGGAGE_FEE_{t_idx + 1}")
                     price_and_fx_complete = False
-                    evaluated_tickets.append({**t, "effective_tier": tier_raw, "total_cny": None})
+                    evaluated_tickets.append({**t, "seller_type": seller_type, "effective_tier": tier_raw, "total_cny": None})
                     continue
                 bag_add = bag_dec
         else:
@@ -1387,13 +1387,14 @@ def evaluate_itinerary(
         if t_cny is None:
             reasons.append(f"MISSING_RELIABLE_FX_{ccy}")
             price_and_fx_complete = False
-            evaluated_tickets.append({**t, "effective_tier": tier_raw, "total_cny": None})
+            evaluated_tickets.append({**t, "seller_type": seller_type, "effective_tier": tier_raw, "total_cny": None})
             continue
 
         ticket_total_cny += t_cny
         evaluated_tickets.append(
             {
                 **t,
+                "seller_type": seller_type,
                 "effective_tier": tier_raw,
                 "orig_sum": str(t_orig_sum),
                 "total_cny": str(t_cny.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
@@ -1584,15 +1585,38 @@ def has_pending_transit_visa(item: dict[str, Any]) -> bool:
     return "⚠" in str(item.get("visa_note") or "")
 
 
+_DIRECT_AIRLINE_SELLER_TYPE_ALIASES: frozenset[str] = frozenset({
+    "DIRECT_AIRLINE", "AIRLINE", "AIRLINE_DIRECT", "DIRECT", "CARRIER",
+})
+
+
+def _normalize_seller_type(raw: Any) -> str:
+    st = str(raw or "OTA").strip().upper()
+    if not st:
+        return "OTA"
+    if st in _DIRECT_AIRLINE_SELLER_TYPE_ALIASES:
+        return "DIRECT_AIRLINE"
+    return st
+
+
+_CHECKED_BAG_NO_FEE_PHRASE_RE = re.compile(
+    r"(?:\b(?:at\s+)?no\s+(?:extra|additional)?\s*(?:fee|charge|cost)s?\b|\bwithout\s+(?:extra|additional)?\s*(?:fee|charge)s?\b|"
+    r"无额外(?:费用|收费)|免(?:额外)?收费|不另收费)",
+    re.IGNORECASE,
+)
 _CHECKED_BAG_NEGATIVE_RE = re.compile(
     r"(不含(?:免费)?托运|无(?:免费)?托运|未含(?:免费)?托运|没有(?:免费)?托运|"
-    r"托运(?:需|要)?(?:另(?:购|买|付|收费)|付费|收费|自理|额外|按)|"
+    r"托运(?:行李)?(?:需|要)?(?:另(?:购|买|付|收费|行付费)|付费|收费|自理|额外|按)|"
     r"(?:加购|另购|需加购|可加购|额外加购)\s*(?:\d+\s*[×x*]\s*)?\d*\s*(?:kg|件|pc|pcs)?\s*(?:托运|checked|hold)|"
-    r"(?:托运(?:行李)?|checked(?:\s*(?:bag(?:gage)?|luggage))?|hold\s*bag(?:gage)?)\s*[:：]?\s*(?:(?:\d+\s*[×x*]\s*)?\d+\s*(?:kg|件|pc|pcs)?\s*)?[\(（]\s*(?:付费|另付费|另付|收费|另购|需付费|paid|extra)\s*[\)）]|"
-    r"(?:\d+\s*[×x*]\s*)?\d+\s*kg\s*(?:托运|checked|hold\s*bag(?:gage)?)\s*[\(（]\s*(?:付费|另付费|另付|收费|另购|需付费|paid|extra)\s*[\)）]|"
+    r"(?:托运(?:行李)?|checked(?:\s*(?:bag(?:gage)?|luggage))?|hold(?:\s*bag(?:gage)?)?)\s*[:：]?\s*(?:(?:\d+\s*[×x*]\s*)?\d+\s*(?:kg|件|pc|pcs)?\s*)?[\(（][^\)）]*(?:付费|另付费|另付|收费|另购|需付费|需另行付费|不含|不包含|paid|fee|extra|surcharge|charged|not\s+included|excluded|not\s+free|(?:€|\$|£|¥|￥|CNY|EUR|USD|GBP|HK\$|US\$)\s*\d|\d+\s*(?:元|EUR|USD|GBP|CNY))[^\)）]*[\)）]|"
+    r"(?:\d+\s*[×x*]\s*)?\d+\s*kg\s*(?:托运|checked(?:\s*(?:bag(?:gage)?|luggage))?|hold(?:\s*bag(?:gage)?)?)\s*[\(（][^\)）]*(?:付费|另付费|另付|收费|另购|需付费|需另行付费|不含|不包含|paid|fee|extra|surcharge|charged|not\s+included|excluded|not\s+free|(?:€|\$|£|¥|￥|CNY|EUR|USD|GBP|HK\$|US\$)\s*\d|\d+\s*(?:元|EUR|USD|GBP|CNY))[^\)）]*[\)）]|"
+    r"(?:托运(?:行李)?|checked(?:\s*(?:bag(?:gage)?|luggage))?|hold(?:\s*bag(?:gage)?)?)\b[^|;；\n]*(?:\bfor\s+a\s+fee\b|\bat\s+a\s+fee\b|\bfee\s+applies\b|\badditional\s+fee\b|\bextra\s+fee\b|\bsurcharge\b|\bpaid\b|\bnot\s+included\b|\bexcluded\b|\bnot\s+free\b|需另(?:行)?付费|需付费|另付费|另收费)|"
     r"仅随身|仅手提|需核实\s*OTA|"
-    r"(?<!\d)0\s*(?:(?:件|pc|pcs|piece)\s*)?(?:[×x*]?\s*\d+\s*kg\s*)?(?:件|pc|pcs|kg)?\s*(?:免费)?(?:托运|(?:free\s+)?checked|hold\s*bag)|"
-    r"no\s+(?:free\s+)?(?:checked|hold)|paid\s+(?:checked|hold)|(?:checked|hold)\s+bag(?:gage)?\s*[:：]?\s*(?:paid|not\s+included|extra|none|0)|"
+    r"(?<!\d)0\s*(?:(?:件|pc|pcs|piece)\s*)?(?:[×x*]?\s*\d+\s*kg\s*)?(?:件|pc|pcs|kg)?\s*(?:免费)?(?:托运|(?:free\s+)?(?:checked|hold(?:\s*bag(?:gage)?)?))|"
+    r"(?:checked|hold)(?:\s+(?:bag(?:gage)?|luggage))?\s*[:：]?\s*0\s*(?:[×x*]\s*\d+\s*kg|pc|pcs|kg|件)?\b|"
+    r"no\s+(?:free\s+)?(?:checked|hold)|paid\s+(?:checked|hold)|"
+    r"(?:checked|hold)(?:\s+(?:bag(?:gage)?|luggage))?\s*[:：]\s*(?:paid|not\s+included|extra|none|0\b)|"
+    r"(?:checked|hold)\s+bag(?:gage)?\s*[:：]?\s*(?:paid|not\s+included|extra|none|0\b)|"
     r"hold\s*bag(?:gage)?\s*not\s+included|(?:hand|cabin|carry[\s-]?on)\s+bag(?:gage)?\s+only|personal\s+item\s+only|"
     r"light\s*fare\s*\(?no\s*bag)",
     re.IGNORECASE,
@@ -1604,38 +1628,123 @@ _CHECKED_BAG_POSITIVE_RE = re.compile(
     r"含\s*[1-9]\d*\s*件\s*(?:[1-9]\d*\s*kg\s*)?(?:免费)?托运|"
     r"(?:[1-9]\d*\s*[×x*]\s*)?[1-9]\d*\s*kg\s*(?:免费)?托运|"
     r"[1-9]\d*\s*(?:件|pc|pcs)\s*(?:[×x*]?\s*[1-9]\d*\s*kg\s*)?(?:免费)?托运|"
+    r"(?:checked|hold)\s*(?:bag(?:gage)?|luggage)?\s*[:：]\s*(?:(?:[1-9]\d*\s*(?:pc|pcs|pieces?)?\s*[×x*]?\s*)?[1-9]\d*\s*kg|[1-9]\d*\s*(?:pc|pcs|pieces?)|(?:is\s+)?included|free|yes\b)|"
     r"(?:checked|hold)\s*(?:bag(?:gage)?|luggage)\s*[:：]?\s*(?:(?:[1-9]\d*\s*(?:pc|pcs|pieces?)?\s*[×x*]?\s*)?[1-9]\d*\s*kg|[1-9]\d*\s*(?:pc|pcs|pieces?)|(?:is\s+)?included|free)|"
     r"free\s+(?:checked|hold)|"
     r"[1-9]\d*\s*(?:(?:pc|pcs|pieces?)\s*)?(?:free\s+)?(?:checked|hold)\s*(?:bags?|baggage|luggage)|"
     r"[1-9]\d*\s*(?:pc|pcs|pieces?)\s*(?:free\s+)?(?:checked|hold)|"
-    r"(?:[1-9]\d*\s*(?:pc|pcs|pieces?)?\s*[×x*]?\s*)?[1-9]\d*\s*kg\s*(?:checked|hold\s*bag(?:gage)?))",
+    r"(?:[1-9]\d*\s*(?:pc|pcs|pieces?)?\s*[×x*]?\s*)?[1-9]\d*\s*kg\s*(?:free\s+)?(?:checked|hold)(?:\s*bag(?:gage)?)?)",
     re.IGNORECASE,
 )
-_CHECKED_BAG_ADDON_ONLY_RE = re.compile(
-    r"[\(（][^\)）]*(?:\+|加)\s*[^\)）]*(?:托运|checked|hold\s*bag)[^\)）]*[\)）]",
+_CHECKED_BAG_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:[|;；\n]+|[,，]\s*(?=(?:\+|加购|另购|可加购|需加购|额外加购|第\s*[2-9]|second\b|2nd\b|3rd\b|add\s+|optional\s+|(?:extra|additional)\s+(?:checked|hold|bag|luggage|fee|\d)|fee\s+applies|fees\s+apply|charges\s+apply|checked\s*bag|hold\s*bag|carry[\s-]?on)))",
     re.IGNORECASE,
 )
+_CHECKED_BAG_PRICE_TOKEN_RE = re.compile(
+    r"(?:(?:JP¥|HK\$|US\$|A\$|C\$|S\$|NT\$|€|\$|£|¥|￥|CNY|RMB|EUR|USD|GBP|JPY|HKD|SGD|AUD|CAD|CHF|KRW|TWD|THB|MYR)\s*\d|"
+    r"\d+(?:\.\d+)?\s*(?:元|円|块|(?:CNY|RMB|EUR|USD|GBP|JPY|HKD|SGD|AUD|CAD|CHF|KRW|TWD|THB|MYR)\b))",
+    re.IGNORECASE,
+)
+_CHECKED_BAG_FREE_HINT_RE = re.compile(r"\b(?:free|included)\b|免费|全含|已含", re.IGNORECASE)
+_CHECKED_BAG_2ND_OR_EXTRA_BAG_RE = re.compile(
+    r"(?:\b(?:second|2nd|3rd)\b|第\s*[2-9]\s*(?:件|个)?|"
+    r"\b(?:extra|additional)\s+(?:checked|hold|bag(?:gage)?|luggage|\d)|"
+    r"(?:额外|另行)?加购\s*(?:第\s*[2-9]|额外|多))",
+    re.IGNORECASE,
+)
+_CHECKED_BAG_EXTRA_BAG_CLAUSE_RE = re.compile(
+    r"^\s*(?:加购|另购|可加购|需加购|额外加购|add\s+|optional\s+|second\s+|2nd\s+|3rd\s+|第\s*[2-9]\s*(?:件|个)?|(?:extra|additional)\s+(?:checked|hold|bag(?:gage)?|luggage|\d))",
+    re.IGNORECASE,
+)
+_CHECKED_BAG_FEE_APPLIES_RE = re.compile(
+    r"(?:\b(?:additional\s+fee|extra\s+fee|fee\s+applies|fees\s+apply|charges\s+apply|for\s+a\s+fee|subject\s+to\s+fee|not\s+free|paid\s+(?:checked|hold|bag(?:gage)?|luggage))\b|"
+    r"另收费|需另付|需付费|另付费|额外收费|收取费用|收费托运|付费托运)",
+    re.IGNORECASE,
+)
+_CHECKED_BAG_PAREN_RE = re.compile(r"[\(（][^\)）]*[\)）]")
+_CHECKED_BAG_PAREN_ADDON_HINT_RE = re.compile(
+    r"(?:加购|另购|加\s*\d|add\s+|optional\s+|\+\s*(?:(?:JP¥|HK\$|US\$|A\$|C\$|S\$|NT\$|€|\$|£|¥|￥|CNY|RMB|EUR|USD|GBP|JPY|HKD|SGD|AUD|CAD|CHF|KRW|TWD|THB|MYR)\s*\d|\d+(?:\.\d+)?\s*(?:元|円|块|(?:CNY|RMB|EUR|USD|GBP|JPY|HKD|SGD|AUD|CAD|CHF|KRW|TWD|THB|MYR)\b)))",
+    re.IGNORECASE,
+)
+_CHECKED_BAG_BAG_NOUN_RE = re.compile(r"(?:托运|checked|hold(?:\s*bag)?|bag(?:gage)?|luggage)", re.IGNORECASE)
 _CARRYON_ONLY_HINT_RE = re.compile(
     r"(手提|随身|登机箱|cabin|carry[\s-]?on|hand\s*bag|personal)",
     re.IGNORECASE,
 )
 
 
+def _strip_safe_addon_parens(clause: str) -> str:
+    """Strip ONLY parentheticals that describe a 2nd/extra bag add-on OR an add-on bag attached to a non-checked clause.
+    NEVER strips a primary-bag price parenthetical like `Checked: 20kg (+¥350)` or `Checked: 20kg (JPY 3500)`."""
+    if "(" not in clause and "（" not in clause:
+        return clause
+    outside = _CHECKED_BAG_PAREN_RE.sub("", clause).strip()
+    outside_is_checked = bool(_CHECKED_BAG_POSITIVE_RE.search(outside))
+
+    def _repl(m: re.Match[str]) -> str:
+        p = m.group(0)
+        if _CHECKED_BAG_2ND_OR_EXTRA_BAG_RE.search(p):
+            return ""
+        if not outside_is_checked and _CHECKED_BAG_PAREN_ADDON_HINT_RE.search(p) and _CHECKED_BAG_BAG_NOUN_RE.search(p):
+            return ""
+        return p
+
+    return _CHECKED_BAG_PAREN_RE.sub(_repl, clause).strip()
+
+
+def _is_addon_bag_clause(clause: str) -> bool:
+    """Return True iff clause describes a paid/2nd/extra add-on bag (never a free primary checked bag or primary fee warning)."""
+    if _CHECKED_BAG_2ND_OR_EXTRA_BAG_RE.search(clause):
+        return True
+    if _CHECKED_BAG_EXTRA_BAG_CLAUSE_RE.search(clause):
+        return True
+    if clause.lstrip().startswith("+"):
+        has_price = bool(_CHECKED_BAG_PRICE_TOKEN_RE.search(clause))
+        has_paid_or_2nd = bool(
+            re.search(
+                r"\b(?:paid|fee|surcharge|extra|additional|second|2nd|optional|add)\b|加购|另购|另付|收费|付费|第\s*[2-9]",
+                clause,
+                re.IGNORECASE,
+            )
+        )
+        if has_price or (has_paid_or_2nd and not _CHECKED_BAG_FREE_HINT_RE.search(clause)):
+            return True
+    return False
+
+
 def ticket_has_checked_baggage(ticket: dict[str, Any]) -> bool:
-    """Deterministically check whether a single ticket explicitly includes free checked baggage."""
+    """Deterministically check whether a single ticket explicitly includes free checked baggage (clause-aware)."""
     explicit = ticket.get("checked_baggage_included")
     if isinstance(explicit, bool):
         return explicit
     raw = str(ticket.get("baggage_summary") or "").strip()
     if raw:
-        # Strip parenthetical optional paid add-on hints like '(+¥794加20kg托运)' or '(+€55 20kg checked)' before matching
-        cleaned = _CHECKED_BAG_ADDON_ONLY_RE.sub("", raw).strip()
-        if _CHECKED_BAG_NEGATIVE_RE.search(cleaned):
-            return False
-        if _CHECKED_BAG_POSITIVE_RE.search(cleaned):
+        saw_positive = False
+        saw_carryon_only = False
+        saw_addon_only = False
+        for raw_clause in _CHECKED_BAG_CLAUSE_SPLIT_RE.split(raw):
+            clause = raw_clause.strip()
+            if not clause:
+                continue
+            cleaned = _strip_safe_addon_parens(clause)
+            if not cleaned or _is_addon_bag_clause(cleaned):
+                saw_addon_only = True
+                continue
+            neg_check_str = _CHECKED_BAG_NO_FEE_PHRASE_RE.sub("", cleaned)
+            if _CHECKED_BAG_NEGATIVE_RE.search(neg_check_str):
+                return False
+            if _CHECKED_BAG_FEE_APPLIES_RE.search(neg_check_str):
+                return False
+            if _CHECKED_BAG_POSITIVE_RE.search(cleaned):
+                if _CHECKED_BAG_PRICE_TOKEN_RE.search(neg_check_str):
+                    return False
+                saw_positive = True
+                continue
+            if _CARRYON_ONLY_HINT_RE.search(cleaned):
+                saw_carryon_only = True
+        if saw_positive:
             return True
-        # If baggage_summary is present and mentions only carry-on/hand baggage (no checked mention), do NOT treat requested_baggage_included as checked!
-        if _CARRYON_ONLY_HINT_RE.search(cleaned):
+        if saw_carryon_only or saw_addon_only:
             return False
     return ticket.get("requested_baggage_included") is True
 
@@ -1945,7 +2054,7 @@ def _dedup_and_annotate_group(
             or (
                 winner["seller_type_summary"] not in ("DIRECT_AIRLINE", "MIXED")
                 and g["seller_type_summary"] == "MIXED"
-                and any(str(t.get("seller_type") or "").upper() == "DIRECT_AIRLINE" for t in (g.get("tickets") or []))
+                and any(_normalize_seller_type(t.get("seller_type")) == "DIRECT_AIRLINE" for t in (g.get("tickets") or []))
             )
         ]
         if direct_candidates:
@@ -2086,7 +2195,7 @@ def canonical_source_family(seller: str, seller_type: str = "") -> str:
     """Normalize raw ticket seller string into an independent canonical source family for dual-source verification."""
     s = str(seller or "").strip()
     low = s.lower()
-    st = str(seller_type or "").strip().upper()
+    st = _normalize_seller_type(seller_type) if str(seller_type or "").strip() else ""
     if "kiwi" in low:
         return "Kiwi"
     if "trip.com" in low or "ctrip" in low or "携程" in s:

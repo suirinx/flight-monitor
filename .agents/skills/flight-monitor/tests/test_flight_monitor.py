@@ -3409,7 +3409,7 @@ class TestCLISmoke(unittest.TestCase):
             self.assertEqual(len(gf_calls), 1, f"Expected strict 1-shot circuit break, got: {gf_calls}")
             self.assertIn("curr=THB", gf_calls[0])
             st_map = {p["provider"]: p["status"] for p in conc["provider_statuses"]}
-            self.assertEqual(st_map["Google_Flights"], "BLOCKED_BY_CAPTCHA")
+            self.assertEqual(st_map["Google_Flights"], "RATE_LIMITED")
             self.assertEqual(st_map["Kiwi"], "PRICED")
             self.assertEqual(st_map["Ryanair"], "PRICED")
             self.assertEqual(st_map["WizzAir"], "PRICED")
@@ -5357,7 +5357,9 @@ class TestCLISmoke(unittest.TestCase):
         self.assertGreaterEqual(len(trip_sched), 16, "Trip.com coverage must stay comprehensive (>=16 hubs), never shrunk!")
         rules_b = bvp.get("browser_execution_rules") or {}
         self.assertTrue(rules_b.get("forbid_google_clk_redirect"))
-        self.assertTrue(rules_b.get("interleave_gf_and_trip"))
+        self.assertTrue(rules_b.get("post_gf_targeted_trip_com"))
+        self.assertEqual(rules_b.get("trip_com_execution_stage"), "POST_GF_TARGETED")
+        self.assertFalse(rules_b.get("interleave_gf_and_trip"))
         self.assertTrue(rules_b.get("l1_l2_price_only_skip_checkout"))
 
         # 2. P0.2 + P2.1: Cross-carrier codeshare physical dedup (FM870 == MU8640) + auto L3 linking + two-tier outlier label (ZH & zero-CJK EN)
@@ -5820,7 +5822,7 @@ class TestCLISmoke(unittest.TestCase):
             inbound_oneways=[],
         )
         rules_h = plan_hyb.get("browser_execution_rules") or {}
-        self.assertTrue(rules_h.get("stagger_dual_worker_domains"))
+        self.assertFalse(rules_h.get("stagger_dual_worker_domains"))
         self.assertTrue(rules_h.get("forbid_screenshot_on_busy_or_error_page"))
         self.assertEqual(rules_h.get("page_load_timeout_seconds"), 30)
         self.assertIn("30", str(rules_h.get("note") or ""))
@@ -5849,7 +5851,7 @@ class TestCLISmoke(unittest.TestCase):
         self.assertIn("View", str(mdb_a.get("procedure") or ""))
         self.assertIn("pinned", str(mdb_a.get("procedure") or "").lower())
         s2_a = plan_r_a.get("stage2_deep_dive") or {}
-        self.assertTrue(s2_a.get("stagger_dual_worker_domains"))
+        self.assertFalse(s2_a.get("stagger_dual_worker_domains"))
         self.assertTrue(s2_a.get("forbid_screenshot_on_busy_or_error_page"))
         self.assertEqual(s2_a.get("page_load_timeout_seconds"), 30)
 
@@ -6856,48 +6858,62 @@ class TestCLISmoke(unittest.TestCase):
             }],
         })}]}}).encode("utf-8")
 
-        # 4a) 503 -> 200 recovers cleanly in 2 calls (both search_kiwi_direct and _init_kiwi_session)!
-        seq_503_ok = iter([(503, b"Service Unavailable", {}), (200, ok_rpc, {})])
-        calls_503 = []
-        def _http_503_ok(*a: Any, **kw: Any):
-            calls_503.append(1)
-            return next(seq_503_ok)
-        with mock.patch.object(se, "_http_request", side_effect=_http_503_ok), \
+        # 4a) 504 gateway timeout -> 200 recovers cleanly in 2 calls (both search_kiwi_direct and _init_kiwi_session), with 15-30s backoff!
+        seq_504_ok = iter([(504, b"Gateway Timeout", {}), (200, ok_rpc, {})])
+        calls_504 = []
+        def _http_504_ok(*a: Any, **kw: Any):
+            calls_504.append(1)
+            return next(seq_504_ok)
+        with mock.patch.object(se, "_http_request", side_effect=_http_504_ok), \
              mock.patch.object(se.time, "sleep") as m_sleep:
             r_rec = se.search_kiwi_direct("PVG", "MAD", "2027-02-05", session_id="sid-test")
         self.assertEqual(r_rec["status"], "PRICED", r_rec)
-        self.assertEqual(len(calls_503), 2)
+        self.assertEqual(len(calls_504), 2)
         m_sleep.assert_called_once()
+        self.assertGreaterEqual(m_sleep.call_args[0][0], 15.0)
+        self.assertLessEqual(m_sleep.call_args[0][0], 30.0)
 
-        seq_init_503 = iter([(503, b"Service Unavailable", {}), (200, b"{}", {"mcp-session-id": "sid-recovered"})])
-        with mock.patch.object(se, "_http_request", side_effect=lambda *a, **kw: next(seq_init_503)), \
+        seq_init_504 = iter([(504, b"Gateway Timeout", {}), (200, b"{}", {"mcp-session-id": "sid-recovered"})])
+        with mock.patch.object(se, "_http_request", side_effect=lambda *a, **kw: next(seq_init_504)), \
              mock.patch.object(se.time, "sleep") as m_sleep_i:
             st_init, sid_init = se._init_kiwi_session(timeout=5.0)
         self.assertEqual((st_init, sid_init), (200, "sid-recovered"))
         m_sleep_i.assert_called_once()
 
-        # 4b) 503 -> 503 stops after 1 retry (2 total calls, FAILED)
-        calls_503_fail = []
-        def _http_503_fail(*a: Any, **kw: Any):
-            calls_503_fail.append(1)
-            return (503, b"Service Unavailable", {})
-        with mock.patch.object(se, "_http_request", side_effect=_http_503_fail), \
+        # 4b) 504 -> 504 stops after 1 retry (2 total calls, TIMEOUT_RETRY_EXHAUSTED); plain 503 does NOT retry (1 call, FAILED)
+        calls_504_fail = []
+        def _http_504_fail(*a: Any, **kw: Any):
+            calls_504_fail.append(1)
+            return (504, b"Gateway Timeout", {})
+        with mock.patch.object(se, "_http_request", side_effect=_http_504_fail), \
              mock.patch.object(se.time, "sleep") as m_sleep2:
             r_fail = se.search_kiwi_direct("PVG", "MAD", "2027-02-05", session_id="sid-test")
-        self.assertEqual(r_fail["status"], "FAILED")
-        self.assertEqual(len(calls_503_fail), 2)
+        self.assertEqual(r_fail["status"], "TIMEOUT_RETRY_EXHAUSTED")
+        self.assertEqual(len(calls_504_fail), 2)
         m_sleep2.assert_called_once()
 
-        # 4c) 403 and 429 MUST NEVER retry (1 call only, BLOCKED_BY_CAPTCHA!)
-        for blocked_code in (403, 429):
+        calls_503_once = []
+        with mock.patch.object(se, "_http_request", side_effect=lambda *a, **kw: (calls_503_once.append(1) or (503, b"Service Unavailable", {}))), \
+             mock.patch.object(se.time, "sleep") as m_sleep503:
+            r_503 = se.search_kiwi_direct("PVG", "MAD", "2027-02-05", session_id="sid-test")
+        self.assertEqual(r_503["status"], "FAILED")
+        self.assertEqual(len(calls_503_once), 1)
+        m_sleep503.assert_not_called()
+
+        # 4c) Plain 403 -> BLOCKED_BY_ACCESS_DENIED, plain 429 -> RATE_LIMITED, challenge body -> BLOCKED_BY_CAPTCHA (ALL zero retry!)
+        for blocked_code, expected_st, body_b in (
+            (403, "BLOCKED_BY_ACCESS_DENIED", b"Forbidden"),
+            (429, "RATE_LIMITED", b"Too Many Requests"),
+            (403, "BLOCKED_BY_CAPTCHA", b"<html>Please complete the CAPTCHA</html>"),
+        ):
             calls_blk = []
-            def _http_blk(*a: Any, _c=blocked_code, **kw: Any):
+            def _http_blk(*a: Any, _c=blocked_code, _b=body_b, **kw: Any):
                 calls_blk.append(1)
-                return (_c, b"Blocked", {})
+                return (_c, _b, {})
             with mock.patch.object(se, "_http_request", side_effect=_http_blk), \
                  mock.patch.object(se.time, "sleep") as m_sleep_b:
                 r_blk = se.search_kiwi_direct("PVG", "MAD", "2027-02-05", session_id="sid-test")
-            self.assertEqual(r_blk["status"], "BLOCKED_BY_CAPTCHA")
+            self.assertEqual(r_blk["status"], expected_st)
             self.assertEqual(len(calls_blk), 1, f"HTTP {blocked_code} MUST NEVER retry!")
             m_sleep_b.assert_not_called()
 
@@ -7198,13 +7214,13 @@ class TestCLISmoke(unittest.TestCase):
             inbound_oneways=[],
         )
         trip_hubs_rev = [x["hub"] for x in bvp_rev["trip_com_interleaved_schedule"]]
-        self.assertEqual(len(trip_hubs_rev), 24)
-        self.assertEqual(len(set(trip_hubs_rev)), 24, "Trip.com hubs must be deduplicated")
+        self.assertEqual(len(trip_hubs_rev), 20)
+        self.assertEqual(len(set(trip_hubs_rev)), 20, "Trip.com hubs must be deduplicated")
         eu_core_set = set(se.REGION_PRESETS["EUROPE_CORE"])
         missing_core_rev = eu_core_set - set(trip_hubs_rev)
         self.assertEqual(missing_core_rev, set(), f"EUROPE_CORE hubs MUST NOT be crowded out: missing {missing_core_rev}")
-        for d_hub, _ in diverse_noncore_hubs:
-            self.assertIn(d_hub, trip_hubs_rev, f"Diverse-trunk non-core hub {d_hub} must beat 4th+ AH3082 feeder!")
+        # Under R1 <=20-hub cap: 16 EUROPE_CORE + <=3 AH3082 feeders + 1 diverse non-core winner (ARN beats 4th+ AH3082 feeder!)
+        self.assertIn("ARN", trip_hubs_rev, "Top diverse-trunk non-core hub ARN must beat 4th+ AH3082 feeder!")
         noncore_alg_in = [h for h in trip_hubs_rev if h in set(non_core_alg_hubs)]
         self.assertEqual(len(noncore_alg_in), 3, f"Non-core AH3082 feeders must be capped at exactly 3 (got {noncore_alg_in})!")
         rules_rev = bvp_rev["browser_execution_rules"]
@@ -7724,7 +7740,7 @@ class TestCLISmoke(unittest.TestCase):
 
         with mock.patch.object(se, "_http_request", side_effect=_fake_fb_429):
             r_fb429 = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", skip_init=True)
-        self.assertEqual(r_fb429["status"], "BLOCKED_BY_CAPTCHA")
+        self.assertEqual(r_fb429["status"], "RATE_LIMITED")
         self.assertEqual(fb_429_seq, ["tools/call", "initialize"])
 
         # Shared expired session returning 404 -> re-init -> retry ONCE with refreshed session id
@@ -7786,7 +7802,7 @@ class TestCLISmoke(unittest.TestCase):
 
         def _fake_k429_p25(*a: Any, **kw: Any) -> dict[str, Any]:
             cb_p25["n"] += 1
-            return {"provider": "Kiwi", "status": "BLOCKED_BY_CAPTCHA", "itineraries": [], "manual_url": "https://kiwi.com/t", "error": "HTTP 429"}
+            return {"provider": "Kiwi", "status": "RATE_LIMITED", "itineraries": [], "manual_url": "https://kiwi.com/t", "error": "HTTP 429"}
 
         with mock.patch.object(se, "_init_kiwi_session", return_value=(429, "")), \
              mock.patch.object(se, "search_kiwi_direct", side_effect=_fake_k429_p25):
@@ -7857,14 +7873,14 @@ class TestCLISmoke(unittest.TestCase):
         with mock.patch.object(se, "_http_request", side_effect=_always_timeout), \
              mock.patch.object(se.time, "sleep") as m_slp_p:
             r_to = se.search_kiwi_direct("PVG", "MAD", "2027-02-07", skip_init=True)
-        self.assertEqual(r_to["status"], "FAILED")
+        self.assertEqual(r_to["status"], "TIMEOUT_RETRY_EXHAUSTED")
         self.assertEqual(pers_att["n"], 2)
         m_slp_p.assert_called_once()
 
         # NEVER retry HTTP 403/429, SSL cert verification errors, or CAPTCHA URLError!
         for blk_exc, expect_status in (
-            (urllib.error.HTTPError("https://mcp.kiwi.com", 429, "Too Many Requests", {}, None), "BLOCKED_BY_CAPTCHA"),
-            (urllib.error.HTTPError("https://mcp.kiwi.com", 403, "Forbidden", {}, None), "BLOCKED_BY_CAPTCHA"),
+            (urllib.error.HTTPError("https://mcp.kiwi.com", 429, "Too Many Requests", {}, None), "RATE_LIMITED"),
+            (urllib.error.HTTPError("https://mcp.kiwi.com", 403, "Forbidden", {}, None), "BLOCKED_BY_ACCESS_DENIED"),
             (urllib.error.URLError("HTTP 429 Too Many Requests"), "FAILED"),
             (urllib.error.URLError("HTTP 403"), "FAILED"),
             (urllib.error.URLError("Cloudflare Turnstile CAPTCHA"), "FAILED"),
@@ -7928,7 +7944,7 @@ class TestCLISmoke(unittest.TestCase):
             top_itineraries=fwd_cx_flood, outbound_oneways=[], inbound_oneways=[],
         )
         trip_p03 = [x["hub"] for x in bvp_p03["trip_com_interleaved_schedule"]]
-        self.assertEqual(len(trip_p03), 24)
+        self.assertEqual(len(trip_p03), 20)
         self.assertEqual(set(se.REGION_PRESETS["EUROPE_CORE"]) - set(trip_p03), set())
         cx297_all_noncore = set(cx369_dests + cx327_dests)
         cx297_picked = [h for h in trip_p03 if h in cx297_all_noncore]
@@ -7936,8 +7952,7 @@ class TestCLISmoke(unittest.TestCase):
             len(cx297_picked), 3,
             f"CX369+CX297 and CX327+CX297 share ONE intercontinental trunk CX297 -> combined cap MUST be 3, got {cx297_picked}!",
         )
-        for d_h, _, _ in div5:
-            self.assertIn(d_h, trip_p03, f"Diverse non-core hub {d_h} must win remaining slot over 4th+ CX297 feeder!")
+        self.assertIn("BER", trip_p03, "Top diverse non-core hub BER must win remaining slot over 4th+ CX297 feeder!")
 
         # Reverse-direction symmetric P0-3 check: EUROPE->PVG/SHA 3-leg (hub->MAD->HKG[CX296 780m]->PVG/SHA[CX368/CX360 160m])
         rev_cx_flood: list[dict[str, Any]] = []
@@ -7970,47 +7985,54 @@ class TestCLISmoke(unittest.TestCase):
             len(rev_cx296_picked), 3,
             f"Reverse CX296+CX368 and CX296+CX360 share ONE trunk CX296 -> combined cap MUST be 3, got {rev_cx296_picked}!",
         )
-        for o_h, _, _ in div5:
-            self.assertIn(o_h, trip_rev_p03, f"Reverse diverse hub {o_h} must win slot over 4th+ CX296 feeder!")
+        self.assertIn("BER", trip_rev_p03, "Reverse top diverse hub BER must win slot over 4th+ CX296 feeder!")
 
-        # P0-3 edge cases: bool duration_min=True MUST NOT score as 1.0 min, and partial short-feeder-only duration
-        # MUST fall back safely instead of picking a 155m feeder over an unknown-duration long-haul leg!
-        edge_p03: list[dict[str, Any]] = []
-        bool_dests = ["STN", "EDI", "MAN", "DUB", "LTN"]
-        partial_dests = ["SOF", "VCE", "NAP", "OPO", "OTP"]
-        for idx_e, d_e in enumerate(bool_dests):
-            # duration_min=True on long-haul CX297 + valid timestamps -> MUST fall through to 890m UTC diff, NOT 1.0m!
-            edge_p03.append(_mk_seg25(f"bool-dur-{d_e}", [
+        # P0-3 edge cases (verified separately under R1 <=20-hub cap: 16 core + 3 capped trunk + 1 diverse = 20):
+        # (a) bool duration_min=True MUST NOT score as 1.0 min
+        bool_dests = ["EDI", "MAN", "DUB", "HEL", "OSL"]
+        edge_bool_p03: list[dict[str, Any]] = [
+            _mk_seg25(f"bool-dur-{d_e}", [
                 {"operating_flight_no": "CX369", "dep_iata": "PVG", "arr_iata": "HKG", "duration_min": 185},
                 {"operating_flight_no": "CX297", "dep_iata": "HKG", "arr_iata": "MAD", "duration_min": True,
                  "dep_local": "2027-02-08T12:40:00", "arr_local": "2027-02-08T20:30:00"},
                 {"operating_flight_no": f"FR{800+idx_e}", "dep_iata": "MAD", "arr_iata": d_e, "duration_min": 155},
-            ], str(2500 + idx_e * 10)))
-        # Partial duration: known 155m feeder + unknown long-haul on 2-leg forward (PVG->MAD[CA907, no dur/tz] -> dest[FR9xx, 155m])
-        # MUST fall back to segs_x[0] (CA907) instead of picking unique FR9xx feeders!
-        for idx_p, d_p in enumerate(partial_dests):
-            edge_p03.append(_mk_seg25(f"part-dur-{d_p}", [
-                {"operating_flight_no": "CA907", "dep_iata": "PVG", "arr_iata": "MAD"},
-                {"operating_flight_no": f"FR{900+idx_p}", "dep_iata": "MAD", "arr_iata": d_p, "duration_min": 155},
-            ], str(2700 + idx_p * 10)))
-        # 2 diverse non-core hubs below both 5-hub groups -> 16 core + 3 bool + 3 partial + 2 diverse = 24 exact!
-        edge_p03.append(_mk_seg25("edge-ber", [
+            ], str(2500 + idx_e * 10))
+            for idx_e, d_e in enumerate(bool_dests)
+        ]
+        edge_bool_p03.append(_mk_seg25("edge-ber", [
             {"operating_flight_no": "HU490", "dep_iata": "PEK", "arr_iata": "BER", "duration_min": 640},
         ], "2950"))
-        edge_p03.append(_mk_seg25("edge-zrh", [
-            {"operating_flight_no": "LX189", "dep_iata": "PVG", "arr_iata": "ZRH", "duration_min": 760},
-        ], "2960"))
-        bvp_edge_p03 = se.build_browser_verification_plan(
+        bvp_edge_bool = se.build_browser_verification_plan(
             origins=["PVG", "SHA"], destinations=list(se.REGION_PRESETS["EUROPE"]),
             departure_date="2027-02-05", departure_date_end="2027-02-07", return_date=None,
             cabin="ECONOMY", adults=1, currency="CNY",
-            top_itineraries=edge_p03, outbound_oneways=[], inbound_oneways=[],
+            top_itineraries=edge_bool_p03, outbound_oneways=[], inbound_oneways=[],
         )
-        trip_edge_p03 = [x["hub"] for x in bvp_edge_p03["trip_com_interleaved_schedule"]]
-        self.assertEqual(len([h for h in trip_edge_p03 if h in set(bool_dests)]), 3)
-        self.assertEqual(len([h for h in trip_edge_p03 if h in set(partial_dests)]), 3)
-        self.assertIn("BER", trip_edge_p03, "BER must win remaining slot once bool-duration & partial-duration trunks are capped at 3!")
-        self.assertIn("ZRH", trip_edge_p03, "ZRH must win remaining slot once bool-duration & partial-duration trunks are capped at 3!")
+        trip_edge_bool = [x["hub"] for x in bvp_edge_bool["trip_com_interleaved_schedule"]]
+        self.assertEqual(len([h for h in trip_edge_bool if h in set(bool_dests)]), 3)
+        self.assertIn("BER", trip_edge_bool, "BER must win remaining slot once bool-duration trunk is capped at 3!")
+
+        # (b) Partial short-feeder-only duration MUST fall back safely to segs_x[0] (CA907)
+        partial_dests = ["SOF", "VCE", "NAP", "OPO", "OTP"]
+        edge_part_p03: list[dict[str, Any]] = [
+            _mk_seg25(f"part-dur-{d_p}", [
+                {"operating_flight_no": "CA907", "dep_iata": "PVG", "arr_iata": "MAD"},
+                {"operating_flight_no": f"FR{900+idx_p}", "dep_iata": "MAD", "arr_iata": d_p, "duration_min": 155},
+            ], str(2700 + idx_p * 10))
+            for idx_p, d_p in enumerate(partial_dests)
+        ]
+        edge_part_p03.append(_mk_seg25("edge-zrh", [
+            {"operating_flight_no": "LX189", "dep_iata": "PVG", "arr_iata": "ZRH", "duration_min": 760},
+        ], "2960"))
+        bvp_edge_part = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"], destinations=list(se.REGION_PRESETS["EUROPE"]),
+            departure_date="2027-02-05", departure_date_end="2027-02-07", return_date=None,
+            cabin="ECONOMY", adults=1, currency="CNY",
+            top_itineraries=edge_part_p03, outbound_oneways=[], inbound_oneways=[],
+        )
+        trip_edge_part = [x["hub"] for x in bvp_edge_part["trip_com_interleaved_schedule"]]
+        self.assertEqual(len([h for h in trip_edge_part if h in set(partial_dests)]), 3)
+        self.assertIn("ZRH", trip_edge_part, "ZRH must win remaining slot once partial-duration trunk is capped at 3!")
 
         # P0-1c: Lightweight stderr progress emits on >=20-job batches when elapsed >=2.0s (never pollutes stdout!)
         import io
@@ -9328,8 +9350,8 @@ class TestCLISmoke(unittest.TestCase):
         proto_h = rules_h.get("short_wave_session_protocol") or {}
         self.assertTrue(proto_h.get("enabled"))
         self.assertEqual(proto_h.get("reset_scope"), "BROWSER_SUBAGENT_LLM_CONTEXT_PER_WAVE")
-        self.assertEqual(proto_h.get("max_gf_batches_per_wave"), 3)
-        self.assertEqual(proto_h.get("max_trip_hubs_per_wave"), 6)
+        self.assertEqual(proto_h.get("max_gf_batches_per_wave"), 2)
+        self.assertEqual(proto_h.get("max_trip_hubs_per_wave"), 4)
         self.assertEqual(proto_h.get("max_l3_candidates_per_wave"), 2)
         self.assertTrue(proto_h.get("atomic_hub_date_window"))
         self.assertTrue(proto_h.get("persist_each_wave_json_immediately"))
@@ -9502,6 +9524,7 @@ class TestCLISmoke(unittest.TestCase):
                     "blocked_or_failed_units": [{"unit": "trip:LHR:2027-02-11", "reason": "BLOCKED_BY_CAPTCHA"}],
                     "trip_hubs_checked": ["SOF", "LHR"],
                     "trip_filter_reset_confirmed": True,
+                    "trip_standard_adult_confirmed": True,
                     "multi_day_window_complete": True,
                 },
             }, ensure_ascii=False), encoding="utf-8")
@@ -9769,7 +9792,6 @@ class TestCLISmoke(unittest.TestCase):
             #   + Base pruned itinerary with same id "survive-id" doesn't rename surviving extra itinerary!
             w_clean1 = root / "w_clean1.json"
             w_clean1.write_text(json.dumps({
-                "itineraries": [_mk_it("survive-id", "PVG", "BUD", "MU707", "2027-02-11T10:00:00", "2027-02-11T16:00:00", 2300, "Google Flights")],
                 "wave_audit": {
                     "wave_id": "wave_01_gf",
                     "phase": "GF_ROUND_TRIP_L1",
@@ -9787,11 +9809,11 @@ class TestCLISmoke(unittest.TestCase):
                     "uninspected_dates_below_vbest": ["gf:round_trip:VIE:2027-02-13"],
                     "hub_windows_checked": [{"hub": "BUD", "direction": "OUTBOUND", "window_complete": False}],
                 },
+                "itineraries": [_mk_it("survive-id", "PVG", "BUD", "MU707", "2027-02-11T10:00:00", "2027-02-11T16:00:00", 2300, "Google Flights")],
             }, ensure_ascii=False), encoding="utf-8")
 
             w_clean2 = root / "w_clean2.json"
             w_clean2.write_text(json.dumps({
-                "itineraries": [_mk_it("gf-2", "PVG", "PRG", "MU707", "2027-02-11T11:00:00", "2027-02-11T17:00:00", 2250, "Google Flights")],
                 "wave_audit": {
                     "wave_id": "wave_02_gf_followup",
                     "phase": "GF_FOLLOWUP",
@@ -9803,6 +9825,7 @@ class TestCLISmoke(unittest.TestCase):
                     "multi_day_window_complete": True,
                     "hub_windows_checked": [{"hub": "BUD", "direction": "OUT", "window_complete": True}],
                 },
+                "itineraries": [_mk_it("gf-2", "PVG", "PRG", "MU707", "2027-02-11T11:00:00", "2027-02-11T17:00:00", 2250, "Google Flights")],
             }, ensure_ascii=False), encoding="utf-8")
 
             out_c = root / "m_clean.json"
@@ -9950,7 +9973,6 @@ class TestCLISmoke(unittest.TestCase):
             # + R2-P2-2 (date-suffixed single logical batch b2_d1..b2_d4 must NOT trigger WAVE_CAPACITY_EXCEEDED)
             w_r2_ok1 = root / "w_r2_ok1.json"
             w_r2_ok1.write_text(json.dumps({
-                "itineraries": [],
                 "wave_audit": {
                     "wave_id": "wave_01_gf",
                     "phase": "GF_L1",
@@ -9964,13 +9986,27 @@ class TestCLISmoke(unittest.TestCase):
                     ],
                     "multi_day_window_complete": True,
                 },
+                "itineraries": [],
             }, ensure_ascii=False), encoding="utf-8")
 
             w_r2_ok2 = root / "w_r2_ok2.json"
             w_r2_ok2.write_text(json.dumps({
-                "itineraries": [],
                 "wave_audit": {
-                    "wave_id": "wave_02_trip_blocked",
+                    "wave_id": "wave_02_trip_gulfair",
+                    "phase": "TRIP_L1",
+                    "planned_units": ["trip:GF-124:2027-02-11"],
+                    "checked_units": ["trip:GF-124:2027-02-11"],
+                    "trip_filter_reset_confirmed": True,
+                    "trip_standard_adult_confirmed": True,
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_r2_ok3 = root / "w_r2_ok3.json"
+            w_r2_ok3.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_03_trip_blocked",
                     "phase": "TRIP_L1",
                     "planned_units": ["trip:LHR:2027-02-11"],
                     "checked_units": [],
@@ -9978,19 +10014,7 @@ class TestCLISmoke(unittest.TestCase):
                     "trip_filter_reset_confirmed": False,
                     "multi_day_window_complete": True,
                 },
-            }, ensure_ascii=False), encoding="utf-8")
-
-            w_r2_ok3 = root / "w_r2_ok3.json"
-            w_r2_ok3.write_text(json.dumps({
                 "itineraries": [],
-                "wave_audit": {
-                    "wave_id": "wave_03_trip_gulfair",
-                    "phase": "TRIP_L1",
-                    "planned_units": ["trip:GF-124:2027-02-11"],
-                    "checked_units": ["trip:GF-124:2027-02-11"],
-                    "trip_filter_reset_confirmed": True,
-                    "multi_day_window_complete": True,
-                },
             }, ensure_ascii=False), encoding="utf-8")
 
             p_r2_ok = subprocess.run(
@@ -10086,6 +10110,1937 @@ class TestCLISmoke(unittest.TestCase):
             self.assertEqual(p_r2_fo.returncode, 2, p_r2_fo.stdout + p_r2_fo.stderr)
             self.assertEqual(json.loads(out_r2_fo.read_text(encoding="utf-8"))["wave_audit_summary"]["gate_status"], "BLOCKED_BY_GAPS")
             self.assertTrue(any("FATAL_SCHEMA_ERROR" in g for g in json.loads(p_r2_fo.stdout)["wave_audit_summary"]["blocking_gaps"]))
+
+    def test_42_rev29_post_gf_trip_tiered_gf_wave_audit_relaxations_and_cross_wave_align(self) -> None:
+        """Verify R1-R9 + A1-A3: Post-GF Trip.com (<=20 hubs / <=70 views, LCC exclusion, plan-trip-shortlist),
+        GF 3-tier batching, full-CAPTCHA/Explore/LOGIN_WALL/prose wave_audit relaxations, Checked:1x23kg baggage fix,
+        Explore city->IATA/fallback encoding, cross-wave schedule alignment, compact aliases, and AIRLINE seller_type."""
+        import base64
+        import subprocess
+        import urllib.parse
+        import search_engine as se
+        from ranking_engine import ticket_has_checked_baggage
+
+        cli_path = Path(__file__).resolve().parents[1] / "scripts" / "flight_cli.py"
+
+        # --- R1 + R3 + R8: Post-GF Trip.com (<=20 hubs / <=70 views, secondary LCC auto-exclusion), GF 3-tier batching, protocol ---
+        bvp_4d = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"],
+            destinations=list(se.REGION_PRESETS["EUROPE"]),
+            departure_date="2027-02-04",
+            departure_date_end="2027-02-07",
+            return_date=None,
+            cabin="ECONOMY",
+            adults=1,
+            currency="CNY",
+            top_itineraries=[],
+            outbound_oneways=[],
+            inbound_oneways=[],
+        )
+        rules_4d = bvp_4d["browser_execution_rules"]
+        self.assertEqual(rules_4d.get("trip_com_execution_stage"), "POST_GF_TARGETED")
+        self.assertTrue(rules_4d.get("post_gf_targeted_trip_com"))
+        self.assertFalse(rules_4d.get("interleave_gf_and_trip"))
+        self.assertEqual(rules_4d.get("trip_com_max_hubs"), 20)
+        self.assertEqual(rules_4d.get("trip_com_max_total_views"), 70)
+        self.assertEqual(rules_4d.get("trip_com_effective_hub_cap"), 17)  # floor(70 / 4) = 17 -> 68 views <= 70
+        self.assertTrue(rules_4d.get("airline_direct_standard_adult_fare_only"))
+        self.assertTrue(rules_4d.get("non_captcha_timeout_backoff_retry_once"))
+        self.assertTrue(rules_4d.get("gf_tiered_batching"))
+
+        trip_4d = bvp_4d["trip_com_interleaved_schedule"]
+        trip_4d_hubs = [x["hub"] for x in trip_4d]
+        self.assertLessEqual(len(trip_4d_hubs), 17)
+        self.assertLessEqual(len(trip_4d_hubs) * 4, 70)
+        for lcc_ex in ("HHN", "BGY", "LTN", "STN", "TRF", "WMI", "TSF", "CRL"):
+            self.assertNotIn(lcc_ex, trip_4d_hubs, f"Secondary pure-LCC {lcc_ex} must be excluded on EUROPE Trip.com!")
+        # All 16 EUROPE_CORE hubs preserved on 4-day window (17 cap >= 16 core)!
+        self.assertEqual(set(se.REGION_PRESETS["EUROPE_CORE"]) - set(trip_4d_hubs), set())
+        # Pre-encoded per-day Trip.com URLs for 4d short window
+        self.assertIn("trip_com_urls_by_date", trip_4d[0])
+        self.assertEqual(sorted(trip_4d[0]["trip_com_urls_by_date"].keys()), ["2027-02-04", "2027-02-05", "2027-02-06", "2027-02-07"])
+
+        # 3-day window -> min(20, 70//3=23) = 20 hubs (60 views <= 70)
+        bvp_3d = se.build_browser_verification_plan(
+            origins=["PVG", "SHA"],
+            destinations=list(se.REGION_PRESETS["EUROPE"]),
+            departure_date="2027-02-05",
+            departure_date_end="2027-02-07",
+            return_date=None,
+            cabin="ECONOMY",
+            adults=1,
+            currency="CNY",
+            top_itineraries=[],
+            outbound_oneways=[],
+            inbound_oneways=[],
+        )
+        self.assertEqual(len(bvp_3d["trip_com_interleaved_schedule"]), 20)
+        self.assertEqual(bvp_3d["browser_execution_rules"]["trip_com_effective_hub_cap"], 20)
+
+        # Explicit small pool (<=12 hubs) MUST keep user-requested BGY/STN!
+        bvp_explicit = se.build_browser_verification_plan(
+            origins=["PVG"],
+            destinations=["MXP", "BGY", "STN", "MAD"],
+            departure_date="2027-02-05",
+            return_date=None,
+            cabin="ECONOMY",
+            adults=1,
+            currency="CNY",
+            top_itineraries=[],
+            outbound_oneways=[],
+            inbound_oneways=[],
+        )
+        exp_hubs = [x["hub"] for x in bvp_explicit["trip_com_interleaved_schedule"]]
+        self.assertIn("BGY", exp_hubs)
+        self.assertIn("STN", exp_hubs)
+
+        # R8 protocol: multi-day recommends 2 GF batches/wave, single-day allows 3, wave_audit_first_key_required=True
+        proto_md = rules_4d["short_wave_session_protocol"]
+        self.assertEqual(proto_md["max_gf_batches_per_wave"], 2)
+        self.assertTrue(proto_md["wave_audit_first_key_required"])
+        self.assertTrue(proto_md["dynamic_leads_machine_keys_only"])
+        self.assertEqual(proto_md["non_captcha_transient_timeout_max_retries"], 1)
+        proto_1d = bvp_explicit["browser_execution_rules"]["short_wave_session_protocol"]
+        self.assertEqual(proto_1d["max_gf_batches_per_wave"], 3)
+
+        # R3 GF 3-Tier Batching: Mega <=2/batch, Core/Major <=3/batch, Secondary/LCC <=3/batch strictly isolated, 0 hubs lost!
+        gf_batches_4d = bvp_4d["google_flights_batches"]
+        covered_hubs: list[str] = []
+        for b in gf_batches_4d:
+            tier = b.get("tier")
+            dests_b = list(b.get("destinations") or [])
+            covered_hubs.extend(dests_b)
+            self.assertIn(tier, ("TIER1_MEGA", "TIER2_MAJOR", "TIER3_SECONDARY_LCC"), b)
+            if tier == "TIER1_MEGA":
+                self.assertLessEqual(len(dests_b), 2, f"Tier 1 mega-hub batch exceeded 2 hubs: {dests_b}")
+                self.assertTrue(all(h in se.GF_TIER1_MEGA_HUBS for h in dests_b))
+            elif tier == "TIER3_SECONDARY_LCC":
+                self.assertLessEqual(len(dests_b), 3, f"Tier 3 secondary/LCC batch exceeded 3 hubs: {dests_b}")
+                self.assertTrue(all(h in se.GF_TIER3_SECONDARY_LCC_HUBS for h in dests_b))
+                self.assertFalse(any(h in se.GF_TIER1_MEGA_HUBS for h in dests_b))
+            else:
+                self.assertLessEqual(len(dests_b), 3, f"Tier 2 major batch exceeded 3 hubs: {dests_b}")
+                self.assertFalse(any(h in se.GF_TIER1_MEGA_HUBS or h in se.GF_TIER3_SECONDARY_LCC_HUBS for h in dests_b))
+        self.assertEqual(set(covered_hubs), set(se.REGION_PRESETS["EUROPE"]), "Tiered GF batching must preserve all 39 EUROPE hubs!")
+
+        # Reverse-region symmetry check for R3 tiered batching
+        bvp_rev_tier = se.build_browser_verification_plan(
+            origins=list(se.REGION_PRESETS["EUROPE"]),
+            destinations=["PVG", "SHA"],
+            departure_date="2027-02-11",
+            departure_date_end="2027-02-13",
+            return_date=None,
+            cabin="ECONOMY",
+            adults=1,
+            currency="CNY",
+            top_itineraries=[],
+            outbound_oneways=[],
+            inbound_oneways=[],
+        )
+        rev_covered: list[str] = []
+        for rb in bvp_rev_tier["google_flights_batches"]:
+            origs_b = list(rb.get("origins") or [])
+            rev_covered.extend(origs_b)
+            if rb.get("tier") == "TIER1_MEGA":
+                self.assertLessEqual(len(origs_b), 2)
+            else:
+                self.assertLessEqual(len(origs_b), 3)
+        self.assertEqual(set(rev_covered), set(se.REGION_PRESETS["EUROPE"]))
+
+        # --- R5: Checked baggage regex fix (Bug #13: Economy Light | Carry-on: 7kg | Checked: 1x23kg) ---
+        self.assertTrue(ticket_has_checked_baggage({"baggage_summary": "Economy Light | Carry-on: 7kg | Checked: 1x23kg"}))
+        self.assertTrue(ticket_has_checked_baggage({"baggage_summary": "Economy Light | Checked: 23kg"}))
+        self.assertTrue(ticket_has_checked_baggage({"baggage_summary": "Carry-on 7kg; Checked: 1pc"}))
+        self.assertTrue(ticket_has_checked_baggage({"baggage_summary": "Hold: 20kg + Carry-on 8kg"}))
+        self.assertFalse(ticket_has_checked_baggage({"baggage_summary": "Carry-on 7kg | +€55 20kg checked"}))
+        self.assertFalse(ticket_has_checked_baggage({"baggage_summary": "Personal item only; 可加购20kg托运"}))
+        self.assertFalse(ticket_has_checked_baggage({"baggage_summary": "No checked bag (+¥794加20kg托运)"}))
+        self.assertFalse(ticket_has_checked_baggage({"baggage_summary": "Economy Light | Checked: 0"}))
+        self.assertFalse(ticket_has_checked_baggage({"baggage_summary": "Economy Light (No free checked bag)"}))
+        self.assertTrue(ticket_has_checked_baggage({"checked_baggage_included": True, "baggage_summary": "Economy Light"}))
+        self.assertFalse(ticket_has_checked_baggage({"checked_baggage_included": False, "baggage_summary": "Checked: 1x23kg"}))
+
+        # --- R6: build_google_explore_url city->IATA & safe query fallback (Bug #8) ---
+        u_hgh = se.build_google_explore_url("Hangzhou", destination_hint="Europe", depart_date="2027-02-05", one_way=True, currency=None)
+        self.assertIn("tfs=", u_hgh)
+        tfs_hgh = urllib.parse.parse_qs(urllib.parse.urlparse(u_hgh).query)["tfs"][0]
+        raw_hgh = base64.urlsafe_b64decode(tfs_hgh + "=" * (-len(tfs_hgh) % 4))
+        self.assertIn(b"HGH", raw_hgh)
+        self.assertNotIn(b"HANGZHOU", raw_hgh)
+
+        u_hkg = se.build_google_explore_url("Hong Kong", destination_hint="Europe", depart_date="2027-02-05", one_way=True, currency=None)
+        tfs_hkg = urllib.parse.parse_qs(urllib.parse.urlparse(u_hkg).query)["tfs"][0]
+        self.assertIn(b"HKG", base64.urlsafe_b64decode(tfs_hkg + "=" * (-len(tfs_hkg) % 4)))
+
+        u_bjs = se.build_google_explore_url("Beijing", destination_hint="Europe", depart_date="2027-02-05", one_way=True, currency=None)
+        self.assertNotIn("tfs=", u_bjs, "Unverified multi-airport city must fall back to ?q=... instead of invalid type=1 IATA!")
+        self.assertIn("q=Flights%20from%20Beijing", u_bjs)
+
+        with self.assertRaises(ValueError):
+            se._pb_gf_location("SomeUnknownCity")
+
+        # --- R9 (Bug #14): seller_type="AIRLINE" normalizes to DIRECT_AIRLINE (never DISCOVERED(OTA)) ---
+        now_u = "2026-12-27T12:00:00+00:00"
+        fx_snap = {"CNY": cny_identity_rate(now_u)}
+        cfg_r9 = {"task_key": "r9-test", "route_label": "PVG->AMS", "user_visas": {"passport": "CN", "held": ["SCHENGEN"]}}
+        it_air = {
+            "itinerary_id": "air-disc-1",
+            "purchase_structure": "SINGLE",
+            "legs": [{"segments": [{"operating_flight_no": "MU771", "dep_iata": "PVG", "arr_iata": "AMS", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+            "tickets": [{"seller": "China Eastern", "seller_type": "AIRLINE", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "3100"}],
+        }
+        ev_air = evaluate_itinerary(it_air, cfg_r9, fx_snap)
+        self.assertEqual(ev_air["seller_type_summary"], "DIRECT_AIRLINE")
+
+        # --- CLI integration: R1 plan-trip-shortlist + R4/A1/A2/A3 wave_audit + R7 cross-wave schedule align & compact aliases ---
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_29 = root / "base29.json"
+            base_29.write_text(json.dumps({
+                "run_utc": now_u,
+                "search_mode": "hybrid",
+                "query": {
+                    "origins": ["PVG", "SHA"],
+                    "destinations": list(se.REGION_PRESETS["EUROPE"]),
+                    "departure_date": "2027-02-04",
+                    "departure_date_end": "2027-02-07",
+                    "currency": "CNY",
+                },
+                "itineraries": [
+                    {
+                        "itinerary_id": "kiwi-bgy-cheap",
+                        "purchase_structure": "SINGLE",
+                        "legs": [{"segments": [{"operating_flight_no": "MU101", "dep_iata": "PVG", "arr_iata": "BGY", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+                        "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "1900"}],
+                    },
+                    {
+                        "itinerary_id": "kiwi-mad-1",
+                        "purchase_structure": "SINGLE",
+                        "legs": [{"segments": [{"operating_flight_no": "MU709", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T19:00:00"}]}],
+                        "tickets": [{"seller": "Kiwi", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2500"}],
+                    },
+                ],
+                "coverage": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Wave 1: GF L1 with rough/synthetic intermediate layover timestamps on MU563+VN19 + Explore dark horse OTP + prose in dynamic_leads + compact alias ticket
+            w_gf = root / "w_gf.json"
+            w_gf.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_gf",
+                    "phase": "GF_L1",
+                    "planned_units": ["gf:b1:2027-02-05"],
+                    "checked_units": ["gf:b1:2027-02-05"],
+                    "gf_batch_card_counts": [{"batch_id": "b1", "date": "2027-02-05", "direction": "OUTBOUND", "total_cards": 45, "card_counts_by_hub": {"OTP": 25, "FRA": 20}}],
+                    "multi_day_window_complete": True,
+                    "dynamic_leads": ["Wizz Air BUD/WAW low fares already captured via Kiwi"],
+                },
+                "itineraries": [
+                    {
+                        "itinerary_id": "gf-otp-darkhorse",
+                        "purchase_structure": "SINGLE",
+                        "legs": [{"dep_iata": "PVG", "arr_iata": "OTP", "flight_no": "QR871", "dep_local": "2027-02-05T23:50:00", "arr_local": "2027-02-06T12:15:00"}],
+                        "price": 1750,
+                        "currency": "CNY",
+                        "seller": "Google Flights",
+                        "url": "https://www.google.com/travel/flights",
+                        "baggage": "Economy Light | Carry-on: 7kg | Checked: 1x23kg",
+                    },
+                    {
+                        "itinerary_id": "gf-fra-rough-layover",
+                        "purchase_structure": "SINGLE",
+                        "legs": [{"segments": [
+                            {"operating_flight_no": "MU563", "dep_iata": "PVG", "arr_iata": "SGN", "dep_local": "2027-02-05T15:10:00", "arr_local": "2027-02-05T19:00:00"},
+                            {"operating_flight_no": "VN19", "dep_iata": "SGN", "arr_iata": "FRA", "dep_local": "2027-02-05T21:00:00", "arr_local": "2027-02-06T06:20:00"},
+                        ]}],
+                        "tickets": [{"seller": "Google Flights", "seller_type": "OTA", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "2526"}],
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Wave 2: Pure EXPLORE wave on multi-day query omitting multi_day_window_complete (A2)
+            w_exp = root / "w_exp.json"
+            w_exp.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_02_explore",
+                    "phase": "EXPLORE",
+                    "planned_units": ["explore:SHA:Europe"],
+                    "checked_units": ["explore:SHA:Europe"],
+                },
+                "itineraries": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Wave 3: Full-CAPTCHA Trip wave with checked_units=[] and multi_day_window_complete=False (R4 / A2 -> NO deadlock!)
+            w_cap_empty = root / "w_cap_empty.json"
+            w_cap_empty.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_03_trip_captcha",
+                    "phase": "TRIP_L1",
+                    "planned_units": ["trip:FCO:2027-02-05", "trip:VIE:2027-02-05"],
+                    "checked_units": [],
+                    "blocked_or_failed_units": [
+                        {"unit": "trip:FCO:2027-02-05", "reason": "BLOCKED_BY_CAPTCHA"},
+                        {"unit": "trip:VIE:2027-02-05", "reason": "BLOCKED_BY_CAPTCHA"},
+                    ],
+                    "multi_day_window_complete": False,
+                },
+                "itineraries": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Wave 4 + Wave 5: Mainland CN LOGIN_WALL on wave 4 -> Global POS fallback checking SAME unit_key on wave 5 (A1 -> ALLOWED!)
+            #   AND Wave 5 carries authoritative Trip/L3 exact intermediate schedule for MU563+VN19 (R7 cross-wave real schedule alignment!)
+            ev_l3 = root / "l3_vn19.png"
+            ev_l3.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 64)
+            w_login = root / "w_login_cn.json"
+            w_login.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_04_l3_cn",
+                    "phase": "L3_CHECKOUT",
+                    "planned_units": ["l3:MF811:2027-02-05"],
+                    "checked_units": [],
+                    "blocked_or_failed_units": [{"unit": "l3:MF811:2027-02-05", "reason": "BLOCKED_BY_LOGIN_WALL"}],
+                    "multi_day_window_complete": False,
+                },
+                "itineraries": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_global = root / "w_l3_global.json"
+            w_global.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_05_l3_global",
+                    "phase": "L3_CHECKOUT",
+                    "planned_units": ["l3:MF811:2027-02-05", "l3:MU563+VN19:2027-02-05"],
+                    "checked_units": ["l3:MF811:2027-02-05", "l3:MU563+VN19:2027-02-05"],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [
+                    {
+                        "itinerary_id": "l3-fra-real-layover",
+                        "purchase_structure": "SINGLE",
+                        "legs": [{"segments": [
+                            {"operating_flight_no": "MU563", "dep_iata": "PVG", "arr_iata": "SGN", "dep_local": "2027-02-05T15:10:00", "arr_local": "2027-02-05T18:45:00"},
+                            {"operating_flight_no": "VN19", "dep_iata": "SGN", "arr_iata": "FRA", "dep_local": "2027-02-05T22:35:00", "arr_local": "2027-02-06T06:20:00"},
+                        ]}],
+                        "tickets": [{"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "BOOKING_CHECKED", "currency": "CNY", "price_orig": "2526", "evidence_path": str(ev_l3)}],
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # 1) Test R1 CLI `plan-trip-shortlist`
+            trip_plan_out = root / "trip_shortlist.json"
+            p_ts = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "plan-trip-shortlist", "--base", str(base_29), "--extra", str(w_gf), "--output", str(trip_plan_out)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_ts.returncode, 0, p_ts.stdout + p_ts.stderr)
+            ts_obj = json.loads(trip_plan_out.read_text(encoding="utf-8"))
+            ts_hubs = [x["hub"] for x in ts_obj["trip_com_schedule"]]
+            self.assertLessEqual(len(ts_hubs), 17)
+            self.assertLessEqual(ts_obj["total_planned_views"], 70)
+            self.assertIn("OTP", ts_hubs, "GF dark horse OTP (1750 CNY) must make post-GF Trip.com shortlist!")
+            self.assertNotIn("BGY", ts_hubs, "Secondary LCC BGY must be excluded even if Kiwi priced it cheap!")
+            self.assertIn("BGY", ts_obj["excluded_secondary_lcc_hubs"])
+
+            # 2) Test merge-quotes with A1 + A2 + A3 + R4 + R7 all together!
+            out_m29 = root / "merged29.json"
+            p_m29 = subprocess.run(
+                [
+                    sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes",
+                    "--base", str(base_29),
+                    "--extra", str(w_gf),
+                    "--extra", str(w_exp),
+                    "--extra", str(w_cap_empty),
+                    "--extra", str(w_login),
+                    "--extra", str(w_global),
+                    "--align-schedule-from-base",
+                    "--require-wave-audit",
+                    "--strict-wave-gate",
+                    "--output", str(out_m29),
+                ],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_m29.returncode, 0, p_m29.stdout + p_m29.stderr)
+            sm29 = json.loads(p_m29.stdout)
+            was29 = sm29["wave_audit_summary"]
+            self.assertEqual(was29["gate_status"], "PASS_WITH_DISCLOSED_GAPS")
+            self.assertEqual(was29["blocking_gaps"], [])
+            self.assertTrue(any("DYNAMIC_LEAD_PROSE_NOTE" in h for h in was29["hygiene_warnings"]), was29["hygiene_warnings"])
+            self.assertGreaterEqual(sm29["aligned_count"], 1, sm29)
+
+            m29_data = json.loads(out_m29.read_text(encoding="utf-8"))
+            gf_aligned = next(x for x in m29_data["itineraries"] if x["itinerary_id"] == "gf-fra-rough-layover")
+            # Cross-wave alignment MUST have replaced GF's rough SGN 19:00/21:00 with real L3 SGN 18:45/22:35!
+            self.assertEqual(gf_aligned["legs"][0]["segments"][0]["arr_local"], "2027-02-05T18:45:00")
+            self.assertEqual(gf_aligned["legs"][0]["segments"][1]["dep_local"], "2027-02-05T22:35:00")
+            # Compact alias ticket normalized properly
+            otp_it = next(x for x in m29_data["itineraries"] if x["itinerary_id"] == "gf-otp-darkhorse")
+            self.assertEqual(otp_it["tickets"][0]["price_orig"], 1750)
+            self.assertTrue(ticket_has_checked_baggage(otp_it["tickets"][0]))
+
+    def test_43_r1_joint_review_comprehensive_regressions(self) -> None:
+        """Comprehensive regression suite covering every Round 1 P0, P1, and P2 fix from Neon + Astra."""
+        from decimal import Decimal
+        from unittest.mock import patch
+        import urllib.error
+        import io
+        import search_engine as se
+        from ranking_engine import evaluate_itinerary, ticket_has_checked_baggage, _dedup_and_annotate_group
+
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+
+        # 1. HTTP CAPTCHA circuit-breaker: zero retry on Kiwi 503 challenge, Kiwi session challenge, & GF RPC /sorry/
+        kiwi_calls = 0
+
+        def _fake_kiwi_503(*a, **kw):
+            nonlocal kiwi_calls
+            kiwi_calls += 1
+            raise urllib.error.HTTPError("https://api.skypicker.com/umbrella/v2/graphql", 503, "Service Unavailable", {}, io.BytesIO(b"<html>g-recaptcha challenge</html>"))
+
+        with patch.object(se.urllib.request, "urlopen", side_effect=_fake_kiwi_503):
+            st_k, body_k, _ = se._kiwi_http_post_with_retry(headers={}, data=b"{}", timeout=5.0)
+        self.assertEqual(kiwi_calls, 1, "Kiwi must NEVER retry a CAPTCHA 503 challenge!")
+        self.assertEqual(st_k, 503)
+        self.assertIn(b"g-recaptcha", body_k)
+        self.assertTrue(se._body_has_captcha_challenge(body_k))
+
+        sess_calls = 0
+
+        def _fake_sess_turnstile(*a, **kw):
+            nonlocal sess_calls
+            sess_calls += 1
+            raise urllib.error.HTTPError("https://www.kiwi.com/en/", 403, "Forbidden", {}, io.BytesIO(b"<html>cf-turnstile verify you are human</html>"))
+
+        with patch.object(se.urllib.request, "urlopen", side_effect=_fake_sess_turnstile):
+            st_s, sid_s = se._init_kiwi_session()
+        self.assertEqual(sess_calls, 1)
+        self.assertEqual((st_s, sid_s), (403, "__CAPTCHA__"))
+
+        gf_calls = 0
+
+        class _FakeResp200:
+            status = 200
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return b"<html>https://www.google.com/sorry/index unusual traffic</html>"
+
+        def _fake_gf_sorry(*a, **kw):
+            nonlocal gf_calls
+            gf_calls += 1
+            return _FakeResp200()
+
+        with patch.object(se.urllib.request, "urlopen", side_effect=_fake_gf_sorry):
+            gf_res = se.search_google_flights("PVG", "MAD", "2027-02-05")
+        self.assertEqual(gf_calls, 1, "Google Flights direct must NOT fallback to HTML GET after RPC /sorry/ challenge!")
+        self.assertEqual(gf_res["status"], "BLOCKED_BY_CAPTCHA")
+
+        # 2. compute_trip_com_hub_cap hard clamp & 71-day window overflow + build_post_gf_trip_shortlist
+        self.assertEqual(se.compute_trip_com_hub_cap(40, 1, max_hubs=40, max_views=200), 20)
+        self.assertEqual(se.compute_trip_com_hub_cap(20, 71), 0)
+
+        overflow_res = se.build_post_gf_trip_shortlist(
+            {"query": {"origins": ["PVG"], "destinations": list(se.REGION_PRESETS["EUROPE"]), "departure_date": "2027-02-01", "departure_date_end": "2027-04-20"}},
+            [],
+        )
+        self.assertEqual(overflow_res["selected_hubs_count"], 0)
+        self.assertEqual(overflow_res["total_planned_views"], 0)
+        self.assertTrue(any("BUDGET_OVERFLOW_VIEWS_PER_HUB" in d for d in (overflow_res.get("diagnostics") or [])))
+
+        # 5-day window (cap=14): priced non-core dark horse OTP ¥888 must NOT be evicted by 16 unpriced EUROPE_CORE hubs!
+        # Plus: reject wrong fixed-end CAN->OTP, reject INDICATIVE, reject >max_stops, include mandatory_fee_orig + FX, disclose unknown currency
+        base_5d = {
+            "query": {
+                "origins": ["PVG", "SHA"], "destinations": list(se.REGION_PRESETS["EUROPE"]),
+                "departure_date": "2027-02-05", "departure_date_end": "2027-02-09",
+                "depart_after_local": "2027-02-05T08:00:00", "depart_after_tz": "Asia/Shanghai",
+                "arrive_before_local": "2027-02-10T10:00:00", "arrive_before_tz": "Europe/Bucharest",
+                "max_stops": 1, "currency": "CNY",
+            },
+            "fx_snapshot": {"CNY": {"rate_to_cny": "1.0"}, "EUR": {"rate_to_cny": "7.80"}},
+            "itineraries": [
+                # Valid dark horse OTP €100 + €14 fee = ¥889.20 -> MUST survive!
+                {
+                    "legs": [{"segments": [{"dep_iata": "PVG", "arr_iata": "OTP", "dep_time": "2027-02-05T09:00:00", "arr_time": "2027-02-05T20:00:00"}]}],
+                    "tickets": [{"seller": "Google Flights", "currency": "EUR", "price_orig": "100", "mandatory_fee_orig": "14", "verification_tier": "DISCOVERED"}],
+                },
+                # Wrong fixed-end gateway CAN->SOF -> MUST be ignored!
+                {
+                    "legs": [{"segments": [{"dep_iata": "CAN", "arr_iata": "SOF", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T22:00:00"}]}],
+                    "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "500"}],
+                },
+                # INDICATIVE tier BEG -> MUST be ignored!
+                {
+                    "legs": [{"segments": [{"dep_iata": "PVG", "arr_iata": "BEG", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T22:00:00"}]}],
+                    "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "400", "verification_tier": "INDICATIVE"}],
+                },
+                # 2 stops (> max_stops=1) ZAG -> MUST be ignored!
+                {
+                    "legs": [{"segments": [
+                        {"dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T12:00:00"},
+                        {"dep_iata": "PEK", "arr_iata": "IST", "dep_local": "2027-02-05T14:00:00", "arr_local": "2027-02-05T20:00:00"},
+                        {"dep_iata": "IST", "arr_iata": "ZAG", "dep_local": "2027-02-05T22:00:00", "arr_local": "2027-02-05T23:30:00"},
+                    ]}],
+                    "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "450"}],
+                },
+                # arrive_before exclusive boundary (== 2027-02-10T10:00:00) KBP -> MUST be excluded!
+                {
+                    "legs": [{"segments": [{"dep_iata": "PVG", "arr_iata": "SPU", "dep_local": "2027-02-09T10:00:00", "arr_local": "2027-02-10T10:00:00"}]}],
+                    "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "300"}],
+                },
+                # Unknown currency XYZ on OPO -> disclosed in unpriced_unknown_currency_hubs!
+                {
+                    "legs": [{"segments": [{"dep_iata": "PVG", "arr_iata": "OPO", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T22:00:00"}]}],
+                    "tickets": [{"seller": "Kiwi", "currency": "XYZ", "price_orig": "100"}],
+                },
+            ],
+        }
+        sl_5d = se.build_post_gf_trip_shortlist(base_5d, [], explicit_include_hubs=["HHN"])
+        sl_5d_hubs = [r["hub"] for r in sl_5d["trip_com_schedule"]]
+        self.assertEqual(len(sl_5d_hubs), 14)
+        self.assertLessEqual(sl_5d["total_planned_views"], 70)
+        self.assertIn("OTP", sl_5d_hubs, "Priced dark horse OTP must survive tight 5-day budget!")
+        self.assertIn("HHN", sl_5d_hubs, "Explicit --include-hubs HHN outside EUROPE must be preserved!")
+        self.assertNotIn("SOF", sl_5d_hubs)
+        self.assertNotIn("BEG", sl_5d_hubs)
+        self.assertNotIn("ZAG", sl_5d_hubs)
+        self.assertNotIn("SPU", sl_5d_hubs)
+        self.assertIn("OPO(XYZ)", sl_5d.get("unpriced_unknown_currency_hubs") or [])
+
+        # Single-airport route HKG->FRA: ZERO "PVG" hardcoding!
+        sl_hkg = se.build_post_gf_trip_shortlist(
+            {"query": {"origin": "HKG", "destination": "FRA", "departure_date": "2027-02-05"}}, [],
+        )
+        self.assertEqual(sl_hkg["selected_hubs_count"], 1)
+        self.assertIn("dcity=hkg", sl_hkg["trip_com_schedule"][0]["trip_com_url"].lower())
+        self.assertIn("acity=fra", sl_hkg["trip_com_schedule"][0]["trip_com_url"].lower())
+        self.assertNotIn("pvg", sl_hkg["trip_com_schedule"][0]["trip_com_url"].lower())
+
+        # Reverse 7-hub NORTH_AMERICA -> PVG & Reverse RT EUROPE -> SHANGHAI
+        na_plan = se.build_browser_verification_plan(
+            origins=["LAX", "SFO", "JFK", "EWR", "ORD", "SEA", "YVR"],
+            destinations=["PVG", "SHA"],
+            departure_date="2027-02-05",
+            return_date=None, cabin="ECONOMY", adults=1, currency="CNY",
+            top_itineraries=[], outbound_oneways=[], inbound_oneways=[],
+        )
+        self.assertEqual(na_plan["google_flights_batches"][0]["direction_side"], "origins")
+        rt_sl = se.build_post_gf_trip_shortlist(
+            {"query": {
+                "origins": list(se.REGION_PRESETS["EUROPE"]), "destinations": ["PVG", "SHA"],
+                "departure_date": "2027-02-05", "departure_date_end": "2027-02-06",
+                "return_date": "2027-02-12", "return_date_end": "2027-02-13",
+            }},
+            [],
+        )
+        self.assertEqual(rt_sl["trip_com_schedule"][0]["direction_side"], "origins")
+        self.assertEqual(len(rt_sl["trip_com_schedule"][0]["trip_com_urls_by_date"]), 4)
+        self.assertEqual(rt_sl["total_planned_views"], rt_sl["selected_hubs_count"] * 4)
+        self.assertLessEqual(rt_sl["total_planned_views"], 70)
+
+        # Multi-airport metros TOKYO->EUROPE & EUROPE->BEIJING encode BOTH airports (not collapsed to NRT/PEK alone!)
+        tok_plan = se.build_browser_verification_plan(origins=["NRT", "HND"], destinations=["MAD", "BCN", "FCO", "MXP"], departure_date="2027-02-05", return_date=None, cabin="ECONOMY", adults=1, currency="CNY", top_itineraries=[], outbound_oneways=[], inbound_oneways=[])
+        self.assertEqual(tok_plan["google_flights_batches"][0]["gf_origin_tokens"], ["NRT", "HND"])
+        pek_plan = se.build_browser_verification_plan(origins=["MAD", "BCN", "FCO", "MXP"], destinations=["PEK", "PKX"], departure_date="2027-02-05", return_date=None, cabin="ECONOMY", adults=1, currency="CNY", top_itineraries=[], outbound_oneways=[], inbound_oneways=[])
+        self.assertEqual(pek_plan["google_flights_batches"][0]["gf_dest_tokens"], ["PEK", "PKX"])
+
+        # Removed 6 multi-airport cities from _GOOGLE_SINGLE_AIRPORT_CITY_ALIASES + Chengdu expansion & safe GF URL fallback
+        for multi_c in ("osaka", "dubai", "frankfurt", "warsaw", "bucharest", "venice"):
+            self.assertNotIn(multi_c, se._GOOGLE_SINGLE_AIRPORT_CITY_ALIASES)
+        self.assertEqual(se.expand_airport_spec("Chengdu"), ["TFU", "CTU"])
+        u_cd = se.build_google_flights_url([{"origin": "Chengdu", "destination": "MAD", "date": "2027-02-05"}])
+        self.assertIn("?q=Flights+from+Chengdu+to+MAD+on+2027-02-05", u_cd)
+
+        # build_browser_only_plan caps Trip.com <=20 hubs while preserving GF deep_hubs!
+        bo21 = se.build_browser_only_plan(
+            origins=["PVG", "SHA"],
+            destinations=list(se.REGION_PRESETS["EUROPE"])[:22],
+            departure_date="2027-02-05",
+            departure_date_end="2027-02-08",
+        )
+        self.assertLessEqual(len(bo21["query"]["trip_com_hubs"]), 17)
+        self.assertLessEqual(len(bo21["stage2_deep_dive"]["trip_com_browser_urls"]), 70)
+        self.assertGreaterEqual(len(bo21["query"]["deep_dive_hubs"]), 22)
+        self.assertTrue(bo21["stage2_deep_dive"]["trip_com_budget_overflow_hubs"])
+
+        # 3. ranking_engine: clause-aware checked baggage + persisted normalized seller_type
+        for neg_bag in (
+            "Checked: 1x23kg (paid €55)", "Checked: 23kg for a fee", "托运: 1x23kg（需另付费）",
+            "Checked: 0x23kg", "0x23kg hold", "Carry-on only (add 20kg checked +€55)",
+        ):
+            self.assertFalse(ticket_has_checked_baggage({"baggage_summary": neg_bag}), f"Should be False: {neg_bag}")
+        for pos_bag in (
+            "Checked: 1x23kg | Second checked bag: paid", "Checked: 1x23kg; extra checked bag paid",
+            "1x23kg checked | +€55 extra checked bag", "含1件23kg托运，加购23kg托运¥600", "1件23kg免费托运",
+        ):
+            self.assertTrue(ticket_has_checked_baggage({"baggage_summary": pos_bag}), f"Should be True: {pos_bag}")
+
+        now_u = "2026-12-27T12:00:00+00:00"
+        fx_snap = {"CNY": cny_identity_rate(now_u)}
+        ev_al = evaluate_itinerary(
+            {
+                "itinerary_id": "al-norm-1", "purchase_structure": "SINGLE",
+                "legs": [{"segments": [{"operating_flight_no": "MU551", "dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+                "tickets": [{"seller": "China Eastern", "seller_type": "AIRLINE", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "3200"}],
+            },
+            {"task_key": "r1-al", "route_label": "PVG->LHR", "user_visas": {"passport": "CN", "held": ["SCHENGEN"]}},
+            fx_snap,
+        )
+        self.assertEqual(ev_al["tickets"][0]["seller_type"], "DIRECT_AIRLINE")
+        ev_ota = evaluate_itinerary(
+            {
+                "itinerary_id": "ota-w", "purchase_structure": "SINGLE",
+                "legs": [{"segments": [{"operating_flight_no": "MU551", "dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+                "tickets": [{"seller": "Kiwi.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "3150"}],
+            },
+            {"task_key": "r1-al", "route_label": "PVG->LHR", "user_visas": {"passport": "CN", "held": ["SCHENGEN"]}},
+            fx_snap,
+        )
+        ev_mix = evaluate_itinerary(
+            {
+                "itinerary_id": "mix-a", "purchase_structure": "DIY2",
+                "legs": [{"segments": [{"operating_flight_no": "MU551", "dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-05T12:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+                "tickets": [
+                    {"seller": "China Eastern", "seller_type": "AIRLINE", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "2000"},
+                    {"seller": "Trip.com", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "1200"},
+                ],
+            },
+            {"task_key": "r1-al", "route_label": "PVG->LHR", "user_visas": {"passport": "CN", "held": ["SCHENGEN"]}},
+            fx_snap,
+        )
+        # Simulate raw un-normalized ticket alias on MIXED peer as well
+        ev_mix["tickets"] = [{"seller": "China Eastern", "seller_type": "AIRLINE"}, {"seller": "Trip.com", "seller_type": "OTA"}]
+        dedup_w = _dedup_and_annotate_group([ev_ota, ev_mix], "TICKET_TOTAL", Decimal("150"), Decimal("5.0"))
+        self.assertIn("含官网直出分票", dedup_w.get("direct_airline_note") or dedup_w.get("cross_source_note") or str(dedup_w))
+
+        # 4. flight_cli: _audit_browser_waves + R7 alignment + glob --extra + shorthand honesty
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_f = root / "base.json"
+            base_f.write_text(json.dumps({
+                "run_utc": now_u, "search_mode": "hybrid",
+                "query": {"origins": ["PVG"], "destinations": ["MAD", "FRA", "PEK"], "departure_date": "2027-02-05", "departure_date_end": "2027-02-06"},
+                "browser_verification_plan": {
+                    "google_flights_batches": [{"batch_no": 1, "origins": ["PVG"], "destinations": ["MAD", "FRA"]}],
+                },
+                "itineraries": [
+                    # Distinct route MU666 PVG->PEK vs PVG->MAD
+                    {
+                        "itinerary_id": "base-pek", "purchase_structure": "SINGLE",
+                        "legs": [{"segments": [{"operating_flight_no": "MU666", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T10:30:00"}]}],
+                        "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "900", "verification_tier": "DISCOVERED"}],
+                    },
+                    # Two distinct physical flights for CA101+CA102 (morning rank 2 vs evening rank 2)
+                    {
+                        "itinerary_id": "base-am", "purchase_structure": "DIY2",
+                        "legs": [{"segments": [
+                            {"operating_flight_no": "CA101", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T07:00:00", "arr_local": "2027-02-05T09:15:00"},
+                            {"operating_flight_no": "CA102", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T11:30:00", "arr_local": "2027-02-05T17:00:00", "self_transfer": True},
+                        ]}],
+                        "tickets": [{"seller": "Trip.com", "currency": "CNY", "price_orig": "2500", "verification_tier": "REFRESHED"}],
+                    },
+                    {
+                        "itinerary_id": "base-pm", "purchase_structure": "SINGLE",
+                        "legs": [{"segments": [
+                            {"operating_flight_no": "CA101", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T19:00:00", "arr_local": "2027-02-05T21:15:00"},
+                            {"operating_flight_no": "CA102", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T23:30:00", "arr_local": "2027-02-06T05:00:00"},
+                        ]}],
+                        "tickets": [{"seller": "China Eastern", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": "2600", "verification_tier": "REFRESHED"}],
+                    },
+                    # Cross-midnight real schedule (23:59 -> 05:00) + RT return leg template
+                    {
+                        "itinerary_id": "base-rt-mid", "purchase_structure": "SINGLE",
+                        "legs": [
+                            {"leg_id": "out", "segments": [
+                                {"operating_flight_no": "HU701", "dep_iata": "PVG", "arr_iata": "CKG", "dep_local": "2027-02-05T23:59:00", "arr_local": "2027-02-06T02:45:00"},
+                                {"operating_flight_no": "HU702", "dep_iata": "CKG", "arr_iata": "MAD", "dep_local": "2027-02-06T05:10:00", "arr_local": "2027-02-06T12:00:00"},
+                            ]},
+                            {"leg_id": "ret", "segments": [
+                                {"operating_flight_no": "HU703", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T14:00:00", "arr_local": "2027-02-13T08:00:00"},
+                            ]},
+                        ],
+                        "tickets": [{"seller": "Hainan Airlines", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": "3400", "verification_tier": "REFRESHED"}],
+                    },
+                    # Separate flight pair for 359s (>300s) wall-clock boundary test
+                    {
+                        "itinerary_id": "base-drift", "purchase_structure": "SINGLE",
+                        "legs": [{"leg_id": "out", "segments": [
+                            {"operating_flight_no": "HU801", "dep_iata": "PVG", "arr_iata": "CKG", "dep_local": "2027-02-05T23:59:00", "arr_local": "2027-02-06T02:45:00"},
+                            {"operating_flight_no": "HU802", "dep_iata": "CKG", "arr_iata": "MAD", "dep_local": "2027-02-06T05:10:00", "arr_local": "2027-02-06T12:00:00"},
+                        ]}],
+                        "tickets": [{"seller": "Hainan Airlines", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": "3450", "verification_tier": "REFRESHED"}],
+                    },
+                ],
+                "coverage": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Wave 1: valid audit with mid-wave CAPTCHA + hub_windows_checked False + RT alignment + cross-midnight + 359s reject + shorthand mandatory_fee_orig
+            w_01 = root / "wave_01.json"
+            w_01.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_gf", "phase": "GF_L1",
+                    "planned_units": ["gf:b1:2027-02-05", "trip:MAD:2027-02-05", "air:MU:2027-02-05", "l3:CA001"],
+                    "checked_units": ["gf:b1:2027-02-05"],
+                    "blocked_or_failed_units": [
+                        {"unit": "trip:MAD:2027-02-05", "reason": "403", "status": "BLOCKED_BY_CAPTCHA"},
+                        {"unit": "air:MU:2027-02-05", "reason": "LOGIN_WALL (no CAPTCHA)"},
+                        "l3:CA001:NETWORK_RESET",
+                    ],
+                    "gf_batch_card_counts": [{"batch_id": "b1", "date": "2027-02-05", "direction": "OUTBOUND", "total_cards": 120, "card_counts_by_hub": {"MAD": 70, "FRA": 50}}],
+                    "hub_windows_checked": [{"hub": "MAD", "source": "Trip.com", "direction": "OUTBOUND", "window_complete": False}],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [
+                    # RT itinerary with approximate outbound intermediate times + intact return leg + self_transfer_after preserved!
+                    {
+                        "itinerary_id": "rt-align-1", "purchase_structure": "SINGLE", "approximate_intermediate_times": True,
+                        "legs": [
+                            {"leg_id": "out", "segments": [
+                                {"operating_flight_no": "HU701", "dep_iata": "PVG", "arr_iata": "CKG", "dep_local": "2027-02-06T00:01:00", "arr_local": "2027-02-06T03:30:00", "self_transfer_after": True},
+                                {"operating_flight_no": "HU702", "dep_iata": "CKG", "arr_iata": "MAD", "dep_local": "2027-02-06T04:30:00", "arr_local": "2027-02-06T12:00:00"},
+                            ]},
+                            {"leg_id": "ret", "segments": [
+                                {"operating_flight_no": "HU703", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T14:00:00", "arr_local": "2027-02-13T08:00:00"},
+                            ]},
+                        ],
+                        "price": 3100, "currency": "CNY", "mandatory_fee_orig": 120, "seller": "Google Flights",
+                    },
+                    # 359s (>300s) drift without approximate_intermediate_times -> must NOT overwrite!
+                    {
+                        "itinerary_id": "drift-359s", "purchase_structure": "SINGLE",
+                        "legs": [{"leg_id": "out", "segments": [
+                            {"operating_flight_no": "HU801", "dep_iata": "PVG", "arr_iata": "CKG", "dep_local": "2027-02-06T00:04:59", "arr_local": "2027-02-06T03:00:00"},
+                            {"operating_flight_no": "HU802", "dep_iata": "CKG", "arr_iata": "MAD", "dep_local": "2027-02-06T05:00:00", "arr_local": "2027-02-06T12:00:00"},
+                        ]}],
+                        "price": 3150, "currency": "CNY", "seller": "Google Flights",
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Wave 2: Retry LOGIN_WALL (no CAPTCHA) + resolve NETWORK_RESET -> allowed! Also itineraries before wave_audit -> hygiene warning!
+            w_02 = root / "wave_02.json"
+            w_02.write_text(json.dumps({
+                "itineraries": [],
+                "wave_audit": {
+                    "wave_id": "wave_02_global", "phase": "L3_CHECKOUT",
+                    "planned_units": ["air:MU:2027-02-05", "l3:CA001"], "checked_units": ["air:MU:2027-02-05", "l3:CA001"],
+                    "multi_day_window_complete": True,
+                },
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Test wildcard glob expansion on BOTH merge-quotes AND plan-trip-shortlist (--max-hubs 0 explicit!)
+            glob_pat = str(root / "wave_*.json")
+            p_pts0 = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "plan-trip-shortlist", "--base", str(base_f), "--extra", glob_pat, "--max-hubs", "0"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_pts0.returncode, 0, p_pts0.stdout + p_pts0.stderr)
+            self.assertEqual(json.loads(p_pts0.stdout)["selected_hubs_count"], 0)
+
+            out_m43 = root / "m43.json"
+            p_m43 = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_f), "--extra", glob_pat, "--align-schedule-from-base", "--require-wave-audit", "--strict-wave-gate", "--output", str(out_m43)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_m43.returncode, 0, p_m43.stdout + p_m43.stderr)
+            s43 = json.loads(p_m43.stdout)
+            self.assertEqual(s43["wave_audit_summary"]["gate_status"], "PASS_WITH_DISCLOSED_GAPS")
+            self.assertIn("WAVE_AUDIT_NOT_FIRST_KEY(wave_02.json)", s43["wave_audit_summary"]["hygiene_warnings"])
+
+            m43 = json.loads(out_m43.read_text(encoding="utf-8"))
+            rt_it = next(x for x in m43["itineraries"] if x["itinerary_id"] == "rt-align-1")
+            self.assertEqual(len(rt_it["legs"]), 2, "RT alignment must NEVER drop return leg!")
+            self.assertEqual(rt_it["legs"][0]["segments"][0]["arr_local"], "2027-02-06T02:45:00")
+            self.assertTrue(rt_it["legs"][0]["segments"][0].get("self_transfer_after"), "self_transfer_after must be preserved in place!")
+            self.assertEqual(rt_it["tickets"][0]["mandatory_fee_orig"], 120)
+            self.assertEqual(rt_it["tickets"][0]["verification_tier"], "DISCOVERED")
+            dr_it = next(x for x in m43["itineraries"] if x["itinerary_id"] == "drift-359s")
+            self.assertEqual(dr_it["legs"][0]["segments"][0]["arr_local"], "2027-02-06T03:00:00", "359s (>300s) drift must NOT be overwritten!")
+
+            # Adversarial negative waves:
+            # 1) w_bad (GF_L1): CAPTCHA retry (reason=403 + status=BLOCKED_BY_CAPTCHA),
+            #    starved FRA omitted from batch_hubs, structured >64-char dynamic lead,
+            #    ambiguous 2-flight alignment, cross-route reject, missing currency shorthand, and compact Trip.com without filter reset!
+            # 2) w_bad_exp (EXPLORE_GF_FOLLOWUP): non-pure explore phase with gf: unit and missing gf_batch_card_counts!
+            w_bad = root / "bad_wave.json"
+            long_lead = "trip:bud:2027-02-05:structured_lead_exceeding_sixty_four_chars_for_regression_guard"
+            w_bad.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_03_bad", "phase": "GF_L1",
+                    "planned_units": ["trip:MAD:2027-02-05", "gf:b1:2027-02-06", "l3:CA002"],
+                    "checked_units": ["trip:MAD:2027-02-05", "gf:b1:2027-02-06"],
+                    "blocked_or_failed_units": ["l3:CA002:NETWORK_RESET"],
+                    "gf_batch_card_counts": [{"batch_id": "b1", "date": "2027-02-06", "direction": "OUTBOUND", "total_cards": 300, "batch_hubs": ["MAD"], "card_counts_by_hub": {"MAD": 300}}],
+                    "dynamic_leads": ["GF:OTP: 2027-02-05", long_lead],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [
+                    {
+                        "itinerary_id": "sh-trip-1", "purchase_structure": "SINGLE",
+                        "legs": [{"dep_iata": "PVG", "arr_iata": "MAD", "flight_no": "MU709", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}],
+                        "price": 2700, "currency": "CNY", "seller": "Trip.com",
+                    },
+                    {
+                        "itinerary_id": "ambig-ca", "purchase_structure": "SINGLE",
+                        "flights": ["CA101", "CA102"], "dep_date": "2027-02-05", "dep_iata": "PVG", "arr_iata": "MAD",
+                        "price": 2400, "currency": "CNY", "seller": "Google Flights",
+                    },
+                    {
+                        "itinerary_id": "xroute-mu", "purchase_structure": "SINGLE",
+                        "flights": ["MU666"], "dep_date": "2027-02-05", "dep_iata": "PVG", "arr_iata": "MAD",
+                        "price": 2200, "currency": "CNY", "seller": "Google Flights",
+                    },
+                    {
+                        "itinerary_id": "no-ccy-sh", "purchase_structure": "SINGLE",
+                        "legs": [{"dep_iata": "PVG", "arr_iata": "MAD", "flight_no": "IB6888", "dep_local": "2027-02-05T11:00:00", "arr_local": "2027-02-05T18:00:00"}],
+                        "price": 2900, "seller": "Google Flights",
+                    },
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            w_bad_exp = root / "bad_exp.json"
+            w_bad_exp.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_04_bad_exp", "phase": "EXPLORE_GF_FOLLOWUP",
+                    "planned_units": ["gf:b1:2027-02-06"], "checked_units": ["gf:b1:2027-02-06"],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            p_bad = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_f), "--extra", str(w_01), "--extra", str(w_bad), "--extra", str(w_bad_exp), "--align-schedule-from-base", "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "mbad.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_bad.returncode, 2)
+            sbad = json.loads(p_bad.stdout)
+            self.assertTrue(any("ambig-ca:AMBIGUOUS_BASE_CANDIDATES" in w for w in sbad["alignment_warnings"]), sbad["alignment_warnings"])
+            self.assertTrue(any("xroute-mu:NO_BASE_MATCH" in w for w in sbad["alignment_warnings"]), sbad["alignment_warnings"])
+            self.assertTrue(any("no-ccy-sh:MISSING_TICKET_PRICE_OR_CURRENCY" in w for w in sbad["schema_warnings"]), sbad["schema_warnings"])
+            bg_b = sbad["wave_audit_summary"]["blocking_gaps"]
+            self.assertTrue(any("CAPTCHA_RETRY_FORBIDDEN" in g for g in bg_b), bg_b)
+            self.assertTrue(any("UNRESOLVED_GF_STARVED_HUB(FRA" in g for g in bg_b), bg_b)
+            self.assertTrue(any("GF_BATCH_CARD_COUNTS_MISSING(wave_04_bad_exp)" in g for g in bg_b), bg_b)
+            self.assertTrue(any("UNRESOLVED_DYNAMIC_LEAD(GF:OTP: 2027-02-05)" in g for g in bg_b), bg_b)
+            self.assertTrue(any(f"UNRESOLVED_DYNAMIC_LEAD({long_lead})" in g for g in bg_b), bg_b)
+            self.assertTrue(any("TRIP_FILTER_RESET_UNCONFIRMED" in g for g in bg_b), bg_b)
+            self.assertTrue(any("UNRESOLVED_FAILED_UNIT(l3:CA002:NETWORK_RESET)" in g for g in bg_b), bg_b)
+
+    def test_44_r2_joint_review_adversarial_regressions(self) -> None:
+        """Exhaustive Round 2 adversarial regression suite covering every Neon R2 & Astra R2 P0/P1/P2 finding."""
+        import io
+        import sqlite3
+        import urllib.error
+        from unittest.mock import patch
+        import flight_cli as fcli
+        import ledger_db as ldb
+        import ranking_engine as re_eng
+        import search_engine as se
+
+        cli_path = SCRIPTS_DIR / "flight_cli.py"
+
+        # --- 1. ranking_engine.ticket_has_checked_baggage bilingual edge cases ---
+        for txt_t in (
+            "Carry-on 7kg | + 1x23kg free checked bag",
+            "手提7kg；+1件23kg免费托运",
+            "Carry-on 7kg, + 23kg checked included",
+            "7kg carry-on (+1x23kg free checked)",
+            "Checked: 1x23kg (no extra fee)",
+            "含1件23kg托运（第2件另付费）",
+            "Carry-on baggage included, Checked baggage included",
+        ):
+            self.assertTrue(re_eng.ticket_has_checked_baggage({"baggage_summary": txt_t}), f"Expected True for {txt_t!r}")
+        for txt_f in (
+            "Checked: 20kg (¥350)",
+            "1x23kg checked (€55)",
+            "Checked: 1x23kg (not included)",
+            "Checked: 23kg, additional fee applies",
+            "0 free hold",
+        ):
+            self.assertFalse(re_eng.ticket_has_checked_baggage({"baggage_summary": txt_f}), f"Expected False for {txt_f!r}")
+
+        # --- 2. search_engine immediate 1-strike CAPTCHA circuit-breaker & strict HTTP taxonomy ---
+        # 2a. Kiwi init 503+g-recaptcha halts IMMEDIATELY in 1 HTTP call across PVG -> MAD,BCN,LHR!
+        k_calls = 0
+        def _kiwi_init_cap(*a, **kw):
+            nonlocal k_calls
+            k_calls += 1
+            raise urllib.error.HTTPError("https://mcp.kiwi.com/", 503, "Service Unavailable", {}, io.BytesIO(b"<html>g-recaptcha</html>"))
+        with patch.object(se.urllib.request, "urlopen", side_effect=_kiwi_init_cap):
+            ms_cap = se.search_multi_airport("PVG", "MAD,BCN,LHR", "2027-02-05", providers="kiwi", max_concurrency=1)
+        self.assertEqual(k_calls, 1, f"Kiwi CAPTCHA must halt in 1 call, got {k_calls}")
+        self.assertEqual(ms_cap["itineraries_count"], 0)
+
+        # 2b. Google RT return-leg token RPC returns 200+g-recaptcha -> BLOCKED_BY_CAPTCHA, ZERO half-paired RT itineraries!
+        g_rpc_seq = [
+            (200, b')]}\'\n[[["wrb.fr","GetShoppingResults","[]"]]]', {}),
+            (200, b"<html>g-recaptcha verify you are human</html>", {}),
+        ]
+        with patch.object(se, "_http_request", side_effect=g_rpc_seq), \
+             patch.object(se, "parse_google_batchexecute", return_value=[[]]), \
+             patch.object(se, "decode_google_payload", return_value=([{"itinerary_id": "g-out-1", "legs": [{"segments": [{"dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00", "operating_flight_no": "MU709"}]}], "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "2400"}], "_gf_return_token": "tok_ret_1"}], None)):
+            g_rt_res = se.search_google_flights("PVG", "MAD", "2027-02-05", return_date="2027-02-12")
+        self.assertEqual(g_rt_res["status"], "BLOCKED_BY_CAPTCHA")
+        self.assertEqual(g_rt_res["itineraries"], [])
+        self.assertEqual(len(g_rt_res.get("outbound_leads") or []), 1)
+
+        # 2c. Wizz Air 404+cf-turnstile -> 1 HTTP call ONLY, BLOCKED_BY_CAPTCHA (NO 7-call version probe!)
+        w_calls = 0
+        def _wizz_cap(*a, **kw):
+            nonlocal w_calls
+            w_calls += 1
+            return (404, b"<html>cf-turnstile challenge</html>", {})
+        with patch.object(se, "_http_request", side_effect=_wizz_cap):
+            w_res = se.search_wizzair_direct("BUD", "LTN", "2027-02-05")
+        self.assertEqual(w_calls, 1)
+        self.assertEqual(w_res["status"], "BLOCKED_BY_CAPTCHA")
+
+        # 2d. Google Calendar 200+cf-turnstile -> BLOCKED_BY_CAPTCHA
+        with patch.object(se, "_http_request", return_value=(200, b"<html>cf-turnstile</html>", {})):
+            gc_res = se.search_google_calendar("PVG", "MAD", "2027-02-05", "2027-02-10")
+        self.assertEqual(gc_res["status"], "BLOCKED_BY_CAPTCHA")
+
+        # 2e. Google RPC & Kiwi TimeoutError -> 1x 15-30s backoff retry, NO HTML GET fallback, TIMEOUT_RETRY_EXHAUSTED!
+        g_to_urls: list[str] = []
+        def _g_to(url, **kw):
+            g_to_urls.append(url)
+            raise TimeoutError("timed out")
+        with patch.object(se, "_http_request", side_effect=_g_to), patch.object(se.time, "sleep") as m_gs:
+            g_to_res = se.search_google_flights("PVG", "MAD", "2027-02-05")
+        self.assertEqual(g_to_res["status"], "TIMEOUT_RETRY_EXHAUSTED")
+        self.assertEqual(len(g_to_urls), 2)
+        self.assertTrue(all("FlightsFrontendService" in u for u in g_to_urls), g_to_urls)
+        m_gs.assert_called_once()
+        self.assertGreaterEqual(m_gs.call_args[0][0], 15.0)
+        self.assertLessEqual(m_gs.call_args[0][0], 30.0)
+
+        with patch.object(se, "_http_request", side_effect=TimeoutError("read timeout")), patch.object(se.time, "sleep") as m_ks:
+            k_to_res = se.search_kiwi_direct("PVG", "MAD", "2027-02-05", session_id="sid-1")
+        self.assertEqual(k_to_res["status"], "TIMEOUT_RETRY_EXHAUSTED")
+        m_ks.assert_called_once()
+
+        # --- 3. Regional/Metro/Shortlist/Budget/Reverse-Radar fixes ---
+        # 3a. 4-hub NORDIC -> PVG reverse detection & mixed metro ["PVG","SHA","NKG"] preservation
+        self.assertTrue(se._is_reverse_regional_pool(["CPH", "ARN", "OSL", "HEL"], ["PVG"]))
+        self.assertEqual(se._google_metro_target(["PVG", "SHA", "NKG"]), ["/m/06wjf", "NKG"])
+
+        # 3b. 22 explicit reverse hubs in browser_only_plan -> all 22 preserved in GF, Trip.com capped & overflow disclosed
+        rev22 = ["MAD", "BCN", "LHR", "CDG", "FRA", "AMS", "FCO", "MXP", "PRG", "VIE", "BUD", "ATH", "IST", "LIS", "WAW", "MUC", "HEL", "ZRH", "BER", "ARN", "CPH", "OSL"]
+        bo22 = se.build_browser_only_plan(origins=rev22, destinations=["PVG", "SHA"], departure_date="2027-02-05")
+        self.assertEqual(len(bo22["query"]["deep_dive_hubs"]), 22)
+        self.assertLessEqual(len(bo22["query"]["trip_com_hubs"]), 20)
+        self.assertTrue(bo22["stage2_deep_dive"].get("trip_com_budget_overflow_hubs"))
+
+        # 3c. open_jaw budget accounts for RT + dep OW + ret OW union (total views <= 70)
+        bo_oj = se.build_browser_only_plan(
+            origins=["PVG", "SHA"], destinations="EUROPE",
+            departure_date="2027-02-05", departure_date_end="2027-02-08", return_date="2027-02-15", open_jaw=True,
+        )
+        self.assertLessEqual(len(bo_oj["stage2_deep_dive"]["trip_com_browser_urls"]), 70)
+
+        # 3d. Tight 5-day budget (cap=14): ALL 7 priced independent non-core dark horses survive (no fixed <=4 cap!)
+        dh7 = ["OTP", "OPO", "MAN", "SOF", "ZRH", "ARN", "BER"]
+        dh7_its = [{
+            "legs": [{"leg_id": "out", "segments": [{"operating_flight_no": f"TK{100+i}", "dep_iata": "PVG", "arr_iata": h, "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T20:00:00"}]}],
+            "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": str(2100 + i * 50)}],
+        } for i, h in enumerate(dh7)]
+        sl_5d = se.build_post_gf_trip_shortlist(
+            {"query": {"origins": ["PVG", "SHA"], "destinations": list(se.REGION_PRESETS["EUROPE"]), "departure_date": "2027-02-05", "departure_date_end": "2027-02-09"}, "itineraries": []},
+            [{"itineraries": dh7_its}],
+        )
+        sl_5d_hubs = [r["hub"] for r in sl_5d["trip_com_schedule"]]
+        self.assertEqual(len(sl_5d_hubs), 14)
+        for h in dh7:
+            self.assertIn(h, sl_5d_hubs, f"Independent dark horse {h} must NOT be evicted by arbitrary <=4 cap!")
+        self.assertEqual(sl_5d["generated_url_count"], sum(len(r.get("trip_com_urls_by_date") or {}) for r in sl_5d["trip_com_schedule"]))
+        self.assertEqual(sl_5d["generated_url_count"], 70)
+
+        # 3e. build_post_gf_trip_shortlist: multi-batch BVP recovery, flat-leg RT, missing-currency rejection, OW/gateway separation
+        sl_edge = se.build_post_gf_trip_shortlist(
+            {
+                "query": {"origins": ["PVG", "SHA"], "destinations": ["MAD", "BCN", "OTP"], "departure_date": "2027-02-05", "return_date": "2027-02-12", "max_stops": 0, "origin_gateways_added": ["HKG"]},
+                "browser_verification_plan": {"google_flights_batches": [
+                    {"batch_no": 1, "direction_side": "destinations", "origins": ["PVG"], "destinations": ["MAD", "BCN"]},
+                    {"batch_no": 2, "direction_side": "destinations", "origins": ["PVG"], "destinations": ["OTP"]},
+                ]},
+                "itineraries": [
+                    # Flat-leg RT PVG->OTP->PVG (0 stops each way!)
+                    {"legs": [
+                        {"direction": "out", "dep_iata": "PVG", "arr_iata": "OTP", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"},
+                        {"direction": "return", "dep_iata": "OTP", "arr_iata": "PVG", "dep_local": "2027-02-12T10:00:00", "arr_local": "2027-02-12T22:00:00"},
+                    ], "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "3500"}]},
+                    # Missing currency price=100 MUST NOT beat CNY 3500!
+                    {"legs": [
+                        {"leg_id": "out", "segments": [{"dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]},
+                        {"leg_id": "in", "segments": [{"dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-12T10:00:00", "arr_local": "2027-02-12T22:00:00"}]},
+                    ], "tickets": [{"seller": "Google Flights", "price_orig": "100"}]},
+                    # Expanded gateway HKG->OTP->HKG MUST go to gateway_trip_com_leads (NOT PVG->OTP!)
+                    {"legs": [
+                        {"leg_id": "out", "segments": [{"dep_iata": "HKG", "arr_iata": "OTP", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]},
+                        {"leg_id": "in", "segments": [{"dep_iata": "OTP", "arr_iata": "HKG", "dep_local": "2027-02-12T10:00:00", "arr_local": "2027-02-12T22:00:00"}]},
+                    ], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "500"}]},
+                    # One-way only PVG->BCN on RT query MUST go to oneway_only_leads!
+                    {"legs": [{"leg_id": "out", "segments": [{"dep_iata": "PVG", "arr_iata": "BCN", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "300"}]},
+                ],
+            },
+            [],
+            max_hubs=1,
+        )
+        self.assertEqual([r["hub"] for r in sl_edge["trip_com_schedule"]], ["OTP"])
+        self.assertIn("MAD", sl_edge.get("unpriced_missing_currency_hubs") or [])
+        self.assertTrue(any("dcity=hkg&acity=otp" in g["trip_com_url"] for g in (sl_edge.get("gateway_trip_com_leads") or [])))
+        self.assertTrue(any(o["hub"] == "BCN" for o in (sl_edge.get("oneway_only_leads") or [])))
+
+        # 3f. search_flights_concurrent persists flex date window metadata in query
+        with patch.object(se, "search_kiwi_direct", return_value={"provider": "Kiwi", "status": "NO_FARE", "itineraries": [], "manual_url": "https://kiwi.com/t"}):
+            c_flex = se.search_flights_concurrent("PVG", "MAD", "2027-02-06", departure_flex_days=1, providers="kiwi")
+        self.assertEqual(c_flex["query"]["departure_date"], "2027-02-05")
+        self.assertEqual(c_flex["query"]["departure_date_end"], "2027-02-07")
+
+        # --- 4. flight_cli: _expand_extra_paths, brief/ledger gap statuses, wave_audit & merge-quotes P0/P1 fixes ---
+        with self.assertRaises(FileNotFoundError):
+            fcli._expand_extra_paths(["nonexistent_wave_*.json"])
+
+        # 4a. _render_brief_from_conn & ledger_db count TIMEOUT_RETRY_EXHAUSTED / LOGIN_WALL / BLOCKED_BY_ACCESS_DENIED / FILTER_RESET_FAILED as gaps!
+        with tempfile.TemporaryDirectory() as td_g:
+            cfg_g_p = Path(td_g) / "cfg_gap.yaml"
+            cfg_g_p.write_text(json.dumps({
+                "task_key": "t-gap", "route_label": "PVG->MAD", "trip_type": "ONE_WAY", "cabin": "ECONOMY",
+                "pax": {"adults": 1}, "baggage": "NONE", "rank_mode": "ITINERARY_TOP10", "price_basis": "TICKET_TOTAL",
+                "legs": [{"leg_id": "out", "origin": "PVG", "destination": "MAD", "depart_date": "2027-02-05"}],
+                "airport_pool": {"origin_airports": ["PVG"], "destination_airports": ["MAD"]},
+                "sources": {"l1_primary": ["Google_Flights", "Trip.com"]},
+                "schedule": {"tz": "Asia/Shanghai"},
+            }), encoding="utf-8")
+            inp_g_p = Path(td_g) / "inp_gap.json"
+            inp_g_p.write_text(json.dumps({
+                "run_utc": "2026-12-27T01:00:00+00:00", "search_mode": "hybrid", "itineraries": [],
+                "coverage": [
+                    {"unit_key": f"Trip.com|CDP|PVG->MAD|d{i}", "source": "Trip.com", "purchase_structure": "ONE_WAY", "dep_iata": "PVG", "dest_scope": "MAD", "date_cond": f"2027-02-0{i}", "planned": 1, "attempted": 1, "status": st, "queried_at_utc": "2026-12-27T01:00:00+00:00", "error_detail": st}
+                    for i, st in enumerate(("TIMEOUT_RETRY_EXHAUSTED", "LOGIN_WALL", "BLOCKED_BY_ACCESS_DENIED", "FILTER_RESET_FAILED"), 1)
+                ],
+            }), encoding="utf-8")
+            p_gap = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "query", "--config", str(cfg_g_p), "--input", str(inp_g_p), "--lang", "en"],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_gap.returncode, 0, p_gap.stderr)
+            brief_gap = p_gap.stdout
+            self.assertNotIn("Gaps None", brief_gap)
+            for st_k in ("TIMEOUT_RETRY_EXHAUSTED", "LOGIN_WALL", "BLOCKED_BY_ACCESS_DENIED", "FILTER_RESET_FAILED"):
+                self.assertIn(st_k, brief_gap)
+
+        # 4b. merge-quotes & wave_audit adversarial suite
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev_ok = root / "ev_ok.png"
+            ev_ok.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 128)
+            base_f = root / "base.json"
+            base_f.write_text(json.dumps({
+                "run_utc": "2026-12-27T12:00:00+00:00", "search_mode": "hybrid",
+                "query": {"origins": ["LAX", "SFO"], "destinations": ["PVG", "SHA"], "departure_date": "2027-02-05", "departure_date_end": "2027-02-06"},
+                "browser_verification_plan": {"google_flights_batches": [
+                    {"batch_no": 1, "direction_side": "origins", "origins": ["LAX", "SFO"], "destinations": ["PVG", "SHA"]},
+                ]},
+                "itineraries": [
+                    # Template on 02-05 for MU101
+                    {"itinerary_id": "b-05", "purchase_structure": "SINGLE", "legs": [{"leg_id": "out", "segments": [{"operating_flight_no": "MU101", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "3000", "verification_tier": "DISCOVERED"}]},
+                    # INDICATIVE Kiwi template (rank 0 - MUST NOT overwrite real schedule!)
+                    {"itinerary_id": "b-ind", "purchase_structure": "SINGLE", "legs": [{"leg_id": "out", "segments": [
+                        {"operating_flight_no": "CA101", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T11:00:00"},
+                        {"operating_flight_no": "CA102", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T12:15:00", "arr_local": "2027-02-05T19:00:00"},
+                    ]}], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "2500", "verification_tier": "INDICATIVE"}]},
+                    # Trip.com REFRESHED (rank 2) template with PEK arrival 11:00 (MUST NOT overwrite BOOKING_CHECKED seg 0!)
+                    {"itinerary_id": "b-tr2", "purchase_structure": "SINGLE", "legs": [{"leg_id": "out", "segments": [
+                        {"operating_flight_no": "MU201", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T11:00:00"},
+                        {"operating_flight_no": "MU202", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T13:15:00", "arr_local": "2027-02-05T20:00:00"},
+                    ]}], "tickets": [{"seller": "Trip.com", "currency": "CNY", "price_orig": "2800", "verification_tier": "REFRESHED"}]},
+                ],
+                "coverage": [],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            # Cross-folder same basename wave_01.json (dir1=GF reverse LAX/SFO, dir2=Trip) -> ZERO collision & ZERO false PVG/SHA starvation!
+            d1, d2 = root / "dir1", root / "dir2"
+            d1.mkdir(); d2.mkdir()
+            w_gf = d1 / "wave_01.json"
+            w_gf.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_gf", "phase": "GF_L1",
+                    "planned_units": ["gf:b1:2027-02-05", "air:mu_cn"],
+                    "checked_units": ["gf:b1:2027-02-05"],
+                    "blocked_or_failed_units": [{"unit": "air:mu_cn", "reason": "LOGIN_WALL (not a CAPTCHA)"}],
+                    "gf_batch_card_counts": [{"batch_id": "b1", "date": "2027-02-05", "direction": "OUTBOUND", "total_cards": 300, "card_counts_by_hub": {"LAX": 150, "SFO": 150}}],
+                    "dynamic_leads": ["search more tomorrow"],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [
+                    # Nested segment aliases + multi-leg RT top-level self_transfer + baggage_recheck_required
+                    {"itinerary_id": "rt-diy2", "purchase_structure": "DIY2", "self_transfer": True, "baggage_recheck_required": True, "legs": [
+                        {"leg_id": "out", "segments": [
+                            {"flight_no": "CA501", "origin": "PVG", "dest": "IST", "dep_time": "2027-02-05T10:00:00", "arr_time": "2027-02-05T16:00:00"},
+                            {"flight_no": "TK502", "origin": "IST", "dest": "MAD", "dep_time": "2027-02-05T17:15:00", "arr_time": "2027-02-05T20:30:00"},
+                        ]},
+                        {"leg_id": "in", "segments": [{"flight_no": "MU503", "origin": "MAD", "dest": "PVG", "dep_time": "2027-02-12T10:00:00", "arr_time": "2027-02-13T05:00:00"}]},
+                    ], "tickets": [
+                        {"ticket_no": 1, "seller": "Air China", "currency": "CNY", "price_orig": "2100", "segment_indices": [0]},
+                        {"ticket_no": 2, "seller": "Turkish", "currency": "CNY", "price_orig": "900", "segment_indices": [1, 2]},
+                    ]},
+                    # Real 11:50 layover MUST NOT be overwritten by INDICATIVE template's 11:00!
+                    {"itinerary_id": "keep-real-1150", "purchase_structure": "SINGLE", "legs": [{"leg_id": "out", "segments": [
+                        {"operating_flight_no": "CA101", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T11:50:00"},
+                        {"operating_flight_no": "CA102", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T12:15:00", "arr_local": "2027-02-05T19:00:00"},
+                    ]}], "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "2600", "verification_tier": "DISCOVERED"}]},
+                    # DIY2 Ticket 1 BOOKING_CHECKED (PEK arr 12:00) MUST NOT be overwritten by Trip.com REFRESHED (11:00)!
+                    {"itinerary_id": "protect-l3-seg0", "purchase_structure": "DIY2", "legs": [{"leg_id": "out", "segments": [
+                        {"operating_flight_no": "MU201", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T12:00:00"},
+                        {"operating_flight_no": "MU202", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T13:15:00", "arr_local": "2027-02-05T20:00:00", "self_transfer": True},
+                    ]}], "tickets": [
+                        {"ticket_no": 1, "seller": "China Eastern", "seller_type": "DIRECT_AIRLINE", "currency": "CNY", "price_orig": "1500", "verification_tier": "BOOKING_CHECKED", "evidence_path": str(ev_ok), "segment_indices": [0]},
+                        {"ticket_no": 2, "seller": "China Eastern", "currency": "CNY", "price_orig": "1400", "verification_tier": "DISCOVERED", "segment_indices": [1]},
+                    ]},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            w_tr = d2 / "wave_01.json"
+            w_tr.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_02_trip", "phase": "TRIP_L1",
+                    "planned_units": ["trip:MAD:2027-02-05", "air:mu_global"],
+                    "checked_units": ["trip:MAD:2027-02-05", "air:mu_global"],
+                    "trip_filter_reset_confirmed": True, "trip_standard_adult_confirmed": True,
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [{"itinerary_id": "tr-ok", "purchase_structure": "SINGLE", "legs": [{"leg_id": "out", "segments": [{"operating_flight_no": "IB1", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}], "tickets": [{"seller": "Trip.com", "currency": "CNY", "price_orig": "3100"}]}],
+            }, ensure_ascii=False), encoding="utf-8")
+
+            out_ok = root / "m_ok.json"
+            p_ok = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_f), "--extra", str(w_gf), "--extra", str(w_tr), "--align-schedule-from-base", "--require-wave-audit", "--strict-wave-gate", "--output", str(out_ok)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
+            s_ok = json.loads(p_ok.stdout)
+            self.assertTrue(any("DYNAMIC_LEAD_PROSE_NOTE" in h for h in s_ok["wave_audit_summary"]["hygiene_warnings"]))
+            self.assertTrue(any("ALIGNMENT_CONFLICT_PROTECTED_SEGMENT" in w for w in s_ok["alignment_warnings"]), s_ok["alignment_warnings"])
+            m_ok = json.loads(out_ok.read_text(encoding="utf-8"))
+            by_id = {x["itinerary_id"]: x for x in m_ok["itineraries"]}
+            self.assertTrue(by_id["rt-diy2"]["legs"][0]["segments"][1].get("self_transfer"))
+            self.assertTrue(by_id["rt-diy2"]["legs"][0]["segments"][0].get("baggage_recheck_required"))
+            self.assertEqual(by_id["keep-real-1150"]["legs"][0]["segments"][0]["arr_local"], "2027-02-05T11:50:00")
+            self.assertEqual(by_id["protect-l3-seg0"]["legs"][0]["segments"][0]["arr_local"], "2027-02-05T12:00:00")
+
+            # Now test ALL blocking violations in one adversarial merge!
+            w_v1 = root / "v1.json"
+            w_v1.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_v", "phase": "GF_L1",
+                    "planned_units": ["gf:b1:2027-02-05", "trip:MAD", "trip:LHR", "l3:u1"],
+                    "checked_units": ["gf:b1:2027-02-05", "trip:MAD"],
+                    "blocked_or_failed_units": [
+                        {"unit": "gf:b1:2027-02-05", "reason": "403 - 人机验证"},
+                        {"unit": "trip:LHR", "reason": "LOGIN_WALL"},
+                        {"unit": "l3:u1", "reason": "TIMEOUT_RETRY_EXHAUSTED"},
+                    ],
+                    "gf_batch_card_counts": [{"batch_id": "b1", "date": "2027-02-05", "total_cards": 100, "card_counts_by_hub": {"LAX": 100}}],
+                    "trip_filter_reset_confirmed": True,
+                    "dynamic_leads": ["GF : OTP : 2027-02-05", {"lead_id": "gf:b3", "status": "BLOCKED", "reason": "BLOCKED_BY_CAPTCHA"}],
+                    "multi_day_window_complete": False,
+                },
+                "itineraries": [
+                    # Date-only shorthand 02-06 MUST NOT align to 02-05 MU101!
+                    {"itinerary_id": "sh-06", "flights": ["MU101"], "dep_date": "2027-02-06", "price": 2000, "currency": "CNY", "seller": "Google Flights"},
+                    # Empty return leg segments=[] -> EMPTY_LEG_SEGMENTS fatal error!
+                    {"itinerary_id": "empty-ret", "legs": [
+                        {"leg_id": "out", "segments": [{"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]},
+                        {"leg_id": "in", "segments": []},
+                    ], "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "2500"}]},
+                ],
+            }, ensure_ascii=False), encoding="utf-8")
+            w_v2 = root / "v2.json"
+            w_v2.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_02_v", "phase": "GF_L1",
+                    "planned_units": ["gf:b2:2027-02-05", "l3:u1"],
+                    "checked_units": ["gf:b2:2027-02-05", "l3:u1"],
+                    "gf_batch_card_counts": [{"batch_id": "b1", "date": "2027-02-05", "total_cards": 10, "card_counts_by_hub": {"LAX": 10}}],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [],
+            }, ensure_ascii=False), encoding="utf-8")
+            p_v = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_f), "--extra", str(w_v1), "--extra", str(w_v2), "--align-schedule-from-base", "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_v.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_v.returncode, 2)
+            sv = json.loads(p_v.stdout)
+            bg_v = "\n".join(sv["wave_audit_summary"]["blocking_gaps"])
+            for tok in (
+                "CAPTCHA_SAME_WAVE_CONTRADICTION",
+                "CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES",
+                "TIMEOUT_RETRY_LIMIT_EXCEEDED",
+                "MULTI_DAY_WINDOW_INCOMPLETE(wave_01_v)",
+                "UNRESOLVED_DYNAMIC_LEAD(GF : OTP : 2027-02-05)",
+                "TRIP_STANDARD_ADULT_UNCONFIRMED(wave_01_v)",
+                "GF_BATCH_CARD_COUNTS_INCOMPLETE(wave_02_v:b2)",
+                "EMPTY_LEG_SEGMENTS",
+            ):
+                self.assertIn(tok, bg_v, f"Missing {tok} in blocking_gaps:\n{bg_v}")
+            self.assertTrue(any("sh-06:NO_BASE_MATCH" in w for w in sv["alignment_warnings"]), sv["alignment_warnings"])
+
+    def test_45_r3_p0_and_severe_p1_regressions(self) -> None:
+        """Round 3 P0 & severe P1 regression suite across ranking_engine, search_engine, and flight_cli."""
+        from unittest.mock import patch
+        import ranking_engine as re_eng
+        import search_engine as se
+
+        # 1. ranking_engine: paid primary checked bags rejected; free primary + 2nd-bag fee preserved
+        for paid_txt in (
+            "Checked: 20kg (+¥350)",
+            "Checked: 20kg (JPY 3500)",
+            "Checked: 20kg ¥350",
+            "Checked: 23kg | additional fee applies",
+        ):
+            self.assertFalse(re_eng.ticket_has_checked_baggage({"baggage_summary": paid_txt}), f"Expected False for {paid_txt!r}")
+        for free_txt in (
+            "含1件23kg托运（第2件另付费）",
+            "1pc 23kg free checked (2nd bag +€50)",
+            "23kg checked bag (no extra fee)",
+        ):
+            self.assertTrue(re_eng.ticket_has_checked_baggage({"baggage_summary": free_txt}), f"Expected True for {free_txt!r}")
+
+        # 2. search_engine: full-body (>32KB) CAPTCHA detection, no false positive on email verify, Wizz 403/429 stops in 1 call
+        big_captcha = ("x" * 34000) + "<div class='cf-turnstile'></div>"
+        self.assertTrue(se._body_has_captcha_challenge(big_captcha))
+        self.assertTrue(se._body_has_captcha_challenge("Please solve the CAPTCHA to continue"))
+        self.assertFalse(se._body_has_captcha_challenge("Please verify that your email is correct"))
+
+        wizz_hits = {"n": 0}
+        def _fake_wizz_403(*a: Any, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            wizz_hits["n"] += 1
+            return 403, b"Forbidden", {}
+        with patch.object(se, "_http_request", side_effect=_fake_wizz_403):
+            res_w403 = se._heal_wizz_version("27.4.0", timeout=5.0)
+        self.assertEqual(res_w403, "__ACCESS_DENIED__")
+        self.assertEqual(wizz_hits["n"], 1)
+
+        # 3. search_engine: --check-flex Ryanair CAPTCHA stops at 1 request; Google 502 never becomes CAPTCHA; Kiwi unpaired RT -> outbound_leads
+        fr_cal_hits = {"n": 0}
+        def _fake_fr_cal(*a: Any, **kw: Any) -> dict[str, Any]:
+            fr_cal_hits["n"] += 1
+            return {"provider": "Ryanair", "status": "BLOCKED_BY_CAPTCHA", "points": [], "error": "cf-turnstile"}
+        with patch.object(se, "search_ryanair_direct", return_value={"provider": "Ryanair", "status": "BLOCKED_BY_CAPTCHA", "itineraries": [], "calendar": [], "error": "cf-turnstile"}), \
+             patch.object(se, "search_price_calendar", side_effect=_fake_fr_cal):
+            res_flex_cap = se.search_multi_airport("MAD", "BCN", "2027-02-05", providers="ryanair", max_concurrency=1, check_flex=True)
+        self.assertEqual(fr_cal_hits["n"], 0, "Tripped Ryanair CAPTCHA must skip calendar flex check!")
+        self.assertIn("RYANAIR", res_flex_cap.get("captcha_blocked_sources") or [])
+
+        def _fake_gf_502(*a: Any, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            return 502, b"<html>502 Bad Gateway</html>", {}
+        with patch.object(se, "_http_request", side_effect=_fake_gf_502), patch.object(se.time, "sleep"):
+            res_g502 = se.search_multi_airport("PVG", "MAD,BCN", "2027-02-05", providers="google", max_concurrency=1)
+        self.assertFalse(any(c.get("status") == "BLOCKED_BY_CAPTCHA" for c in res_g502["coverage"]), res_g502["coverage"])
+
+        ow_only_it = {
+            "itinerary_id": "kw-ow-1", "purchase_structure": "SINGLE",
+            "legs": [{"leg_id": "out", "segments": [{"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+            "tickets": [{"seller": "Kiwi.com", "currency": "CNY", "price_orig": "80", "verification_tier": "DISCOVERED"}],
+        }
+        with patch.object(se, "search_kiwi_direct", return_value={"provider": "Kiwi", "status": "PRICED", "itineraries": [ow_only_it], "manual_url": "https://kiwi.com/t"}):
+            res_rt_ow = se.search_flights_concurrent("PVG", "MAD", "2027-02-05", return_date="2027-02-12", providers="kiwi")
+        self.assertEqual(res_rt_ow["itineraries"], [], "Unpaired OW must NEVER enter RT itineraries!")
+        self.assertEqual(len(res_rt_ow.get("outbound_leads") or []), 1)
+
+        # 4. search_engine: 6-origin batching keeps YIW; browser_only explicit vs preset; non-EU shortlist; multi-anchor NKG
+        bvp_6o = se.build_browser_verification_plan(
+            origins=["PVG", "NKG", "HGH", "NGB", "WNZ", "YIW"], destinations=["MAD", "BCN"],
+            departure_date="2027-02-05", return_date=None, cabin="ECONOMY", adults=1, currency="CNY",
+            top_itineraries=[], outbound_oneways=[], inbound_oneways=[],
+        )
+        covered_origs = {o for b in bvp_6o["google_flights_batches"] for o in (b.get("origins") or [])}
+        self.assertIn("YIW", covered_origs)
+
+        plan_krk = se.build_browser_only_plan(origins="PVG", destinations="EUROPE,KRK", departure_date="2027-02-05", max_stops=0)
+        self.assertIn("KRK", plan_krk["stage2_deep_dive"]["deep_dive_hubs"])
+        self.assertEqual(plan_krk["stage2_deep_dive"]["target_hub_count"], 11)
+        self.assertEqual(plan_krk["query"].get("max_stops"), 0)
+
+        us_hubs = [f"U{i:02d}" for i in range(23)]
+        sl_us = se.build_post_gf_trip_shortlist(
+            {
+                "query": {"origins": ["PVG"], "destinations": us_hubs, "departure_date": "2027-02-05"},
+                "itineraries": [
+                    {"legs": [{"leg_id": "out", "segments": [{"dep_iata": "PVG", "arr_iata": h, "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}], "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "2000"}]}
+                    for h in us_hubs[12:]
+                ],
+            },
+            [],
+            max_hubs=20,
+        )
+        sl_us_hubs = {r["hub"] for r in sl_us["trip_com_schedule"]}
+        for h_priced in us_hubs[12:]:
+            self.assertIn(h_priced, sl_us_hubs, f"Priced US hub {h_priced} must not be evicted by arbitrary 12-hub floor!")
+
+        sl_nkg = se.build_post_gf_trip_shortlist(
+            {
+                "query": {"origins": ["PVG", "SHA", "NKG"], "destinations": ["OTP"], "departure_date": "2027-02-05"},
+                "itineraries": [
+                    {"legs": [{"leg_id": "out", "segments": [{"dep_iata": "NKG", "arr_iata": "OTP", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}], "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "500"}]},
+                ],
+            },
+            [],
+        )
+        self.assertTrue(any("dcity=nkg&acity=otp" in str(r.get("trip_com_url") or "") for r in sl_nkg["trip_com_schedule"]))
+
+        # 5. flight_cli: cross-stage CAPTCHA ordering, airchina.com.cn vs ceair.com.cn, dynamic_leads CHECKED, protected BOOKING_CHECKED segment, arrive_before, coverage gap synthesis & mixed CDP+manual merge
+        cli_path = Path(__file__).resolve().parents[1] / "scripts" / "flight_cli.py"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev_png = root / "ev.png"
+            ev_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 128)
+            base_p = root / "base.json"
+            base_p.write_text(json.dumps({
+                "run_utc": "2026-12-27T12:00:00+00:00", "search_mode": "hybrid",
+                "query": {
+                    "origins": ["PVG"], "destinations": ["MAD", "OTP"], "departure_date": "2027-02-05",
+                    "arrive_before_local": "2027-02-05T18:00:00", "arrive_before_tz": "Europe/Madrid",
+                },
+                "itineraries": [
+                    {"itinerary_id": "b-tpl", "purchase_structure": "SINGLE", "legs": [{"leg_id": "out", "segments": [
+                        {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T11:00:00"},
+                        {"operating_flight_no": "CA2", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T14:00:00", "arr_local": "2027-02-05T17:00:00"},
+                    ]}], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "2500", "verification_tier": "REFRESHED"}]},
+                ],
+                "coverage": [{"unit_key": "Kiwi|OW|PVG->MAD|2027-02-05", "source": "Kiwi", "purchase_structure": "ONE_WAY", "dep_iata": "PVG", "dest_scope": "MAD", "date_cond": "2027-02-05", "planned": 1, "attempted": 1, "status": "NO_FARE", "queried_at_utc": "2026-12-27T12:00:00+00:00"}],
+            }), encoding="utf-8")
+
+            # 5a. Cross-stage wave_02_trip CAPTCHA (via "403 Please verify that you are human") blocks wave_01_l3 on source="Trip.com" AND dynamic_leads CHECKED
+            w_t2 = root / "wave_02_trip.json"
+            w_t2.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_02_trip", "phase": "TRIP_L1", "source": "Trip.com",
+                    "planned_units": ["trip:MAD:2027-02-05"], "checked_units": [],
+                    "blocked_or_failed_units": [{"unit": "trip:MAD:2027-02-05", "reason": "403 Please verify that you are human"}],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [],
+            }), encoding="utf-8")
+            w_l3 = root / "wave_01_l3.json"
+            w_l3.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_l3", "phase": "L3_CHECKOUT", "source": "Trip.com",
+                    "planned_units": ["l3:MU563+VN19:2027-02-05"], "checked_units": ["l3:MU563+VN19:2027-02-05"],
+                    "dynamic_leads": [{"unit": "trip:OTP:2027-02-05", "status": "CHECKED"}],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [],
+            }), encoding="utf-8")
+            p_cs = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_p), "--extra", str(w_t2), "--extra", str(w_l3), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_cs.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_cs.returncode, 2)
+            bg_cs = "\n".join(json.loads(p_cs.stdout)["wave_audit_summary"]["blocking_gaps"])
+            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES(wave_01_l3:TRIP:l3:MU563+VN19:2027-02-05)", bg_cs)
+            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES(wave_01_l3:TRIP:trip:OTP:2027-02-05)", bg_cs)
+
+            # 5b. airchina.com.cn CAPTCHA must NOT block ceair.com.cn; protected BOOKING_CHECKED segment survives approximate_intermediate_times=True; arrive_before prunes 18:00; gaps enter coverage!
+            w_ok = root / "wave_01_l3_ok.json"
+            w_ok.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_l3", "phase": "L3_CHECKOUT",
+                    "planned_units": ["https://www.airchina.com.cn/book"],
+                    "checked_units": [],
+                    "blocked_or_failed_units": [{"unit": "https://www.airchina.com.cn/book", "reason": "BLOCKED_BY_CAPTCHA"}],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [],
+            }), encoding="utf-8")
+            w_ok2 = root / "wave_02_l3_ok.json"
+            w_ok2.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_02_l3", "phase": "L3_CHECKOUT",
+                    "planned_units": ["https://www.ceair.com.cn/book"],
+                    "checked_units": ["https://www.ceair.com.cn/book"],
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [
+                    {
+                        "itinerary_id": "diy-prot", "purchase_structure": "DIY2", "approximate_intermediate_times": True,
+                        "legs": [{"leg_id": "out", "segments": [
+                            {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T13:55:00"},
+                            {"operating_flight_no": "CA2", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T14:00:00", "arr_local": "2027-02-05T17:00:00"},
+                        ]}],
+                        "tickets": [
+                            {"seller": "CEAir", "seller_type": "DIRECT_AIRLINE", "verification_tier": "BOOKING_CHECKED", "evidence_path": str(ev_png), "currency": "CNY", "price_orig": "1200", "segment_indices": [0]},
+                            {"seller": "Kiwi", "seller_type": "OTA", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "1100", "segment_indices": [1]},
+                        ],
+                    },
+                    {
+                        "itinerary_id": "arr-cut-out", "purchase_structure": "SINGLE",
+                        "legs": [{"leg_id": "out", "segments": [{"operating_flight_no": "IB9", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T09:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+                        "tickets": [{"seller": "Iberia", "currency": "CNY", "price_orig": "1500", "verification_tier": "REFRESHED"}],
+                    },
+                ],
+            }), encoding="utf-8")
+            cdp_extra = root / "extra_cdp.json"
+            cdp_extra.write_text(json.dumps({
+                "run_utc": "2026-12-27T12:05:00+00:00", "itineraries": [], "coverage": [],
+                "unverified_browser_leads": [{"route": "PVG->OTP", "price": 999}],
+                "cdp_audit_summary": {"status": "PARTIAL", "coverage_incomplete": True, "tasks_available": 2, "tasks_planned": 1, "unexecuted_tasks_count": 1, "unexecuted_tasks": [{"source": "Trip.com", "hub": "OTP", "date": "2027-02-05", "reason": "BUDGET_CAP"}], "unexecuted_starved_followups": [], "unexecuted_explore_urls": [], "unexecuted_l3_tasks": [], "date_resolution_failed_count": 0, "blocked_sources": [], "blocked_login_hosts": []},
+            }), encoding="utf-8")
+            out_mix = root / "merged_mix.json"
+            p_mix = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_p), "--extra", str(cdp_extra), "--extra", str(w_ok), "--extra", str(w_ok2), "--align-schedule-from-base", "--require-wave-audit", "--strict-wave-gate", "--output", str(out_mix)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_mix.returncode, 0, p_mix.stdout + p_mix.stderr)
+            s_mix = json.loads(p_mix.stdout)
+            self.assertEqual(s_mix["status"], "PARTIAL_WITH_DISCLOSED_GAPS")
+            self.assertEqual(s_mix["arrive_before_pruned_count"], 1)
+            m_mix = json.loads(out_mix.read_text(encoding="utf-8"))
+            self.assertEqual(m_mix["cdp_audit_summary"]["status"], "PARTIAL")
+            self.assertEqual(len(m_mix["unverified_browser_leads"]), 1)
+            diy_m = next(x for x in m_mix["itineraries"] if x["itinerary_id"] == "diy-prot")
+            self.assertEqual(diy_m["legs"][0]["segments"][0]["arr_local"], "2027-02-05T13:55:00", "Protected BOOKING_CHECKED segment MUST NOT be overwritten!")
+            self.assertTrue(any(c.get("status") == "BLOCKED_BY_CAPTCHA" for c in m_mix["coverage"]), "Wave CAPTCHA gap must be synthesized into coverage!")
+
+    def test_46_r4_joint_review_p0_p1_regressions(self) -> None:
+        """Round 4 Joint Review regression suite covering all 8 P0 + 8 P1 findings."""
+        import base64
+        import urllib.parse
+        from unittest.mock import patch
+        import search_engine as se
+
+        # 1. P0 #1: Wizz 404/403 "Please complete the reCAPTCHA to continue." + check_flex -> 1 req total, BLOCKED_BY_CAPTCHA
+        for code_w in (404, 403):
+            wz_cnt = {"n": 0}
+            def _fake_wz_cap(*a: Any, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+                wz_cnt["n"] += 1
+                return code_w, b'{"message":"Please complete the reCAPTCHA to continue."}', {}
+            with patch.object(se, "_http_request", side_effect=_fake_wz_cap):
+                res_w = se.search_multi_airport("MAD", "BCN", "2027-02-05", providers="wizzair", max_concurrency=1, check_flex=True)
+            self.assertEqual(wz_cnt["n"], 1, f"Wizz HTTP {code_w} reCAPTCHA must stop after 1 request!")
+            self.assertIn("WIZZAIR", res_w.get("captcha_blocked_sources") or [])
+
+        # 2. P0 #2: watch_upstream_interfaces Wizz CAPTCHA -> 1 request, BLOCKED_BY_CAPTCHA, never __CAPTCHA__ live_version
+        wu_cnt = {"n": 0}
+        def _fake_wu_http(url: str, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            if "wizzair" in url:
+                wu_cnt["n"] += 1
+                return 403, b"Please solve the CAPTCHA to continue", {}
+            return 200, b"{}", {}
+        with patch.object(se, "_http_request", side_effect=_fake_wu_http):
+            wu_res = se.watch_upstream_interfaces(check_github=False, timeout=3.0)
+        self.assertEqual(wu_cnt["n"], 1)
+        self.assertEqual(wu_res["checks"]["wizzair"]["status"], "BLOCKED_BY_CAPTCHA")
+        self.assertNotEqual(wu_res["checks"]["wizzair"].get("live_version"), "__CAPTCHA__")
+        self.assertFalse(any(d.get("component") == "Wizz Air" for d in wu_res["drifts"]))
+
+        # 3. P0 #3 & P0 #8: Kiwi same-direction RT rejected; 6 OW + 7th valid RT with max_results=6 returns the 7th RT
+        same_dir_rt = {
+            "itinerary_id": "bad-same-dir", "purchase_structure": "SINGLE",
+            "legs": [
+                {"leg_id": "out", "segments": [{"operating_flight_no": "IB1", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]},
+                {"leg_id": "ret", "segments": [{"operating_flight_no": "IB2", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-20T10:00:00", "arr_local": "2027-02-20T18:00:00"}]},
+            ],
+            "tickets": [{"seller": "Kiwi.com", "currency": "CNY", "price_orig": "1988", "verification_tier": "DISCOVERED"}],
+        }
+        paired_sd, leads_sd = se._split_roundtrip_complete_and_leads([same_dir_rt], is_roundtrip=True, orig_pool=["PVG"], dest_pool=["MAD"])
+        self.assertEqual(paired_sd, [])
+        self.assertEqual(leads_sd[0]["gap_reason"], "INVALID_ROUND_TRIP_DIRECTION")
+
+        kiwi_payload_7 = {
+            "currency": "CNY",
+            "itineraries": [
+                {"price": 500 + i, "outbound": {"segments": [{"from": "PVG", "to": "MAD", "departureTime": "2027-02-05T10:00:00", "arrivalTime": "2027-02-05T18:00:00", "carrier": "MU", "flightNumber": str(10 + i)}]}}
+                for i in range(6)
+            ] + [
+                {
+                    "price": 3200,
+                    "outbound": {"segments": [{"from": "PVG", "to": "MAD", "departureTime": "2027-02-05T10:00:00", "arrivalTime": "2027-02-05T18:00:00", "carrier": "MU", "flightNumber": "709"}]},
+                    "inbound": {"segments": [{"from": "MAD", "to": "PVG", "departureTime": "2027-02-20T12:00:00", "arrivalTime": "2027-02-21T07:00:00", "carrier": "MU", "flightNumber": "710"}]},
+                }
+            ],
+        }
+        parsed_7 = se.parse_kiwi_response(kiwi_payload_7, max_results=6, is_roundtrip=True)
+        paired_7, leads_7 = se._split_roundtrip_complete_and_leads(parsed_7, is_roundtrip=True, orig_pool=["PVG"], dest_pool=["MAD"])
+        self.assertEqual(len(paired_7), 1)
+        self.assertEqual(len(leads_7), 6)
+
+        # 4. P1 #2: Kiwi shared init 503 -> 1 HTTP call total, UPSTREAM_CHALLENGE
+        k503_cnt = {"n": 0}
+        def _fake_k503(*a: Any, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            k503_cnt["n"] += 1
+            return 503, b"Service Unavailable", {}
+        with patch.object(se, "_http_request", side_effect=_fake_k503):
+            res_k503 = se.search_multi_airport("PVG", "MAD,BCN,ATH,FRA", "2027-02-05", providers="kiwi", max_concurrency=1)
+        self.assertEqual(k503_cnt["n"], 1, "Kiwi shared init 503 must stop without repeated init/call probing!")
+        self.assertTrue(all(c["status"] == "UPSTREAM_CHALLENGE" for c in res_k503["coverage"]))
+
+        # 5. P1 #3: GF return-leg RPC 503 -> UPSTREAM_CHALLENGE (NOT NO_FARE) with outbound_leads preserved
+        gf_call = {"n": 0}
+        def _fake_gf_ret503(*a: Any, **kw: Any) -> tuple[int, bytes, dict[str, str]]:
+            gf_call["n"] += 1
+            if gf_call["n"] == 1:
+                return 200, b")]}'\n", {}
+            return 503, b"503 Service Unavailable", {}
+        fake_out_it = {
+            "itinerary_id": "gf-1", "provider": "Google_Flights", "purchase_structure": "SINGLE",
+            "legs": [{"leg_id": "out", "segments": [{"operating_flight_no": "IB1", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+            "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "3500"}],
+            "_gf_return_token": "tok-ret-1",
+        }
+        with patch.object(se, "_http_request", side_effect=_fake_gf_ret503), \
+             patch.object(se, "parse_google_batchexecute", return_value=[{"dummy": 1}]), \
+             patch.object(se, "decode_google_payload", return_value=([fake_out_it], None)):
+            res_gfr = se.search_google_flights("PVG", "MAD", "2027-02-05", return_date="2027-02-20")
+        self.assertEqual(res_gfr["status"], "UPSTREAM_CHALLENGE")
+        self.assertEqual(len(res_gfr.get("outbound_leads") or []), 1)
+
+        # 6. P1 #4: --check-flex calendar 403/503 logged in coverage AND provider_summary
+        with patch.object(se, "search_ryanair_direct", return_value={"provider": "Ryanair", "status": "PRICED", "itineraries": [], "calendar": []}), \
+             patch.object(se, "search_price_calendar", return_value={"calendar": [], "provider_statuses": [{"provider": "Ryanair", "status": "BLOCKED_BY_ACCESS_DENIED", "error": "HTTP 403"}]}):
+            res_cal403 = se.search_multi_airport("MAD", "BCN", "2027-02-05", providers="ryanair", max_concurrency=1, check_flex=True)
+        self.assertTrue(any(c.get("status") == "BLOCKED_BY_ACCESS_DENIED" for c in res_cal403["coverage"]))
+        self.assertGreaterEqual(res_cal403["provider_summary"]["Ryanair"]["blocked"], 1)
+
+        # 7. P1 #5: build_browser_only_plan 6 origins encodes YIW in decoded tfs=
+        bo6 = se.build_browser_only_plan(origins="PVG,NKG,HGH,NGB,WNZ,YIW", destinations="EUROPE", departure_date="2027-02-05")
+        decoded_blob = b""
+        for u_rec in bo6["stage2_deep_dive"]["google_flights_browser_urls"]:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(u_rec["url"]).query)
+            if "tfs" in qs:
+                t = qs["tfs"][0]
+                decoded_blob += base64.urlsafe_b64decode(t + "=" * (-len(t) % 4))
+        self.assertIn(b"YIW", decoded_blob, "6th origin YIW must be encoded in browser_only GF tfs= URLs!")
+
+        # 8. P1 #6, #7, #8: build_post_gf_trip_shortlist multi-anchor fairness, overnight flat RT split, gateway RT dedup
+        hubs7 = ["MAD", "BCN", "LHR", "CDG", "FRA", "AMS", "FCO"]
+        its_ma = []
+        for anc in ("PVG", "NKG"):
+            for i_h, h7 in enumerate(hubs7):
+                its_ma.append({
+                    "legs": [{"leg_id": "out", "segments": [{"dep_iata": anc, "arr_iata": h7, "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+                    "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": str(2000 + i_h * 50)}],
+                })
+        sl_ma = se.build_post_gf_trip_shortlist(
+            {"query": {"origins": ["PVG", "NKG"], "destinations": hubs7 + ["HHN"], "explicit_destinations": ["HHN"], "departure_date": "2027-02-05", "departure_date_end": "2027-02-09"}, "itineraries": its_ma},
+            [], max_hubs=20, max_views=70,
+        )
+        sched_hubs_ma = [r["hub"] for r in sl_ma["trip_com_schedule"]]
+        self.assertIn("HHN", sched_hubs_ma, "Explicit HHN must be scheduled in Pass 1 before 2nd anchors consume slots!")
+        self.assertEqual(sl_ma["selected_hubs_count"], len(set(sched_hubs_ma)))
+
+        # P1 #7: overnight outbound connection PVG->DXB +1d ->OTP ->PVG splits at OTP
+        sl_flat = se.build_post_gf_trip_shortlist(
+            {
+                "query": {"origins": ["PVG"], "destinations": ["MAD", "OTP"], "departure_date": "2027-02-05", "return_date": "2027-02-20"},
+                "itineraries": [{
+                    "legs": [
+                        {"dep_iata": "PVG", "arr_iata": "DXB", "dep_local": "2027-02-05T23:00:00", "arr_local": "2027-02-06T05:00:00"},
+                        {"dep_iata": "DXB", "arr_iata": "OTP", "dep_local": "2027-02-06T09:00:00", "arr_local": "2027-02-06T13:00:00"},
+                        {"dep_iata": "OTP", "arr_iata": "PVG", "dep_local": "2027-02-20T10:00:00", "arr_local": "2027-02-21T05:00:00"},
+                    ],
+                    "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "888"}],
+                }],
+            },
+            [],
+        )
+        self.assertIn("OTP", [r["hub"] for r in sl_flat["trip_com_schedule"]])
+
+        # P1 #8: gateway RT dedup includes return date & updates to lower price order-independently
+        gw_it_hi = {
+            "legs": [
+                {"leg_id": "out", "segments": [{"dep_iata": "HKG", "arr_iata": "OTP", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]},
+                {"leg_id": "ret", "segments": [{"dep_iata": "OTP", "arr_iata": "HKG", "dep_local": "2027-02-20T10:00:00", "arr_local": "2027-02-21T05:00:00"}]},
+            ],
+            "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "5555"}],
+        }
+        gw_it_lo = {
+            "legs": [
+                {"leg_id": "out", "segments": [{"dep_iata": "HKG", "arr_iata": "OTP", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]},
+                {"leg_id": "ret", "segments": [{"dep_iata": "OTP", "arr_iata": "HKG", "dep_local": "2027-02-21T10:00:00", "arr_local": "2027-02-22T05:00:00"}]},
+            ],
+            "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "888"}],
+        }
+        sl_gw = se.build_post_gf_trip_shortlist(
+            {"query": {"origins": ["PVG"], "origin_gateways_added": ["HKG"], "destinations": ["OTP"], "departure_date": "2027-02-05", "return_date": "2027-02-20", "return_date_end": "2027-02-21"}, "itineraries": [gw_it_hi, gw_it_lo]},
+            [],
+        )
+        gw_prices = {g["best_return_date"]: g["est_cny"] for g in sl_gw.get("gateway_trip_com_leads") or []}
+        self.assertEqual(gw_prices.get("2027-02-21"), 888.0)
+        self.assertEqual(gw_prices.get("2027-02-20"), 5555.0)
+
+        # 9. P0 #4, #5, #6, #7 + P1 #1: flight_cli merge-quotes adversarial suite
+        cli_path = Path(__file__).resolve().parents[1] / "scripts" / "flight_cli.py"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev_png = root / "ev46.png"
+            ev_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 128)
+            bvp_6 = se.build_browser_verification_plan(
+                origins=["PVG", "NKG", "HGH", "NGB", "WNZ", "YIW"], destinations=["MAD", "BCN"],
+                departure_date="2027-02-05", return_date=None, cabin="ECONOMY", adults=1, currency="CNY",
+                top_itineraries=[], outbound_oneways=[], inbound_oneways=[],
+                captcha_blocked_sources=["GOOGLE_FLIGHTS"],
+            )
+            self.assertTrue(all(b.get("status") == "SKIPPED_SOURCE_BLOCKED" for b in bvp_6["google_flights_batches"]))
+
+            # Base without GF captcha for alignment + planned GF batch reconciliation
+            bvp_6_ok = se.build_browser_verification_plan(
+                origins=["PVG", "NKG", "HGH", "NGB", "WNZ", "YIW"], destinations=["MAD", "BCN"],
+                departure_date="2027-02-05", return_date=None, cabin="ECONOMY", adults=1, currency="CNY",
+                top_itineraries=[], outbound_oneways=[], inbound_oneways=[],
+            )
+            base_p = root / "base46.json"
+            base_p.write_text(json.dumps({
+                "run_utc": "2026-12-27T12:00:00+00:00", "search_mode": "hybrid",
+                "query": {
+                    "origins": ["PVG", "NKG", "HGH", "NGB", "WNZ", "YIW"], "destinations": ["MAD", "BCN"],
+                    "departure_date": "2027-02-05", "arrive_before_local": "2027-02-05T18:00:00", "arrive_before_tz": "Europe/Madrid",
+                },
+                "browser_verification_plan": bvp_6_ok,
+                "itineraries": [
+                    {"itinerary_id": "tpl-2seg", "purchase_structure": "SINGLE", "legs": [{"leg_id": "out", "segments": [
+                        {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T11:00:00"},
+                        {"operating_flight_no": "CA2", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T14:00:00", "arr_local": "2027-02-05T17:00:00"},
+                    ]}], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "2500", "verification_tier": "REFRESHED"}]},
+                    {"itinerary_id": "tpl-mu101", "purchase_structure": "SINGLE", "legs": [{"leg_id": "out", "segments": [
+                        {"operating_flight_no": "MU101", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:02:00"},
+                    ]}], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "2400", "verification_tier": "REFRESHED"}]},
+                ],
+                "coverage": [],
+            }), encoding="utf-8")
+
+            # Wave covers ONLY batch 1 (PVG..WNZ), completely omitting batch 2 (YIW); tests P0 #4, #5, #6, #7!
+            w_p = root / "wave_01_gf.json"
+            w_p.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_gf", "phase": "GF_L1",
+                    "planned_units": ["gf:b1:2027-02-05"], "checked_units": ["gf:b1:2027-02-05"],
+                    "gf_batch_card_counts": [{"batch_id": "b1", "date": "2027-02-05", "direction": "OUTBOUND", "total_cards": 100, "card_counts_by_hub": {"MAD": 50, "BCN": 50}}],
+                    "trip_filter_reset_confirmed": True, "trip_standard_adult_confirmed": True,
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [
+                    # P0 #4: DIY3 Ticket 0 BOOKING_CHECKED segment_indices=[0], Tickets 1-2 omit indices, approximate_intermediate_times=True
+                    {
+                        "itinerary_id": "diy3-partial-idx", "purchase_structure": "DIY3", "approximate_intermediate_times": True,
+                        "legs": [{"leg_id": "out", "segments": [
+                            {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T13:55:00"},
+                            {"operating_flight_no": "CA2", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-05T14:00:00", "arr_local": "2027-02-05T17:00:00"},
+                        ]}],
+                        "tickets": [
+                            {"seller": "CEAir", "verification_tier": "BOOKING_CHECKED", "evidence_path": str(ev_png), "currency": "CNY", "price_orig": "1000", "segment_indices": [0]},
+                            {"seller": "Kiwi", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "800"},
+                            {"seller": "Kiwi", "verification_tier": "DISCOVERED", "currency": "CNY", "price_orig": "400"},
+                        ],
+                    },
+                    # P0 #5: Empty-legs BOOKING_CHECKED shorthand 17:58 vs template 18:02 under 18:00 cutoff
+                    {
+                        "itinerary_id": "shorthand-1758", "purchase_structure": "SINGLE",
+                        "flights": ["MU101"], "dep_iata": "PVG", "arr_iata": "MAD", "dep_date": "2027-02-05",
+                        "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T17:58:00",
+                        "tickets": [{"seller": "CEAir", "verification_tier": "BOOKING_CHECKED", "evidence_path": str(ev_png), "currency": "CNY", "price_orig": "500"}],
+                    },
+                    # P0 #6: Partial missing-ts CA2 on 02-06 MUST NOT shift to 02-05 template!
+                    {
+                        "itinerary_id": "partial-0206", "purchase_structure": "SINGLE",
+                        "legs": [{"leg_id": "out", "segments": [
+                            {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T08:00:00", "arr_local": "2027-02-05T11:00:00"},
+                            {"operating_flight_no": "CA2", "dep_iata": "PEK", "arr_iata": "MAD", "dep_local": "2027-02-06T14:00:00", "arr_local": ""},
+                        ]}],
+                        "tickets": [{"seller": "Google Flights", "verification_tier": "REFRESHED", "currency": "CNY", "price_orig": "500"}],
+                    },
+                ],
+            }), encoding="utf-8")
+            out46 = root / "m46.json"
+            p46 = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_p), "--extra", str(w_p), "--align-schedule-from-base", "--require-wave-audit", "--strict-wave-gate", "--output", str(out46)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p46.returncode, 2, p46.stdout + p46.stderr)
+            s46 = json.loads(p46.stdout)
+            self.assertIn("partial-0206:leg0:NO_BASE_MATCH", s46["alignment_warnings"])
+            self.assertIn("diy3-partial-idx:leg0:seg0:ALIGNMENT_CONFLICT_PROTECTED_SEGMENT", s46["alignment_warnings"])
+            self.assertIn("shorthand-1758:leg0:seg0:ALIGNMENT_CONFLICT_PROTECTED_SEGMENT", s46["alignment_warnings"])
+            # P0 #7: missing YIW batch MUST surface in uncovered_planned_gf_batches AND coverage!
+            self.assertTrue(s46["wave_audit_summary"]["uncovered_planned_gf_batches"], s46["wave_audit_summary"])
+            m46 = json.loads(out46.read_text(encoding="utf-8"))
+            self.assertTrue(any(c.get("status") == "GF_PLANNED_BATCH_UNCOVERED" for c in m46["coverage"]))
+            by46 = {x["itinerary_id"]: x for x in m46["itineraries"]}
+            # P0 #4 verified
+            self.assertEqual(by46["diy3-partial-idx"]["legs"][0]["segments"][0]["arr_local"], "2027-02-05T13:55:00")
+            # P0 #5 verified: shorthand-1758 kept 17:58 and survived 18:00 cutoff!
+            self.assertIn("shorthand-1758", by46)
+            self.assertEqual(by46["shorthand-1758"]["legs"][0]["segments"][0]["arr_local"], "2027-02-05T17:58:00")
+            # P0 #6 verified: partial-0206 NOT shifted onto 02-05!
+            self.assertEqual(by46["partial-0206"]["legs"][0]["segments"][1]["dep_local"], "2027-02-06T14:00:00")
+            self.assertEqual(by46["partial-0206"]["legs"][0]["segments"][1]["arr_local"], "")
+
+            # P1 #1: Base captcha_blocked_sources=["GOOGLE_FLIGHTS"] blocks executed GF wave!
+            base_cap = root / "base_cap46.json"
+            base_cap.write_text(json.dumps({
+                "run_utc": "2026-12-27T12:00:00+00:00", "captcha_blocked_sources": ["GOOGLE_FLIGHTS"],
+                "itineraries": [], "coverage": [],
+            }), encoding="utf-8")
+            p_cap = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_cap), "--extra", str(w_p), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_cap46.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_cap.returncode, 2)
+            self.assertTrue(any("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES" in g for g in json.loads(p_cap.stdout)["wave_audit_summary"]["blocking_gaps"]))
+
+    def test_47_r5_closure_regressions(self) -> None:
+        """Round 5 closure regressions covering all 5 P0 + 4 P1 findings."""
+        from unittest.mock import patch
+        import search_engine as se
+
+        # 1. P1 #4: captcha_required=false must NOT false-trigger CAPTCHA; true / error code MUST trigger
+        self.assertEqual(se._body_has_captcha_challenge('{"captcha_required": false, "itineraries": []}'), "")
+        self.assertEqual(se._body_has_captcha_challenge("status=ok&captcha_required=false"), "")
+        self.assertEqual(se._body_has_captcha_challenge(r'{"result":{"content":[{"text":"{\"captcha_required\":false}"}]}}'), "")
+        self.assertTrue(se._body_has_captcha_challenge('{"captcha_required": true}'))
+        self.assertTrue(se._body_has_captcha_challenge('{"code": "CAPTCHA_REQUIRED"}'))
+        self.assertTrue(se._body_has_captcha_challenge(r'{"result":{"content":[{"text":"{\"captcha_required\":true}"}]}}'))
+        self.assertTrue(se._body_has_captcha_challenge(r'{"result":{"content":[{"text":"{\"code\":\"CAPTCHA_REQUIRED\"}"}]}}'))
+
+        # 2. P1 #2 & P0 #1: TYO/LON metro codes accepted; SYD->PVG & 02-25 return rejected on PVG<->MAD 02-05..02-20
+        rt_tyo = {"legs": [
+            {"segments": [{"dep_iata": "PVG", "arr_iata": "NRT", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T14:00:00"}]},
+            {"segments": [{"dep_iata": "HND", "arr_iata": "PVG", "dep_local": "2027-02-20T10:00:00", "arr_local": "2027-02-20T13:00:00"}]},
+        ], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "888"}]}
+        rt_lon = {"legs": [
+            {"segments": [{"dep_iata": "PVG", "arr_iata": "LHR", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T16:00:00"}]},
+            {"segments": [{"dep_iata": "LGW", "arr_iata": "PVG", "dep_local": "2027-02-20T10:00:00", "arr_local": "2027-02-21T06:00:00"}]},
+        ], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "999"}]}
+        self.assertEqual(len(se._split_roundtrip_complete_and_leads([rt_tyo], is_roundtrip=True, orig_pool=["PVG"], dest_pool=["TYO"])[0]), 1)
+        self.assertEqual(len(se._split_roundtrip_complete_and_leads([rt_lon], is_roundtrip=True, orig_pool=["PVG"], dest_pool=["LON"])[0]), 1)
+
+        rt_syd_bad = {"legs": [
+            {"segments": [{"dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]},
+            {"segments": [{"dep_iata": "SYD", "arr_iata": "PVG", "dep_local": "2027-02-20T10:00:00", "arr_local": "2027-02-20T18:00:00"}]},
+        ], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "999"}]}
+        rt_date_bad = {"legs": [
+            {"segments": [{"dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]},
+            {"segments": [{"dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-25T10:00:00", "arr_local": "2027-02-26T06:00:00"}]},
+        ], "tickets": [{"seller": "Kiwi", "currency": "CNY", "price_orig": "999"}]}
+        p_bad, l_bad = se._split_roundtrip_complete_and_leads(
+            [rt_syd_bad, rt_date_bad], is_roundtrip=True, orig_pool=["PVG"], dest_pool=["MAD"],
+            allowed_dep_dates={"2027-02-05"}, allowed_ret_dates={"2027-02-20"},
+        )
+        self.assertEqual(p_bad, [])
+        self.assertEqual([x["gap_reason"] for x in l_bad], ["RETURN_ORIGIN_MISMATCH", "RETURN_DATE_OUT_OF_WINDOW"])
+
+        # Google return RPC skips wrong-origin SYD->PVG (999) and wrong-date 02-25 (999) and selects valid MAD->PVG 02-20 (1988)
+        gf_out_cand = {
+            "itinerary_id": "gf-o1", "provider": "Google_Flights", "purchase_structure": "SINGLE",
+            "legs": [{"leg_id": "out", "segments": [{"operating_flight_no": "IB1", "dep_iata": "PVG", "arr_iata": "MAD", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T18:00:00"}]}],
+            "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "3500"}],
+            "_gf_return_token": "tok-1",
+        }
+        gf_ret_cands = [
+            {"legs": [{"segments": [{"operating_flight_no": "QF1", "dep_iata": "SYD", "arr_iata": "PVG", "dep_local": "2027-02-20T10:00:00", "arr_local": "2027-02-20T18:00:00"}]}], "tickets": [{"price_orig": "999"}]},
+            {"legs": [{"segments": [{"operating_flight_no": "IB2", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-25T10:00:00", "arr_local": "2027-02-26T06:00:00"}]}], "tickets": [{"price_orig": "999"}]},
+            {"legs": [{"segments": [{"operating_flight_no": "IB3", "dep_iata": "MAD", "arr_iata": "PVG", "dep_local": "2027-02-20T12:00:00", "arr_local": "2027-02-21T07:00:00"}]}], "tickets": [{"price_orig": "1988"}]},
+        ]
+        dec_calls = {"n": 0}
+        def _fake_dec(*a: Any, **kw: Any):
+            dec_calls["n"] += 1
+            return ([gf_out_cand], None) if dec_calls["n"] == 1 else (gf_ret_cands, None)
+        with patch.object(se, "_http_request", return_value=(200, b")]}'\n", {})), \
+             patch.object(se, "parse_google_batchexecute", return_value=[{"ok": 1}]), \
+             patch.object(se, "decode_google_payload", side_effect=_fake_dec):
+            gf_r = se.search_google_flights("PVG", "MAD", "2027-02-05", return_date="2027-02-20")
+        self.assertEqual(gf_r["status"], "PRICED")
+        self.assertEqual(gf_r["itineraries"][0]["tickets"][0]["price_orig"], "1988")
+
+        # 3. P0 #2: 6 invalid same-direction 2-leg RT + 7th valid RT with max_results=6 returns the 7th valid RT
+        kw_6bad = {
+            "currency": "CNY",
+            "itineraries": [
+                {
+                    "price": 500 + i,
+                    "outbound": {"segments": [{"from": "PVG", "to": "MAD", "departureTime": "2027-02-05T10:00:00", "arrivalTime": "2027-02-05T18:00:00", "carrier": "IB", "flightNumber": str(10 + i)}]},
+                    "inbound": {"segments": [{"from": "PVG", "to": "MAD", "departureTime": "2027-02-20T10:00:00", "arrivalTime": "2027-02-20T18:00:00", "carrier": "IB", "flightNumber": str(20 + i)}]},
+                }
+                for i in range(6)
+            ] + [
+                {
+                    "price": 2999,
+                    "outbound": {"segments": [{"from": "PVG", "to": "MAD", "departureTime": "2027-02-05T10:00:00", "arrivalTime": "2027-02-05T18:00:00", "carrier": "IB", "flightNumber": "709"}]},
+                    "inbound": {"segments": [{"from": "MAD", "to": "PVG", "departureTime": "2027-02-20T12:00:00", "arrivalTime": "2027-02-21T07:00:00", "carrier": "IB", "flightNumber": "710"}]},
+                }
+            ],
+        }
+        parsed_6bad = se.parse_kiwi_response(kw_6bad, max_results=6, is_roundtrip=True)
+        valid_6bad, leads_6bad = se._split_roundtrip_complete_and_leads(
+            parsed_6bad, is_roundtrip=True, orig_pool=["PVG"], dest_pool=["MAD"],
+            allowed_dep_dates={"2027-02-05"}, allowed_ret_dates={"2027-02-20"},
+        )
+        self.assertEqual(len(valid_6bad), 1)
+        self.assertEqual(len(leads_6bad), 6)
+
+        # 4. P1 #3: shortlist pool recovery with empty destinations + 3-seg flat overnight RT -> NO NameError!
+        sl_empty_d = se.build_post_gf_trip_shortlist(
+            {
+                "query": {"origins": ["PVG"], "destinations": [], "departure_date": "2027-02-05", "return_date": "2027-02-20"},
+                "itineraries": [{
+                    "legs": [
+                        {"dep_iata": "PVG", "arr_iata": "DXB", "dep_local": "2027-02-05T23:00:00", "arr_local": "2027-02-06T05:00:00"},
+                        {"dep_iata": "DXB", "arr_iata": "OTP", "dep_local": "2027-02-06T09:00:00", "arr_local": "2027-02-06T13:00:00"},
+                        {"dep_iata": "OTP", "arr_iata": "PVG", "dep_local": "2027-02-20T10:00:00", "arr_local": "2027-02-21T05:00:00"},
+                    ],
+                    "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "888"}],
+                }],
+            },
+            [],
+        )
+        self.assertIn("OTP", [r["hub"] for r in sl_empty_d["trip_com_schedule"]])
+
+        # 5. P0 #3, #4, #5 + P1 #1: flight_cli merge-quotes suite
+        cli_path = Path(__file__).resolve().parents[1] / "scripts" / "flight_cli.py"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ev_png = root / "ev47.png"
+            ev_png.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 128)
+            base47 = root / "base47.json"
+            base47.write_text(json.dumps({
+                "run_utc": "2026-12-27T12:00:00+00:00",
+                "query": {"origins": ["PVG", "YIW"], "destinations": ["MAD", "BCN", "ATH", "OTP"], "departure_date": "2027-02-05", "return_date": "2027-02-20"},
+                "browser_verification_plan": {
+                    "google_flights_batches": [
+                        {"batch_no": 1, "origins": ["PVG"], "destinations": ["MAD", "BCN"]},
+                        {"batch_no": 2, "origins": ["YIW"], "destinations": ["ATH"]},
+                        {"batch_no": 3, "origins": ["YIW"], "destinations": ["MAD", "BCN"]},
+                    ]
+                },
+                "itineraries": [{
+                    "itinerary_id": "tpl-3seg-shift", "purchase_structure": "SINGLE",
+                    "legs": [{"leg_id": "out", "segments": [
+                        {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T18:00:00", "arr_local": "2027-02-05T21:00:00"},
+                        {"operating_flight_no": "CA2", "dep_iata": "PEK", "arr_iata": "FRA", "dep_local": "2027-02-06T22:40:00", "arr_local": "2027-02-07T04:00:00"},
+                        {"operating_flight_no": "LH3", "dep_iata": "FRA", "arr_iata": "MAD", "dep_local": "2027-02-07T07:00:00", "arr_local": "2027-02-07T09:30:00"},
+                    ]}],
+                    "tickets": [{"seller": "CEAir", "verification_tier": "BOOKING_CHECKED", "evidence_path": str(ev_png), "currency": "CNY", "price_orig": "1000"}],
+                }],
+                "coverage": [],
+            }), encoding="utf-8")
+
+            # Wave covers PVG->MAD,BCN and YIW->ATH, deliberately OMITTING b3 (YIW->MAD,BCN); includes flat 3-seg overnight RT & 3-seg DIY2
+            w1 = root / "w47_1.json"
+            w1.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_gf", "phase": "GF_L1",
+                    "planned_units": ["gf:PVG->MAD,BCN:2027-02-05", "gf:YIW->ATH:2027-02-05"],
+                    "checked_units": ["gf:PVG->MAD,BCN:2027-02-05", "gf:YIW->ATH:2027-02-05"],
+                    "gf_batch_card_counts": [{"batch_id": "b1", "date": "2027-02-05", "direction": "OUTBOUND", "total_cards": 100, "card_counts_by_hub": {"MAD": 50, "BCN": 50}}],
+                    "trip_filter_reset_confirmed": True, "trip_standard_adult_confirmed": True,
+                    "multi_day_window_complete": True,
+                },
+                "itineraries": [
+                    {
+                        "itinerary_id": "flat-rt-otp", "purchase_structure": "SINGLE",
+                        "legs": [
+                            {"flight_no": "EK1", "dep_iata": "PVG", "arr_iata": "DXB", "dep_local": "2027-02-05T23:00:00", "arr_local": "2027-02-06T05:00:00"},
+                            {"flight_no": "EK2", "dep_iata": "DXB", "arr_iata": "OTP", "dep_local": "2027-02-06T09:00:00", "arr_local": "2027-02-06T13:00:00"},
+                            {"flight_no": "EK3", "dep_iata": "OTP", "arr_iata": "PVG", "dep_local": "2027-02-20T10:00:00", "arr_local": "2027-02-21T05:00:00"},
+                        ],
+                        "tickets": [{"seller": "Google Flights", "currency": "CNY", "price_orig": "888", "verification_tier": "REFRESHED"}],
+                    },
+                    {
+                        "itinerary_id": "diy2-infeasible", "purchase_structure": "DIY2",
+                        "legs": [{"leg_id": "out", "segments": [
+                            {"operating_flight_no": "MU1", "dep_iata": "PVG", "arr_iata": "PEK", "dep_local": "2027-02-05T18:00:00", "arr_local": "2027-02-05T21:00:00"},
+                            {"operating_flight_no": "CA2", "dep_iata": "PEK", "arr_iata": "FRA", "dep_local": "2027-02-05T22:40:00", "arr_local": "2027-02-06T04:00:00", "self_transfer": True},
+                            {"operating_flight_no": "LH3", "dep_iata": "FRA", "arr_iata": "MAD", "dep_local": "2027-02-07T07:00:00", "arr_local": "2027-02-07T09:30:00"},
+                        ]}],
+                        "tickets": [{"seller": "Trip.com", "currency": "CNY", "price_orig": "500", "verification_tier": "REFRESHED"}],
+                    },
+                ],
+            }), encoding="utf-8")
+            m47 = root / "m47.json"
+            p47 = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base47), "--extra", str(w1), "--align-schedule-from-base", "--require-wave-audit", "--strict-wave-gate", "--output", str(m47)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p47.returncode, 0, p47.stdout + p47.stderr)
+            s47 = json.loads(p47.stdout)
+            # P0 #4: b3 (YIW->MAD,BCN) MUST be flagged uncovered despite PVG->MAD,BCN + YIW->ATH!
+            self.assertEqual(s47["wave_audit_summary"]["uncovered_planned_gf_batches"], ["b3"])
+            m47_obj = json.loads(m47.read_text(encoding="utf-8"))
+            by47 = {x["itinerary_id"]: x for x in m47_obj["itineraries"]}
+            # P0 #5: flat-rt-otp split cleanly into 2 legs (out=[PVG->DXB, DXB->OTP], in=[OTP->PVG])!
+            self.assertEqual(len(by47["flat-rt-otp"]["legs"]), 2)
+            self.assertEqual(len(by47["flat-rt-otp"]["legs"][0]["segments"]), 2)
+            self.assertEqual(by47["flat-rt-otp"]["legs"][1]["segments"][0]["dep_iata"], "OTP")
+            # P0 #3: diy2-infeasible middle segment MUST stay on 02-05 22:40 (NOT shifted to 02-06!)
+            self.assertEqual(by47["diy2-infeasible"]["legs"][0]["segments"][1]["dep_local"], "2027-02-05T22:40:00")
+
+            # P1 #1: Incremental merge preserves DOMAIN:CEAIR.COM idempotently and blocks global.ceair.com!
+            w_ce1 = root / "w_ce1.json"
+            w_ce1.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_l3", "phase": "L3_CHECKOUT",
+                    "planned_units": ["https://www.ceair.com/book"], "checked_units": [],
+                    "blocked_or_failed_units": [{"unit": "https://www.ceair.com/book", "reason": "BLOCKED_BY_CAPTCHA"}],
+                    "multi_day_window_complete": True,
+                }, "itineraries": [],
+            }), encoding="utf-8")
+            m_ce1 = root / "m_ce1.json"
+            p_ce1 = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base47), "--extra", str(w_ce1), "--require-wave-audit", "--strict-wave-gate", "--output", str(m_ce1)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_ce1.returncode, 0, p_ce1.stdout + p_ce1.stderr)
+            self.assertIn("DOMAIN:CEAIR.COM", json.loads(m_ce1.read_text(encoding="utf-8")).get("captcha_blocked_sources") or [])
+            w_ce2 = root / "w_ce2.json"
+            w_ce2.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_02_l3", "phase": "L3_CHECKOUT",
+                    "planned_units": ["https://global.ceair.com/book"], "checked_units": ["https://global.ceair.com/book"],
+                    "multi_day_window_complete": True,
+                }, "itineraries": [],
+            }), encoding="utf-8")
+            p_ce2 = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(m_ce1), "--extra", str(w_ce2), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_ce2.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_ce2.returncode, 2)
+            self.assertTrue(any("DOMAIN:CEAIR.COM" in g for g in json.loads(p_ce2.stdout)["wave_audit_summary"]["blocking_gaps"]))
+
+            # Round 6 additions: single-day RT wrong date rejected; RADAR_ROUNDTRIP SYD rejected; airline:MU101 blocks airline:MU102; PVG-MAD doesn't cover NKG->MAD
+            bad_fr_it = {
+                "itinerary_id": "fr-0225", "provider": "Ryanair", "purchase_structure": "SINGLE",
+                "legs": [
+                    {"leg_id": "out", "segments": [{"operating_flight_no": "FR1", "dep_iata": "MAD", "arr_iata": "BCN", "dep_local": "2027-02-05T10:00:00", "arr_local": "2027-02-05T11:15:00"}]},
+                    {"leg_id": "ret", "segments": [{"operating_flight_no": "FR2", "dep_iata": "BCN", "arr_iata": "MAD", "dep_local": "2027-02-25T10:00:00", "arr_local": "2027-02-25T11:15:00"}]},
+                ],
+                "tickets": [{"seller": "Ryanair", "currency": "EUR", "price_orig": "39"}],
+            }
+            with patch.object(se, "search_ryanair_direct", return_value={"provider": "Ryanair", "status": "PRICED", "itineraries": [bad_fr_it], "calendar": []}):
+                res_fr25 = se.search_multi_airport("MAD", "BCN", "2027-02-05", return_date="2027-02-20", open_jaw=False, providers="ryanair", max_concurrency=1)
+            self.assertEqual(res_fr25["itineraries"], [])
+
+            w_mu1 = root / "w_mu1.json"
+            w_mu1.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_01_l3", "phase": "L3_CHECKOUT",
+                    "planned_units": [{"unit": "airline:MU101", "url": "https://www.ceair.com/book"}], "checked_units": [],
+                    "blocked_or_failed_units": [{"unit": "airline:MU101", "url": "https://www.ceair.com/book", "reason": "BLOCKED_BY_CAPTCHA"}],
+                    "multi_day_window_complete": True,
+                }, "itineraries": [],
+            }), encoding="utf-8")
+            w_mu2 = root / "w_mu2.json"
+            w_mu2.write_text(json.dumps({
+                "wave_audit": {
+                    "wave_id": "wave_02_l3", "phase": "L3_CHECKOUT",
+                    "planned_units": [{"unit": "airline:MU102", "url": "https://www.ceair.com/book"}],
+                    "checked_units": [{"unit": "airline:MU102", "url": "https://www.ceair.com/book"}],
+                    "multi_day_window_complete": True,
+                }, "itineraries": [],
+            }), encoding="utf-8")
+            p_mu = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base47), "--extra", str(w_mu1), "--extra", str(w_mu2), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_mu.json")],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(p_mu.returncode, 2)
+            self.assertTrue(any("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES" in g for g in json.loads(p_mu.stdout)["wave_audit_summary"]["blocking_gaps"]))
 
 
 if __name__ == "__main__":

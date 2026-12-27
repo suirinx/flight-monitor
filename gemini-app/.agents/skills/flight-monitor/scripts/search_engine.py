@@ -136,6 +136,7 @@ UPSTREAM_ECOSYSTEM_REPOS: tuple[dict[str, str], ...] = (
 REGION_PRESETS: dict[str, list[str]] = {
     "SHANGHAI": ["PVG", "SHA"],
     "BEIJING": ["PEK", "PKX"],
+    "CHENGDU": ["TFU", "CTU"],
     "GREATER_BAY": ["HKG", "CAN", "SZX"],
     "CN_HUBS": ["PVG", "SHA", "PEK", "PKX", "CAN", "SZX", "TFU", "CTU", "XMN", "HGH", "XIY", "CKG", "TAO", "HKG"],
     "LONDON": ["LHR", "LGW", "STN", "LTN"],
@@ -213,6 +214,406 @@ _TRIP_METRO_CITY_CODES: dict[str, str] = {
 _GOOGLE_METRO_MIDS: dict[str, str] = {
     "Shanghai": "/m/06wjf",
 }
+
+# Case-insensitive single-airport city name -> exact 3-letter IATA aliases for safe Google Flights tfs encoding.
+# Multi-airport metros without Chrome-verified MIDs (e.g. Beijing/Tokyo/Seoul/London) safely fall back to ?q=...
+_GOOGLE_SINGLE_AIRPORT_CITY_ALIASES: dict[str, str] = {
+    "hangzhou": "HGH",
+    "nanjing": "NKG",
+    "guangzhou": "CAN",
+    "shenzhen": "SZX",
+    "xiamen": "XMN",
+    "hong kong": "HKG",
+    "hongkong": "HKG",
+    "chongqing": "CKG",
+    "macau": "MFM",
+    "macao": "MFM",
+    "qingdao": "TAO",
+    "xian": "XIY",
+    "xi'an": "XIY",
+    "singapore": "SIN",
+    "fukuoka": "FUK",
+    "busan": "PUS",
+    "sapporo": "CTS",
+    "manila": "MNL",
+    "hanoi": "HAN",
+    "ho chi minh city": "SGN",
+    "kuala lumpur": "KUL",
+    "sydney": "SYD",
+    "melbourne": "MEL",
+    "auckland": "AKL",
+    "doha": "DOH",
+    "abu dhabi": "AUH",
+    "vancouver": "YVR",
+    "munich": "MUC",
+    "amsterdam": "AMS",
+    "madrid": "MAD",
+    "barcelona": "BCN",
+    "zurich": "ZRH",
+    "geneva": "GVA",
+    "vienna": "VIE",
+    "prague": "PRG",
+    "budapest": "BUD",
+    "athens": "ATH",
+    "lisbon": "LIS",
+    "helsinki": "HEL",
+    "dublin": "DUB",
+    "copenhagen": "CPH",
+    "brussels": "BRU",
+    "sofia": "SOF",
+    "belgrade": "BEG",
+    "porto": "OPO",
+    "naples": "NAP",
+    "edinburgh": "EDI",
+    "manchester": "MAN",
+}
+
+# R1: Post-GF Targeted Trip.com hard caps & secondary pure-LCC auto-exclusion set (applied only on regional pools >12 hubs
+# unless explicitly requested by user; zero impact on Kiwi / Ryanair / Wizz Air / Google Flights coverage).
+TRIP_COM_SECONDARY_LCC_EXCLUSIONS: frozenset[str] = frozenset({
+    "HHN", "BGY", "LTN", "STN", "TRF", "WMI", "TSF", "CRL",
+})
+TRIP_COM_MAX_HUBS: int = 20
+TRIP_COM_MAX_TOTAL_VIEWS: int = 70
+
+# R3: Google Flights 3-tier volume batching (eliminates 300-card starvation while keeping wave_audit gate as double safety).
+GF_TIER1_MEGA_HUBS: frozenset[str] = frozenset({
+    "LHR", "CDG", "FRA", "AMS", "MAD", "BCN", "FCO", "MXP", "IST", "MUC",
+    "JFK", "EWR", "LAX", "SFO", "ORD", "NRT", "HND", "ICN", "HKG", "SIN",
+    "DXB", "DOH", "SYD", "MEL", "PVG", "PEK", "PKX", "CAN", "BKK",
+})
+GF_TIER3_SECONDARY_LCC_HUBS: frozenset[str] = frozenset({
+    "OTP", "SOF", "BEG", "SAW", "STN", "LTN", "BGY", "OPO", "NAP", "EDI",
+    "HHN", "CRL", "WMI", "TRF", "TSF", "RDO", "CIA", "BVA", "NYO", "EIN",
+    "GRO", "REU", "PIK", "KRK", "GDN", "KTW", "WRO", "POZ", "SKG", "MLA",
+    "LCA", "TIA", "SJJ", "TGD", "SKP", "PRN", "CLJ", "IAS", "TSR", "VAR", "BOJ",
+})
+
+
+def compute_trip_com_hub_cap(
+    pool_len: int,
+    window_days: int,
+    *,
+    max_hubs: int = TRIP_COM_MAX_HUBS,
+    max_views: int = TRIP_COM_MAX_TOTAL_VIEWS,
+) -> int:
+    """Compute post-GF Trip.com hub cap strictly enforcing <=TRIP_COM_MAX_HUBS (20) AND <=TRIP_COM_MAX_TOTAL_VIEWS (70)."""
+    eff_max_hubs = min(TRIP_COM_MAX_HUBS, max(0, int(max_hubs)))
+    eff_max_views = min(TRIP_COM_MAX_TOTAL_VIEWS, max(0, int(max_views)))
+    if pool_len <= 0 or eff_max_hubs <= 0 or eff_max_views <= 0:
+        return 0
+    days = max(1, int(window_days or 1))
+    view_cap = eff_max_views // days
+    return min(int(pool_len), eff_max_hubs, view_cap)
+
+
+_HTTP_CAPTCHA_NEG_RE = re.compile(
+    r"(?:\b(?:no|not(?:\s+a)?|without|non)[\s-]+(?:re|h)?captcha\b|\bnot\s+(?:a\s+)?(?:bot\s+)?challenge\b|"
+    r"\"?captcha_required\"?\s*[:=]\s*\"?(?:false|0|no|none|null)\b|非验证码|无人机验证|不是验证码)",
+    re.IGNORECASE,
+)
+_HTTP_CAPTCHA_BODY_RE = re.compile(
+    r"(?:g-recaptcha|h-captcha|cf-turnstile|challenges\.cloudflare\.com|/cdn-cgi/challenge-platform|"
+    r"google\.com/sorry|unusual\s+traffic\s+from\s+your\s+computer|"
+    r"px-captcha|perimeterx|datadome|geo\.captcha-delivery\.com|captcha-delivery|whaleguard|"
+    r"\"?captcha_required\"?\s*[:=]\s*\"?(?:true|1|yes)\b|\"(?:error|code|status|type)\"\s*:\s*\"(?:re|h)?captcha(?:_required)?\"|"
+    r"please\s+(?:solve|complete)\s+(?:the\s+)?(?:re|h)?captcha|(?:solve|complete)\s+(?:the\s+)?(?:re|h)?captcha|"
+    r"(?:please\s+)?(?:verify|confirm|prove)\s+(?:that\s+)?you(?:'re|\s+are)\s+(?:a\s+)?human|"
+    r"human\s+verification|are\s+you\s+a\s+robot|bot\s+verification|recaptcha/api\.js|"
+    r"人机验证|滑块验证|滑动验证|点选验证|安全验证|验证您是真人)",
+    re.IGNORECASE,
+)
+
+
+def _body_has_captcha_challenge(body: bytes | str) -> str:
+    """Return matched challenge signature when an HTTP response body contains a real CAPTCHA/anti-bot page.
+    Scans the FULL received body (no 32KB truncation), unescapes JSON-embedded quotes (e.g. MCP content[].text),
+    and excludes explicit negation prose / false boolean flags."""
+    if not body:
+        return ""
+    txt = body.decode("utf-8", errors="ignore") if isinstance(body, (bytes, bytearray)) else str(body)
+    txt_norm = txt.replace('\\"', '"').replace("\\'", "'")
+    cleaned = _HTTP_CAPTCHA_NEG_RE.sub("", txt_norm)
+    m = _HTTP_CAPTCHA_BODY_RE.search(cleaned)
+    return m.group(0) if m else ""
+
+
+def _distinct_metro_groups(iatas: list[str]) -> list[str]:
+    """Map airport codes to distinct metro-group identifiers so multi-airport cities count as 1 city."""
+    out_m: list[str] = []
+    for raw_c in iatas:
+        c = str(raw_c or "").strip().upper()
+        if not c:
+            continue
+        grp = c
+        for metro_name, members in _METRO_CITY_GROUPS:
+            if c in members:
+                grp = f"METRO:{metro_name}"
+                break
+        if grp not in out_m:
+            out_m.append(grp)
+    return out_m
+
+
+def _is_single_city_or_airport(iatas: list[str]) -> bool:
+    clean = [str(x or "").strip().upper() for x in iatas if str(x or "").strip()]
+    if len(clean) <= 1:
+        return True
+    return len(_distinct_metro_groups(clean)) <= 1
+
+
+def _is_reverse_regional_pool(base_origs: list[str], base_dests: list[str]) -> bool:
+    """True when origins form a multi-city/regional pool (e.g. NORDIC 4 hubs, NORTH_AMERICA 7 hubs, EUROPE 39 hubs)
+    and destinations are a single-city anchor or strictly smaller city pool (symmetric for one-way and round-trip)."""
+    o_clean = [str(x or "").strip().upper() for x in base_origs if str(x or "").strip()]
+    d_clean = [str(x or "").strip().upper() for x in base_dests if str(x or "").strip()]
+    if not o_clean or not d_clean:
+        return False
+    o_metros = _distinct_metro_groups(o_clean)
+    d_metros = _distinct_metro_groups(d_clean)
+    if len(o_metros) <= 1:
+        return False
+    if len(d_metros) == 1 and len(o_metros) >= 2:
+        return True
+    return len(o_metros) >= 4 and len(o_metros) > len(d_metros)
+
+
+def _extract_longest_trunk_sig(segs_x: list[dict[str, Any]], *, reverse: bool) -> str:
+    """Identify the longest/intercontinental trunk segment flight signature for single-trunk feeder diversity capping."""
+    import math
+    from time_gate import airport_tz, parse_dt_to_utc
+
+    if not segs_x:
+        return ""
+
+    def _seg_dur_m(seg_x: dict[str, Any]) -> float:
+        d_raw = seg_x.get("duration_min")
+        if d_raw is not None and not isinstance(d_raw, bool):
+            try:
+                d_val = float(d_raw)
+                if math.isfinite(d_val) and d_val > 0:
+                    return d_val
+            except Exception:
+                pass
+        dep_s = str(seg_x.get("dep_local") or seg_x.get("dep") or seg_x.get("dep_time") or "").strip()
+        arr_s = str(seg_x.get("arr_local") or seg_x.get("arr") or seg_x.get("arr_time") or "").strip()
+        if dep_s and arr_s:
+            try:
+                d_ap = str(seg_x.get("dep_iata") or seg_x.get("origin") or seg_x.get("from") or "").strip().upper()
+                a_ap = str(seg_x.get("arr_iata") or seg_x.get("dest") or seg_x.get("destination") or seg_x.get("to") or "").strip().upper()
+                d_tz = str(seg_x.get("dep_tz") or "").strip() or (airport_tz(d_ap) if d_ap else None)
+                a_tz = str(seg_x.get("arr_tz") or "").strip() or (airport_tz(a_ap) if a_ap else None)
+                dt_d = parse_dt_to_utc(dep_s, d_tz)
+                dt_a = parse_dt_to_utc(arr_s, a_tz)
+                diff_m = (dt_a - dt_d).total_seconds() / 60.0
+                if math.isfinite(diff_m) and diff_m > 0:
+                    return diff_m
+            except Exception:
+                pass
+        return -1.0
+
+    if len(segs_x) == 1:
+        trunk_seg = segs_x[0]
+    else:
+        durs = [_seg_dur_m(s) for s in segs_x]
+        if all(d > 0 for d in durs) or max(durs) >= 300.0:
+            best_i = max(range(len(segs_x)), key=lambda i: (durs[i], i if reverse else -i))
+            trunk_seg = segs_x[best_i]
+        else:
+            trunk_seg = segs_x[-1] if reverse else segs_x[0]
+    raw_fno = str(trunk_seg.get("operating_flight_no") or trunk_seg.get("flight_no") or trunk_seg.get("flight") or "")
+    trunk_fno = re.sub(r"[^A-Z0-9]", "", raw_fno.upper())
+    if not trunk_fno:
+        t_dep = str(trunk_seg.get("dep_iata") or trunk_seg.get("origin") or trunk_seg.get("from") or "").strip().upper()
+        t_arr = str(trunk_seg.get("arr_iata") or trunk_seg.get("dest") or trunk_seg.get("destination") or trunk_seg.get("to") or "").strip().upper()
+        if t_dep and t_arr:
+            trunk_fno = f"{t_dep}->{t_arr}"
+    return trunk_fno
+
+
+def _select_post_gf_trip_hubs(
+    eligible_pool: list[str],
+    raw_pool: list[str],
+    trunk_by_hub: dict[str, str],
+    cap: int,
+    *,
+    priced_hubs: set[str] | None = None,
+    explicit_hubs: set[str] | None = None,
+    max_noncore_per_trunk: int = 3,
+) -> tuple[list[str], dict[str, str], list[str], list[str]]:
+    """Unified post-GF Trip.com hub selector balancing explicit overrides, Top-30 priced dark horses, core hub floor, and <=3 single-trunk diversity."""
+    explicit_set = {str(h).strip().upper() for h in (explicit_hubs or set()) if str(h).strip()}
+    priced_set = {str(h).strip().upper() for h in (priced_hubs or set()) if str(h).strip()}
+    if cap <= 0 or not eligible_pool:
+        un_p = [h for h in eligible_pool if h in priced_set]
+        un_e = [h for h in eligible_pool if h in explicit_set]
+        return [], {}, un_p, un_e
+
+    pool_set = set(eligible_pool)
+    eu_core_set = set(REGION_PRESETS["EUROPE_CORE"])
+    eu_core_in_pool = [h for h in REGION_PRESETS["EUROPE_CORE"] if h in pool_set]
+    if len(eu_core_in_pool) >= 8:
+        core_ranked = [h for h in eligible_pool if h in eu_core_set]
+        for h_c in eu_core_in_pool:
+            if h_c not in core_ranked:
+                core_ranked.append(h_c)
+    else:
+        # Only apply core-hub floor to approved core sets (e.g. EUROPE_CORE); non-European pools rank priced candidates first!
+        core_ranked = []
+    core_set_all = set(core_ranked)
+
+    selected: list[str] = []
+    selected_set: set[str] = set()
+    trunk_counts: dict[str, int] = {}
+    priority_reason: dict[str, str] = {}
+
+    for h_ex in eligible_pool:
+        if len(selected) >= cap:
+            break
+        if h_ex in explicit_set and h_ex not in selected_set:
+            selected.append(h_ex)
+            selected_set.add(h_ex)
+            priority_reason[h_ex] = "EXPLICIT_USER_OVERRIDE"
+
+    avail = cap - len(selected)
+    core_rem = [h for h in core_ranked if h not in selected_set]
+    if avail > 0:
+        priced_top30_core_or_noncore: list[str] = []
+        sim_trunks: dict[str, int] = {}
+        for h_p in eligible_pool[:30]:
+            if h_p in selected_set or h_p not in priced_set:
+                continue
+            if h_p not in core_set_all:
+                tk_p = trunk_by_hub.get(h_p) or f"UNIQUE:{h_p}"
+                if sim_trunks.get(tk_p, 0) >= max_noncore_per_trunk:
+                    continue
+                sim_trunks[tk_p] = sim_trunks.get(tk_p, 0) + 1
+            priced_top30_core_or_noncore.append(h_p)
+
+        if cap >= TRIP_COM_MAX_HUBS and avail >= len(core_rem):
+            core_targets = set(core_rem)
+        else:
+            priced_taken = priced_top30_core_or_noncore[:avail]
+            rem_after_priced = max(0, avail - len(priced_taken))
+            core_targets = set(h for h in priced_taken if h in core_set_all)
+            for h_c in core_rem:
+                if rem_after_priced <= 0:
+                    break
+                if h_c not in core_targets:
+                    core_targets.add(h_c)
+                    rem_after_priced -= 1
+
+        noncore_budget = max(0, cap - len(selected_set | core_targets))
+        noncore_taken = 0
+        for idx_r, h in enumerate(eligible_pool):
+            if len(selected) >= cap:
+                break
+            if h in selected_set:
+                continue
+            if h in core_targets:
+                selected.append(h)
+                selected_set.add(h)
+                priority_reason[h] = "TOP30_CORE" if (idx_r < 30 and h in priced_set) else "EUROPE_CORE_FLOOR"
+            elif idx_r < 30 and h in priced_set and noncore_taken < noncore_budget:
+                tk_sig = trunk_by_hub.get(h) or f"UNIQUE:{h}"
+                if trunk_counts.get(tk_sig, 0) >= max_noncore_per_trunk:
+                    continue
+                selected.append(h)
+                selected_set.add(h)
+                trunk_counts[tk_sig] = trunk_counts.get(tk_sig, 0) + 1
+                noncore_taken += 1
+                priority_reason[h] = "TOP30_NONCORE"
+
+        for h in core_rem:
+            if len(selected) >= cap:
+                break
+            if h in core_targets and h not in selected_set:
+                selected.append(h)
+                selected_set.add(h)
+                priority_reason[h] = "EUROPE_CORE_FLOOR"
+
+        for h in eligible_pool:
+            if len(selected) >= cap:
+                break
+            if h in selected_set:
+                continue
+            tk_sig = trunk_by_hub.get(h) or f"UNIQUE:{h}"
+            if h not in core_set_all and trunk_counts.get(tk_sig, 0) >= max_noncore_per_trunk:
+                continue
+            selected.append(h)
+            selected_set.add(h)
+            if h not in core_set_all:
+                trunk_counts[tk_sig] = trunk_counts.get(tk_sig, 0) + 1
+            priority_reason[h] = "BACKFILL_RANKED"
+        for h in eligible_pool:
+            if len(selected) >= cap:
+                break
+            if h not in selected_set:
+                selected.append(h)
+                selected_set.add(h)
+                priority_reason[h] = "BACKFILL_RANKED"
+
+    rank_idx = {h: i for i, h in enumerate(eligible_pool)}
+    selected.sort(key=lambda h: rank_idx.get(h, 9999))
+    unselected_priced = [h for h in eligible_pool if h in priced_set and h not in selected_set]
+    unselected_explicit = [h for h in eligible_pool if h in explicit_set and h not in selected_set]
+    return selected[:cap], priority_reason, unselected_priced, unselected_explicit
+
+
+def filter_trip_com_eligible_hubs(
+    ranked_pool: list[str],
+    raw_pool: list[str],
+    *,
+    explicit_hubs: set[str] | None = None,
+) -> tuple[list[str], list[str]]:
+    """Auto-exclude secondary pure-LCC airports from Trip.com on large regional pools (>12 hubs) unless explicitly requested."""
+    if len(raw_pool) <= 12:
+        return list(ranked_pool), []
+    keep_explicit = {str(h).strip().upper() for h in (explicit_hubs or set()) if str(h).strip()}
+    eligible: list[str] = []
+    excluded: list[str] = []
+    for h in ranked_pool:
+        hu = str(h).strip().upper()
+        if not hu:
+            continue
+        if hu in TRIP_COM_SECONDARY_LCC_EXCLUSIONS and hu not in keep_explicit:
+            if hu not in excluded:
+                excluded.append(hu)
+            continue
+        eligible.append(hu)
+    return eligible, excluded
+
+
+def _partition_gf_tiered_batches(ranked_hubs: list[str]) -> list[tuple[str, int, list[str]]]:
+    """Partition hubs into 3 volume-isolated Google Flights tiers (Mega <=2/batch, Major <=3/batch, Secondary/LCC <=3/batch)."""
+    dedup: list[str] = []
+    seen: set[str] = set()
+    for raw_h in ranked_hubs:
+        hu = str(raw_h).strip().upper()
+        if hu and hu not in seen:
+            seen.add(hu)
+            dedup.append(hu)
+    if not dedup:
+        return []
+    t1: list[str] = []
+    t2: list[str] = []
+    t3: list[str] = []
+    for h in dedup:
+        if h in GF_TIER1_MEGA_HUBS:
+            t1.append(h)
+        elif h in GF_TIER3_SECONDARY_LCC_HUBS:
+            t3.append(h)
+        else:
+            t2.append(h)
+    batches: list[tuple[str, int, list[str]]] = []
+    for tier_name, chunk_sz, members in (
+        ("TIER1_MEGA", 2, t1),
+        ("TIER2_MAJOR", 3, t2),
+        ("TIER3_SECONDARY_LCC", 3, t3),
+    ):
+        for i in range(0, len(members), chunk_sz):
+            batches.append((tier_name, chunk_sz, members[i : i + chunk_sz]))
+    return batches
 
 # Google Flights Explore region/continent Freebase MIDs (field 22 in Explore tfs protobuf).
 _GOOGLE_REGION_MIDS: dict[str, str] = {
@@ -319,21 +720,130 @@ def _trip_com_metro_code(iatas: list[str], *, target_iata: str | None = None) ->
     return fallback
 
 
-def _google_metro_target(iatas: list[str], *, target_iata: str | None = None) -> str:
-    """Resolve a Chrome-verified Google Flights city Freebase MID (e.g. '/m/06wjf' for Shanghai PVG+SHA)
-    ONLY on a non-region pool (<8 airports) containing >=2 airports of that metro. Falls back cleanly to IATA."""
-    clean = [str(x or "").strip().upper() for x in iatas if str(x or "").strip()]
-    fallback = str(target_iata or (clean[0] if clean else "")).strip().upper()
-    if not clean or len(clean) < 2 or len(clean) >= 8:
-        return fallback
+def _distinct_anchor_trip_targets(iatas: list[str]) -> list[tuple[str, str, set[str]]]:
+    """Group fixed-end airports into distinct Trip.com metro/airport targets:
+    [(display_label, trip_city_code, member_iatas_set), ...]."""
+    clean: list[str] = []
+    for x in iatas:
+        cu = str(x or "").strip().upper()
+        if cu and cu not in clean:
+            clean.append(cu)
+    if not clean:
+        return []
     cset = set(clean)
-    anchor = fallback or clean[0]
+    used: set[str] = set()
+    groups: list[tuple[str, str, set[str]]] = []
+    for ap in clean:
+        if ap in used:
+            continue
+        matched_metro = None
+        for metro_name, members in _METRO_CITY_GROUPS:
+            if ap in members and len(cset & members) >= 2:
+                matched_metro = (metro_name, _TRIP_METRO_CITY_CODES.get(metro_name, ap), set(cset & members))
+                break
+        if matched_metro is not None:
+            groups.append(matched_metro)
+            used.update(matched_metro[2])
+        else:
+            groups.append((ap, ap, {ap}))
+            used.add(ap)
+    return groups
+
+
+def _google_metro_token_groups(iatas: list[str], *, max_per_group: int = 5) -> list[tuple[str | list[str], list[str]]]:
+    """Resolve Google Flights fixed-side tokens into chunks of <=max_per_group WITHOUT dropping ANY airport!
+    Returns list of (gf_token_or_list, covered_iatas_in_group)."""
+    clean: list[str] = []
+    for x in iatas:
+        cu = str(x or "").strip().upper()
+        if cu and cu not in clean:
+            clean.append(cu)
+    if not clean:
+        return []
+    cset = set(clean)
+    collapsed_members: dict[str, tuple[str, list[str]]] = {}
     for metro_name, members in _METRO_CITY_GROUPS:
-        if len(cset & members) >= 2 and anchor in members:
+        in_m = [ap for ap in clean if ap in members]
+        if len(in_m) >= 2:
             mid = _GOOGLE_METRO_MIDS.get(metro_name)
             if mid:
-                return mid
-    return fallback
+                for m_ap in in_m:
+                    collapsed_members[m_ap] = (mid, in_m)
+    unit_tokens: list[tuple[str, list[str]]] = []
+    seen_tok: set[str] = set()
+    for ap in clean:
+        tok, cov = collapsed_members.get(ap, (ap, [ap]))
+        if tok not in seen_tok:
+            seen_tok.add(tok)
+            unit_tokens.append((tok, list(cov)))
+    cap = max(1, int(max_per_group or 5))
+    groups: list[tuple[str | list[str], list[str]]] = []
+    for i in range(0, len(unit_tokens), cap):
+        chunk = unit_tokens[i : i + cap]
+        toks = [t for t, _ in chunk]
+        cov_all: list[str] = []
+        for _, cv in chunk:
+            for c_ap in cv:
+                if c_ap not in cov_all:
+                    cov_all.append(c_ap)
+        groups.append((toks[0] if len(toks) == 1 else toks, cov_all))
+    return groups
+
+
+def _google_metro_target(iatas: list[str], *, target_iata: str | None = None) -> str | list[str]:
+    """Resolve Google Flights origin/destination tokens WITHOUT silently dropping ANY requested airport!
+    - If an explicit out-of-pool target_iata (e.g. expanded gateway 'HKG' or radar dark horse 'FCO') is passed,
+      returns that exact target_iata immediately instead of collapsing to the base pool!"""
+    clean: list[str] = []
+    for x in iatas:
+        cu = str(x or "").strip().upper()
+        if cu and cu not in clean:
+            clean.append(cu)
+    t_u = str(target_iata or "").strip().upper()
+    if t_u and t_u not in clean:
+        return t_u
+    fallback = t_u or (clean[0] if clean else "")
+    if not clean:
+        return fallback
+    if len(clean) == 1:
+        return clean[0]
+    if len(clean) >= 8:
+        return fallback
+    groups = _google_metro_token_groups(clean, max_per_group=5)
+    return groups[0][0] if groups else fallback
+
+
+def normalize_segment_aliases(seg: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow normalized copy of a segment dict handling common shorthand aliases."""
+    if not isinstance(seg, dict):
+        return {}
+    out = dict(seg)
+    if not out.get("dep_iata"):
+        for k in ("departure_airport", "dep_airport", "origin", "from", "from_iata"):
+            if out.get(k):
+                out["dep_iata"] = str(out[k]).strip().upper()
+                break
+    if not out.get("arr_iata"):
+        for k in ("arrival_airport", "arr_airport", "dest", "destination", "to", "to_iata"):
+            if out.get(k):
+                out["arr_iata"] = str(out[k]).strip().upper()
+                break
+    if not out.get("dep_local"):
+        for k in ("departure_time", "dep_time", "dep", "depart_local", "depart_time"):
+            if out.get(k):
+                out["dep_local"] = str(out[k]).strip()
+                break
+    if not out.get("arr_local"):
+        for k in ("arrival_time", "arr_time", "arr", "arrive_local", "arrive_time"):
+            if out.get(k):
+                out["arr_local"] = str(out[k]).strip()
+                break
+    if not out.get("operating_flight_no"):
+        for k in ("flight_no", "flight", "marketing_flight_no"):
+            if out.get(k):
+                out["operating_flight_no"] = str(out[k]).strip().upper()
+                break
+    return out
 
 
 def _resolve_date_window(
@@ -410,31 +920,59 @@ def _resolve_date_window(
     }
 
 
-def expand_airport_spec(spec: str | list[str]) -> list[str]:
-    """Expand comma-separated IATA codes and/or region/city presets into deduplicated uppercase airport IATA codes."""
+_CITY_PRESET_KEYS: frozenset[str] = frozenset({
+    "SHANGHAI", "BEIJING", "CHENGDU", "GREATER_BAY", "LONDON", "PARIS", "MILAN", "TOKYO", "SEOUL", "NEW_YORK",
+})
+
+
+def parse_airport_spec_details(spec: str | list[str]) -> dict[str, list[str]]:
+    """Expand airport spec while preserving the exact distinction between user-explicit IATAs and named presets."""
     raw_items = spec.split(",") if isinstance(spec, str) else list(spec)
-    out: list[str] = []
+    iatas: list[str] = []
+    explicit_iatas: list[str] = []
+    preset_iatas: list[str] = []
+    presets: list[str] = []
+    region_presets: list[str] = []
+
+    def _add_tok(tok: str) -> None:
+        if tok in REGION_PRESETS:
+            if tok not in presets:
+                presets.append(tok)
+            if tok not in _CITY_PRESET_KEYS and tok not in region_presets:
+                region_presets.append(tok)
+            for code in REGION_PRESETS[tok]:
+                if code not in iatas:
+                    iatas.append(code)
+                if code not in preset_iatas:
+                    preset_iatas.append(code)
+        elif re.fullmatch(r"[A-Z]{3}", tok):
+            if tok not in iatas:
+                iatas.append(tok)
+            if tok not in explicit_iatas:
+                explicit_iatas.append(tok)
+
     for raw in raw_items:
         tok = str(raw or "").strip().upper()
         if not tok:
             continue
-        if tok in REGION_PRESETS:
-            for code in REGION_PRESETS[tok]:
-                if code not in out:
-                    out.append(code)
-        elif re.fullmatch(r"[A-Z]{3}", tok):
-            if tok not in out:
-                out.append(tok)
+        if tok in REGION_PRESETS or re.fullmatch(r"[A-Z]{3}", tok):
+            _add_tok(tok)
         else:
-            # Allow slash-separated combos such as "PVG/SHA"
             for sub in re.split(r"[/\s]+", tok):
-                if sub in REGION_PRESETS:
-                    for code in REGION_PRESETS[sub]:
-                        if code not in out:
-                            out.append(code)
-                elif re.fullmatch(r"[A-Z]{3}", sub) and sub not in out:
-                    out.append(sub)
-    return out
+                if sub:
+                    _add_tok(sub)
+    return {
+        "iatas": iatas,
+        "explicit_iatas": explicit_iatas,
+        "preset_iatas": preset_iatas,
+        "presets": presets,
+        "region_presets": region_presets,
+    }
+
+
+def expand_airport_spec(spec: str | list[str]) -> list[str]:
+    """Expand comma-separated IATA codes and/or region/city presets into deduplicated uppercase airport IATA codes."""
+    return parse_airport_spec_details(spec)["iatas"]
 
 
 class ProviderChallengeError(RuntimeError):
@@ -444,6 +982,249 @@ class ProviderChallengeError(RuntimeError):
         super().__init__(message)
         self.status = status
         self.manual_url = manual_url
+
+
+class _AbortedByBreakerError(RuntimeError):
+    """Raised when a shared provider circuit-breaker tripped before or during backoff wait."""
+
+
+def _wait_or_abort(delay_s: float, abort_event: threading.Event | None = None) -> None:
+    """Sleep `delay_s` seconds, aborting immediately if `abort_event` is set."""
+    if abort_event is not None:
+        if abort_event.is_set() or abort_event.wait(timeout=max(0.0, float(delay_s))):
+            raise _AbortedByBreakerError("Provider circuit-breaker tripped during backoff wait")
+    else:
+        time.sleep(max(0.0, float(delay_s)))
+
+
+def _http_request_with_r2_retry(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: float = 15.0,
+    want_response_headers: bool = False,
+    follow_redirects: bool = True,
+    abort_event: threading.Event | None = None,
+    label: str = "Provider",
+    manual_url: str = "",
+) -> tuple[int, bytes, dict[str, str]]:
+    """Unified R2 transport wrapper across ALL providers."""
+    req_kw: dict[str, Any] = {
+        "method": method,
+        "headers": headers,
+        "data": data,
+        "timeout": timeout,
+    }
+    if want_response_headers:
+        req_kw["want_response_headers"] = True
+    if not follow_redirects:
+        req_kw["follow_redirects"] = False
+    for attempt in range(2):
+        if abort_event is not None and abort_event.is_set():
+            raise _AbortedByBreakerError(f"{label} aborted by shared circuit-breaker before request")
+        try:
+            st, body, hdrs = _http_request(url, **req_kw)
+        except Exception as exc:
+            if _is_kiwi_transient_transport_error(exc):
+                if attempt == 0:
+                    _wait_or_abort(_transient_backoff_seconds(), abort_event)
+                    continue
+                raise ProviderChallengeError(
+                    "TIMEOUT_RETRY_EXHAUSTED",
+                    f"{label} timeout/disconnect persisted after 1 backoff retry: {exc}",
+                    manual_url,
+                )
+            raise
+        if _body_has_captcha_challenge(body):
+            return st, body, hdrs
+        if attempt == 0 and st in _KIWI_TRANSIENT_HTTP_CODES:
+            _wait_or_abort(_transient_backoff_seconds(), abort_event)
+            continue
+        return st, body, hdrs
+    raise RuntimeError(f"{label} retry loop exited unexpectedly")
+
+
+_EXTRA_METRO_CODE_ALIASES: dict[str, frozenset[str]] = {
+    "STO": frozenset({"ARN", "BMA", "NYO", "VST"}),
+    "MOS": frozenset({"SVO", "DME", "VKO", "ZIA"}),
+    "WAS": frozenset({"IAD", "DCA", "BWI"}),
+    "CHI": frozenset({"ORD", "MDW"}),
+    "OSA": frozenset({"KIX", "ITM", "UKB"}),
+    "YTO": frozenset({"YYZ", "YTZ"}),
+    "YMQ": frozenset({"YUL"}),
+    "RIO": frozenset({"GIG", "SDU"}),
+    "SAO": frozenset({"GRU", "CGH", "VCP"}),
+    "BUE": frozenset({"EZE", "AEP"}),
+    "BUH": frozenset({"OTP", "BBU"}),
+    "BER": frozenset({"BER"}),
+}
+
+
+def _date_window_set_rt(start_d: str | None, end_d: str | None = None, flex_days: int = 0) -> set[str] | None:
+    s0 = str(start_d or "").strip()[:10]
+    if len(s0) != 10:
+        return None
+    try:
+        d0 = date.fromisoformat(s0)
+    except ValueError:
+        return None
+    s1 = str(end_d or "").strip()[:10]
+    d1 = d0
+    if len(s1) == 10:
+        try:
+            d1 = max(d0, date.fromisoformat(s1))
+        except ValueError:
+            d1 = d0
+    fl = max(0, int(flex_days or 0))
+    lo = d0 - timedelta(days=fl)
+    hi = d1 + timedelta(days=fl)
+    out_d: set[str] = set()
+    cur = lo
+    while cur <= hi:
+        out_d.add(cur.isoformat())
+        cur += timedelta(days=1)
+    return out_d
+
+
+def _same_metro_or_iata_rt(a1: str, a2: str) -> bool:
+    c1, c2 = str(a1 or "").strip().upper(), str(a2 or "").strip().upper()
+    if not c1 or not c2:
+        return False
+    if c1 == c2:
+        return True
+    for _mn, mems in _METRO_CITY_GROUPS:
+        mc = _TRIP_METRO_CITY_CODES.get(_mn, "")
+        full_m = mems | ({mc} if mc else set())
+        if c1 in full_m and c2 in full_m:
+            return True
+    for mc, mems in _EXTRA_METRO_CODE_ALIASES.items():
+        full_m = mems | {mc}
+        if c1 in full_m and c2 in full_m:
+            return True
+    return False
+
+
+def _expand_metro_pool_rt(codes: list[str] | set[str] | None) -> set[str]:
+    out_p: set[str] = set()
+    for raw in (codes or []):
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        c = s.upper()
+        matched_metro = False
+        for mn, mems in _METRO_CITY_GROUPS:
+            mc = _TRIP_METRO_CITY_CODES.get(mn, "")
+            if c == mn.upper() or (mc and c == mc) or c in mems:
+                out_p.update(mems)
+                if mc:
+                    out_p.add(mc)
+                matched_metro = True
+        for mc, mems in _EXTRA_METRO_CODE_ALIASES.items():
+            if c == mc or c in mems:
+                out_p.update(mems)
+                out_p.add(mc)
+                matched_metro = True
+        if len(c) == 3 and c.isalpha():
+            out_p.add(c)
+        elif not matched_metro and c in REGION_PRESETS:
+            out_p.update(REGION_PRESETS[c])
+    return out_p
+
+
+def _split_roundtrip_complete_and_leads(
+    its: list[dict[str, Any]],
+    *,
+    is_roundtrip: bool,
+    orig_pool: list[str] | set[str] | None = None,
+    dest_pool: list[str] | set[str] | None = None,
+    allowed_dep_dates: set[str] | None = None,
+    allowed_ret_dates: set[str] | None = None,
+    require_same_hub: bool = False,
+    gap_reason: str = "MISSING_RETURN_LEG",
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Enforce strict round-trip structural, directional & chronological completeness across all providers.
+    Unpaired 1-leg records or same-direction duplicate legs move to outbound_leads (never entering formal RT itineraries)."""
+    if not is_roundtrip:
+        return list(its), []
+    orig_m = _expand_metro_pool_rt(orig_pool)
+    dest_m = _expand_metro_pool_rt(dest_pool)
+    paired: list[dict[str, Any]] = []
+    leads: list[dict[str, Any]] = []
+    for it in its:
+        if not isinstance(it, dict):
+            continue
+        lgs = it.get("legs") or []
+        valid_legs = [
+            lg for lg in lgs
+            if isinstance(lg, dict) and isinstance(lg.get("segments"), list) and len(lg["segments"]) > 0
+        ]
+        if len(valid_legs) < 2:
+            ld = dict(it)
+            ld.setdefault("gap_reason", gap_reason)
+            leads.append(ld)
+            continue
+        s0_l = valid_legs[0]["segments"]
+        s1_l = valid_legs[1]["segments"]
+        o_dep = str(s0_l[0].get("dep_iata") or "").strip().upper()
+        o_arr = str(s0_l[-1].get("arr_iata") or "").strip().upper()
+        r_dep = str(s1_l[0].get("dep_iata") or "").strip().upper()
+        r_arr = str(s1_l[-1].get("arr_iata") or "").strip().upper()
+        if o_dep and o_arr and r_dep and r_arr and _same_metro_or_iata_rt(o_dep, r_dep) and _same_metro_or_iata_rt(o_arr, r_arr):
+            ld = dict(it)
+            ld["gap_reason"] = "INVALID_ROUND_TRIP_DIRECTION"
+            leads.append(ld)
+            continue
+        if orig_m and o_dep and o_dep not in orig_m:
+            ld = dict(it)
+            ld["gap_reason"] = "OUTBOUND_ORIGIN_MISMATCH"
+            leads.append(ld)
+            continue
+        if orig_m and r_arr and r_arr not in orig_m:
+            ld = dict(it)
+            ld["gap_reason"] = "RETURN_DESTINATION_MISMATCH"
+            leads.append(ld)
+            continue
+        if dest_m and o_arr and o_arr not in dest_m:
+            ld = dict(it)
+            ld["gap_reason"] = "OUTBOUND_DESTINATION_MISMATCH"
+            leads.append(ld)
+            continue
+        if dest_m and r_dep and r_dep not in dest_m:
+            ld = dict(it)
+            ld["gap_reason"] = "RETURN_ORIGIN_MISMATCH"
+            leads.append(ld)
+            continue
+        if dest_m and orig_m and not (orig_m & dest_m) and r_dep and r_dep in orig_m:
+            ld = dict(it)
+            ld["gap_reason"] = "INVALID_ROUND_TRIP_DIRECTION"
+            leads.append(ld)
+            continue
+        if require_same_hub and o_arr and r_dep and not _same_metro_or_iata_rt(o_arr, r_dep):
+            ld = dict(it)
+            ld["gap_reason"] = "ASYMMETRIC_OPEN_JAW_NOT_ALLOWED"
+            leads.append(ld)
+            continue
+        o_dt = str(s0_l[0].get("dep_local") or "")[:10]
+        r_dt = str(s1_l[0].get("dep_local") or "")[:10]
+        if len(o_dt) == 10 and len(r_dt) == 10 and r_dt < o_dt:
+            ld = dict(it)
+            ld["gap_reason"] = "RETURN_BEFORE_OUTBOUND"
+            leads.append(ld)
+            continue
+        if allowed_dep_dates and len(o_dt) == 10 and o_dt not in allowed_dep_dates:
+            ld = dict(it)
+            ld["gap_reason"] = "OUTBOUND_DATE_OUT_OF_WINDOW"
+            leads.append(ld)
+            continue
+        if allowed_ret_dates and len(r_dt) == 10 and r_dt not in allowed_ret_dates:
+            ld = dict(it)
+            ld["gap_reason"] = "RETURN_DATE_OUT_OF_WINDOW"
+            leads.append(ld)
+            continue
+        paired.append(it)
+    return paired, leads
 
 
 # ---------------------------------------------------------------------------
@@ -607,15 +1388,38 @@ def _pb_field_str(field_num: int, text: str) -> bytes:
     return _pb_field_bytes(field_num, text.encode("utf-8"))
 
 
-def _pb_gf_location(loc: str) -> bytes:
-    """Encode a Google Flights Airport (type=1 IATA) or City/Entity Freebase MID (type=2 /m/...)."""
+def _resolve_gf_location_token(loc: str) -> tuple[int, str] | None:
+    """Resolve a Google Flights Location into (type=1 IATA | type=2 verified MID) or None if unverified city text."""
     raw = str(loc or "").strip()
+    if not raw:
+        return None
     if raw.startswith(("/m/", "/g/")):
-        return _pb_field_varint(1, 2) + _pb_field_str(2, raw)
+        return (2, raw)
     mid = _GOOGLE_METRO_MIDS.get(raw)
     if mid:
-        return _pb_field_varint(1, 2) + _pb_field_str(2, mid)
-    return _pb_field_varint(1, 1) + _pb_field_str(2, raw.upper())
+        return (2, mid)
+    low = raw.lower()
+    for k_mid, v_mid in _GOOGLE_METRO_MIDS.items():
+        if k_mid.lower() == low:
+            return (2, v_mid)
+    if re.fullmatch(r"[A-Za-z]{3}", raw):
+        return (1, raw.upper())
+    single_iata = _GOOGLE_SINGLE_AIRPORT_CITY_ALIASES.get(low)
+    if single_iata:
+        return (1, single_iata)
+    return None
+
+
+def _pb_gf_location(loc: str) -> bytes:
+    """Encode a Google Flights Airport (type=1 3-letter IATA) or verified City Freebase MID (type=2 /m/...)."""
+    resolved = _resolve_gf_location_token(loc)
+    if resolved is None:
+        raise ValueError(
+            f"Unsupported Google Flights tfs location {loc!r}: pass a 3-letter IATA code, verified city MID, "
+            "or use build_google_explore_url() which falls back safely to ?q=..."
+        )
+    loc_type, loc_code = resolved
+    return _pb_field_varint(1, loc_type) + _pb_field_str(2, loc_code)
 
 
 def _norm_gf_loc_list(val: Any) -> list[str]:
@@ -624,7 +1428,14 @@ def _norm_gf_loc_list(val: Any) -> list[str]:
     else:
         s = str(val or "").strip()
         out = [s] if s else []
-    return [x if x.startswith(("/m/", "/g/")) or x in _GOOGLE_METRO_MIDS else x.upper() for x in out]
+    normed: list[str] = []
+    for x in out:
+        res = _resolve_gf_location_token(x)
+        if res is not None:
+            normed.append(res[1])
+        else:
+            normed.append(x.upper())
+    return normed
 
 
 def encode_google_tfs(
@@ -796,8 +1607,28 @@ def build_google_flights_url(
     """Build a direct, clickable Google Flights search URL using the encoded Protobuf `tfs`.
 
     Pass `currency=None` or `currency="auto"` to omit `&curr=` (prevents Google Flights "Oops" on non-CN IPs).
+    Safely falls back to a human-readable `?q=...` URL if a caller passes an unverified multi-airport city name.
     """
-    tfs = encode_google_tfs(legs, cabin=cabin, trip_type=trip_type, adults=adults)
+    try:
+        tfs = encode_google_tfs(legs, cabin=cabin, trip_type=trip_type, adults=adults)
+    except ValueError:
+        if not legs:
+            raise
+        l0 = legs[0]
+        o0 = l0.get("origin")
+        d0 = l0.get("destination")
+        o_txt = " ".join(str(x) for x in o0) if isinstance(o0, (list, tuple)) else str(o0 or "")
+        d_txt = " ".join(str(x) for x in d0) if isinstance(d0, (list, tuple)) else str(d0 or "")
+        dt0 = str(l0.get("date") or "").strip()
+        q_s = f"Flights from {o_txt} to {d_txt}" + (f" on {dt0}" if dt0 else "")
+        if len(legs) >= 2 and str(legs[1].get("date") or "").strip():
+            q_s += f" through {str(legs[1]['date']).strip()}"
+        fb_p: dict[str, str] = {"q": q_s, "hl": hl}
+        if currency is not None:
+            c_tok = str(currency).strip().upper()
+            if c_tok and c_tok not in _GF_AUTO_CURRENCY_TOKENS:
+                fb_p["curr"] = c_tok
+        return f"https://www.google.com/travel/flights?{urllib.parse.urlencode(fb_p)}"
     params: dict[str, str] = {"tfs": tfs}
     if tfu and str(tfu).strip():
         params["tfu"] = str(tfu).strip()
@@ -1213,6 +2044,7 @@ def search_google_flights(
     airlines: list[str] | None = None,
     timeout: float = 15.0,
     max_results: int = 25,
+    abort_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Query Google Flights directly via RPC (`GetShoppingResults`) with `tfs` Protobuf fallback."""
     t0 = time.perf_counter()
@@ -1229,13 +2061,13 @@ def search_google_flights(
     manual_url = build_google_flights_url(legs, cabin=cabin, adults=adults, currency=curr)
     gl = _CURRENCY_TO_GL.get(curr, "US")
 
-    # Path A: GetShoppingResults RPC
+    # Path A: GetShoppingResults RPC (R2: 1x 15-30s backoff ONLY on pure transient timeout/reset/504; ZERO retry on CAPTCHA/403/429/502/503)
     rpc_err: ProviderChallengeError | None = None
     try:
         f_req = build_google_shopping_f_req(legs, cabin=cabin, adults=adults, sort_cheapest=True)
         rpc_qs = urllib.parse.urlencode({"hl": "en", "gl": gl, "curr": curr})
         rpc_url = f"{GOOGLE_SHOPPING_RPC_URL}?{rpc_qs}"
-        status, body, _ = _http_request(
+        status, body, _ = _http_request_with_r2_retry(
             rpc_url,
             method="POST",
             headers={
@@ -1244,9 +2076,21 @@ def search_google_flights(
             },
             data=f"f.req={f_req}".encode("utf-8"),
             timeout=timeout,
+            abort_event=abort_event,
+            label="Google Flights RPC",
+            manual_url=manual_url,
         )
-        if status == 429 or status == 403:
-            raise ProviderChallengeError("BLOCKED_BY_CAPTCHA", f"Google Flights HTTP {status}", manual_url)
+        cap_sig = _body_has_captcha_challenge(body)
+        if cap_sig:
+            raise ProviderChallengeError("BLOCKED_BY_CAPTCHA", f"Google Flights challenge ({cap_sig}, HTTP {status})", manual_url)
+        if status == 403:
+            raise ProviderChallengeError("BLOCKED_BY_ACCESS_DENIED", f"Google Flights HTTP {status}", manual_url)
+        if status == 429:
+            raise ProviderChallengeError("RATE_LIMITED", f"Google Flights HTTP {status}", manual_url)
+        if status == 504:
+            raise ProviderChallengeError("TIMEOUT_RETRY_EXHAUSTED", "Google Flights RPC HTTP 504 persisted after 1 backoff retry", manual_url)
+        if status in (502, 503):
+            raise ProviderChallengeError("UPSTREAM_CHALLENGE", f"Google Flights HTTP {status}", manual_url)
         if status != 200:
             raise ProviderChallengeError("UPSTREAM_CHALLENGE", f"Google Flights HTTP {status}", manual_url)
         payloads = parse_google_batchexecute(body.decode("utf-8", errors="replace"))
@@ -1254,39 +2098,147 @@ def search_google_flights(
             its, insights = decode_google_payload(
                 payloads[0], currency=curr, booking_url=manual_url, max_results=max_results, expected_legs=len(legs)
             )
-            # Round-trip 2nd-leg pairing when RPC returns a valid outbound return-selection token (1 polite call for top pick)
             if len(legs) == 2 and its and its[0].get("_gf_return_token"):
                 top_out = its[0]
                 tok = str(top_out.pop("_gf_return_token"))
                 try:
-                    f_req2 = build_google_shopping_f_req(
-                        legs, cabin=cabin, adults=adults, sort_cheapest=True, selected_outbound_token=tok
-                    )
-                    st2, body2, _ = _http_request(
+                    st2, body2, _ = _http_request_with_r2_retry(
                         rpc_url,
                         method="POST",
                         headers={
                             "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
                             "Accept-Language": "en-US,en;q=0.9",
                         },
-                        data=f"f.req={f_req2}".encode("utf-8"),
+                        data=f"f.req={build_google_shopping_f_req(legs, cabin=cabin, adults=adults, sort_cheapest=True, selected_outbound_token=tok)}".encode("utf-8"),
                         timeout=min(timeout, 10.0),
+                        abort_event=abort_event,
+                        label="Google Flights return-leg RPC",
+                        manual_url=manual_url,
                     )
-                    if st2 == 200:
+                except ProviderChallengeError as pe2:
+                    for _it_c in its:
+                        _it_c.pop("_gf_return_token", None)
+                        _it_c.setdefault("gap_reason", pe2.status)
+                    return {
+                        "provider": "Google_Flights",
+                        "status": pe2.status,
+                        "method": "CIRCUIT_BROKEN",
+                        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                        "itineraries": [],
+                        "outbound_leads": its,
+                        "price_insights": insights,
+                        "manual_url": manual_url,
+                        "error": str(pe2),
+                    }
+                cap_sig2 = _body_has_captcha_challenge(body2)
+                if cap_sig2:
+                    for _it_c in its:
+                        _it_c.pop("_gf_return_token", None)
+                        _it_c.setdefault("gap_reason", "RETURN_LEG_CAPTCHA")
+                    return {
+                        "provider": "Google_Flights",
+                        "status": "BLOCKED_BY_CAPTCHA",
+                        "method": "CIRCUIT_BROKEN",
+                        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                        "itineraries": [],
+                        "outbound_leads": its,
+                        "price_insights": insights,
+                        "manual_url": manual_url,
+                        "error": f"Google Flights return-leg challenge ({cap_sig2}, HTTP {st2})",
+                        "remediation": "Return-leg RPC hit CAPTCHA; outbound leads preserved separately without emitting unpaired RT. Open manual_url without automation.",
+                    }
+                if st2 in (403, 429, 502, 503, 504) or st2 != 200:
+                    st2_lbl = (
+                        "BLOCKED_BY_ACCESS_DENIED" if st2 == 403
+                        else ("RATE_LIMITED" if st2 == 429
+                              else ("TIMEOUT_RETRY_EXHAUSTED" if st2 == 504 else "UPSTREAM_CHALLENGE"))
+                    )
+                    for _it_c in its:
+                        _it_c.pop("_gf_return_token", None)
+                        _it_c.setdefault("gap_reason", st2_lbl)
+                    return {
+                        "provider": "Google_Flights",
+                        "status": st2_lbl,
+                        "method": "CIRCUIT_BROKEN",
+                        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                        "itineraries": [],
+                        "outbound_leads": its,
+                        "price_insights": insights,
+                        "manual_url": manual_url,
+                        "error": f"Google Flights return-leg HTTP {st2}",
+                    }
+                if st2 == 200:
+                    try:
                         pl2 = parse_google_batchexecute(body2.decode("utf-8", errors="replace"))
                         if pl2:
-                            ret_its, _ = decode_google_payload(pl2[0], currency=curr, booking_url=manual_url, max_results=3)
-                            if ret_its and ret_its[0].get("legs"):
-                                top_out["legs"].append(ret_its[0]["legs"][0])
+                            ret_its, _ = decode_google_payload(pl2[0], currency=curr, booking_url=manual_url, max_results=10)
+                            out_segs0 = (top_out.get("legs") or [{}])[0].get("segments") or []
+                            o0_dep_g = str(out_segs0[0].get("dep_iata") or "").upper() if out_segs0 else ""
+                            o0_arr_g = str(out_segs0[-1].get("arr_iata") or "").upper() if out_segs0 else ""
+                            o0_dt_g = str(out_segs0[0].get("dep_local") or "")[:10] if out_segs0 else ""
+                            _gf_o_pool = _expand_metro_pool_rt(_norm_gf_loc_list(legs[0].get("origin"))) if legs else set()
+                            _gf_d_pool = _expand_metro_pool_rt(_norm_gf_loc_list(legs[0].get("destination"))) if legs else set()
+                            _gf_exp_ret_d = str(legs[1].get("date") or "")[:10] if len(legs) >= 2 else ""
+                            matched_ret = None
+                            for r_cand in (ret_its or []):
+                                r_lgs = r_cand.get("legs") or []
+                                if not r_lgs or not r_lgs[0].get("segments"):
+                                    continue
+                                rs0 = r_lgs[0]["segments"]
+                                rd_i = str(rs0[0].get("dep_iata") or "").upper()
+                                ra_i = str(rs0[-1].get("arr_iata") or "").upper()
+                                r_dt_g = str(rs0[0].get("dep_local") or "")[:10]
+                                if o0_dep_g and o0_arr_g and _same_metro_or_iata_rt(o0_dep_g, rd_i) and _same_metro_or_iata_rt(o0_arr_g, ra_i):
+                                    continue
+                                if _gf_o_pool and ra_i and ra_i not in _gf_o_pool:
+                                    continue
+                                if not _gf_o_pool and o0_dep_g and ra_i and not _same_metro_or_iata_rt(o0_dep_g, ra_i):
+                                    continue
+                                if _gf_d_pool and rd_i and rd_i not in _gf_d_pool:
+                                    continue
+                                if not _gf_d_pool and o0_arr_g and rd_i and not _same_metro_or_iata_rt(o0_arr_g, rd_i):
+                                    continue
+                                if len(o0_dt_g) == 10 and len(r_dt_g) == 10 and r_dt_g < o0_dt_g:
+                                    continue
+                                if len(_gf_exp_ret_d) == 10 and len(r_dt_g) == 10 and r_dt_g != _gf_exp_ret_d:
+                                    continue
+                                matched_ret = r_cand
+                                break
+                            if matched_ret is not None:
+                                top_out["legs"].append(matched_ret["legs"][0])
                                 tot_s = sum(len(lg["segments"]) for lg in top_out["legs"])
                                 top_out["tickets"][0]["segment_indices"] = list(range(tot_s))
-                                top_out["tickets"][0]["price_orig"] = ret_its[0]["tickets"][0]["price_orig"]
+                                top_out["tickets"][0]["price_orig"] = matched_ret["tickets"][0]["price_orig"]
                                 top_out["tickets"][0].pop("note", None)
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
             for it in its:
                 it.pop("_gf_return_token", None)
-            return {
+            _gf_orig_p = _norm_gf_loc_list(legs[0].get("origin")) if legs else None
+            _gf_dest_p = _norm_gf_loc_list(legs[0].get("destination")) if legs else None
+            _gf_dep_ds = {str(legs[0].get("date") or "")[:10]} if (legs and len(str(legs[0].get("date") or "")) >= 10) else None
+            _gf_ret_ds = {str(legs[1].get("date") or "")[:10]} if (len(legs) >= 2 and len(str(legs[1].get("date") or "")) >= 10) else None
+            paired_rt, unpaired_out = _split_roundtrip_complete_and_leads(
+                its,
+                is_roundtrip=(len(legs) == 2),
+                orig_pool=_gf_orig_p,
+                dest_pool=_gf_dest_p,
+                allowed_dep_dates=_gf_dep_ds,
+                allowed_ret_dates=_gf_ret_ds,
+            )
+            if len(legs) == 2 and unpaired_out and not paired_rt:
+                return {
+                    "provider": "Google_Flights",
+                    "status": "PARTIAL_OUTBOUND_ONLY",
+                    "method": "RPC_GET_SHOPPING_RESULTS_UNPAIRED",
+                    "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                    "itineraries": [],
+                    "outbound_leads": unpaired_out,
+                    "price_insights": insights,
+                    "manual_url": manual_url,
+                }
+            its = paired_rt
+            res_ok_g: dict[str, Any] = {
                 "provider": "Google_Flights",
                 "status": "PRICED" if its else "NO_FARE",
                 "method": "RPC_GET_SHOPPING_RESULTS",
@@ -1295,27 +2247,38 @@ def search_google_flights(
                 "price_insights": insights,
                 "manual_url": manual_url,
             }
+            if unpaired_out:
+                res_ok_g["outbound_leads"] = unpaired_out
+            return res_ok_g
+    except _AbortedByBreakerError as ab_e:
+        return {
+            "provider": "Google_Flights",
+            "status": "BLOCKED_BY_CAPTCHA",
+            "method": "SHARED_CIRCUIT_BREAKER",
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "price_insights": None,
+            "manual_url": manual_url,
+            "error": str(ab_e),
+        }
     except ProviderChallengeError as pe:
-        if pe.status == "BLOCKED_BY_CAPTCHA":
-            # Strict CAPTCHA / rate-limit circuit breaker: NEVER send a second request to Google!
-            return {
-                "provider": "Google_Flights",
-                "status": pe.status,
-                "method": "CIRCUIT_BROKEN",
-                "elapsed_seconds": round(time.perf_counter() - t0, 2),
-                "itineraries": [],
-                "price_insights": None,
-                "manual_url": manual_url,
-                "error": str(pe),
-                "remediation": "Use remaining live providers or open manual_url via Antigravity browser subagent (never bypass CAPTCHA).",
-            }
-        rpc_err = pe
+        return {
+            "provider": "Google_Flights",
+            "status": pe.status,
+            "method": "CIRCUIT_BROKEN",
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "price_insights": None,
+            "manual_url": manual_url,
+            "error": str(pe),
+            "remediation": "Use remaining live providers or open manual_url via local Chrome CDP (never bypass CAPTCHA).",
+        }
     except Exception as exc:
         rpc_err = ProviderChallengeError("FAILED", str(exc), manual_url)
 
-    # Path B: Single polite fallback to Protobuf `tfs` HTML GET (only on non-CAPTCHA RPC schema/edge mismatch)
+    # Path B: Single polite fallback to Protobuf `tfs` HTML GET (ONLY on HTTP 200 RPC schema mismatch)
     try:
-        status, body, _ = _http_request(
+        status, body, _ = _http_request_with_r2_retry(
             manual_url,
             method="GET",
             headers={
@@ -1323,9 +2286,19 @@ def search_google_flights(
                 "Cookie": "CONSENT=PENDING+987; SOCS=CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiAo_CmBg",
             },
             timeout=timeout,
+            abort_event=abort_event,
+            label="Google Flights HTML",
+            manual_url=manual_url,
         )
-        if status in (403, 429):
-            raise ProviderChallengeError("BLOCKED_BY_CAPTCHA", f"Google Flights HTML HTTP {status}", manual_url)
+        cap_sig_b = _body_has_captcha_challenge(body)
+        if cap_sig_b:
+            raise ProviderChallengeError("BLOCKED_BY_CAPTCHA", f"Google Flights HTML challenge ({cap_sig_b}, HTTP {status})", manual_url)
+        if status == 403:
+            raise ProviderChallengeError("BLOCKED_BY_ACCESS_DENIED", f"Google Flights HTML HTTP {status}", manual_url)
+        if status == 429:
+            raise ProviderChallengeError("RATE_LIMITED", f"Google Flights HTML HTTP {status}", manual_url)
+        if status == 504:
+            raise ProviderChallengeError("TIMEOUT_RETRY_EXHAUSTED", "Google Flights HTML HTTP 504 persisted after 1 backoff retry", manual_url)
         if status != 200:
             raise ProviderChallengeError("UPSTREAM_CHALLENGE", f"Google Flights HTML HTTP {status}", manual_url)
         ds1 = parse_google_html_ds1(body.decode("utf-8", errors="replace"))
@@ -1334,14 +2307,47 @@ def search_google_flights(
         )
         for _it in its:
             _it.pop("_gf_return_token", None)
-        return {
+        paired_b, unpaired_b = _split_roundtrip_complete_and_leads(
+            its,
+            is_roundtrip=(len(legs) == 2),
+            orig_pool=_norm_gf_loc_list(legs[0].get("origin")) if legs else None,
+            dest_pool=_norm_gf_loc_list(legs[0].get("destination")) if legs else None,
+            allowed_dep_dates={str(legs[0].get("date") or "")[:10]} if (legs and legs[0].get("date")) else None,
+            allowed_ret_dates={str(legs[1].get("date") or "")[:10]} if (len(legs) >= 2 and legs[1].get("date")) else None,
+        )
+        if len(legs) == 2 and unpaired_b and not paired_b:
+            return {
+                "provider": "Google_Flights",
+                "status": "NO_FARE",
+                "method": "PROTOBUF_TFS_HTML_UNPAIRED",
+                "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                "itineraries": [],
+                "outbound_leads": unpaired_b,
+                "price_insights": insights,
+                "manual_url": manual_url,
+            }
+        res_b: dict[str, Any] = {
             "provider": "Google_Flights",
-            "status": "PRICED" if its else "NO_FARE",
+            "status": "PRICED" if paired_b else "NO_FARE",
             "method": "PROTOBUF_TFS_HTML",
             "elapsed_seconds": round(time.perf_counter() - t0, 2),
-            "itineraries": its,
+            "itineraries": paired_b,
             "price_insights": insights,
             "manual_url": manual_url,
+        }
+        if unpaired_b:
+            res_b["outbound_leads"] = unpaired_b
+        return res_b
+    except _AbortedByBreakerError as ab_b:
+        return {
+            "provider": "Google_Flights",
+            "status": "BLOCKED_BY_CAPTCHA",
+            "method": "SHARED_CIRCUIT_BREAKER",
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "price_insights": None,
+            "manual_url": manual_url,
+            "error": str(ab_b),
         }
     except ProviderChallengeError as pe:
         err_status = pe.status
@@ -1359,7 +2365,7 @@ def search_google_flights(
         "price_insights": None,
         "manual_url": manual_url,
         "error": err_msg,
-        "remediation": "Use remaining live providers or open manual_url via Antigravity browser subagent (never bypass CAPTCHA).",
+        "remediation": "Use remaining live providers or open manual_url via local Chrome CDP (never bypass CAPTCHA).",
     }
 
 
@@ -1376,6 +2382,7 @@ def search_google_calendar(
     max_stops: int | None = None,
     airlines: list[str] | None = None,
     timeout: float = 15.0,
+    abort_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Query Google Flights GetCalendarGraph RPC for multi-day lowest fares."""
     t0 = time.perf_counter()
@@ -1402,15 +2409,25 @@ def search_google_calendar(
             airlines=airlines,
         )
         cal_qs = urllib.parse.urlencode({"hl": "en", "gl": gl, "curr": curr})
-        status, body, _ = _http_request(
+        status, body, _ = _http_request_with_r2_retry(
             f"{GOOGLE_CALENDAR_RPC_URL}?{cal_qs}",
             method="POST",
             headers={"Content-Type": "application/x-www-form-urlencoded;charset=UTF-8"},
             data=f"f.req={f_req}".encode("utf-8"),
             timeout=timeout,
+            abort_event=abort_event,
+            label="Google Calendar",
+            manual_url=manual_url,
         )
-        if status in (403, 429):
-            raise ProviderChallengeError("BLOCKED_BY_CAPTCHA", f"Google Calendar HTTP {status}", manual_url)
+        cap_cal = _body_has_captcha_challenge(body)
+        if cap_cal:
+            raise ProviderChallengeError("BLOCKED_BY_CAPTCHA", f"Google Calendar challenge ({cap_cal}, HTTP {status})", manual_url)
+        if status == 403:
+            raise ProviderChallengeError("BLOCKED_BY_ACCESS_DENIED", f"Google Calendar HTTP {status}", manual_url)
+        if status == 429:
+            raise ProviderChallengeError("RATE_LIMITED", f"Google Calendar HTTP {status}", manual_url)
+        if status == 504:
+            raise ProviderChallengeError("TIMEOUT_RETRY_EXHAUSTED", "Google Calendar HTTP 504 persisted after 1 backoff retry", manual_url)
         if status != 200:
             raise ProviderChallengeError("UPSTREAM_CHALLENGE", f"Google Calendar HTTP {status}", manual_url)
         payloads = parse_google_batchexecute(body.decode("utf-8", errors="replace"))
@@ -1421,6 +2438,16 @@ def search_google_calendar(
             "elapsed_seconds": round(time.perf_counter() - t0, 2),
             "calendar": pts,
             "manual_url": manual_url,
+        }
+    except _AbortedByBreakerError as ab_c:
+        return {
+            "provider": "Google_Flights",
+            "status": "BLOCKED_BY_CAPTCHA",
+            "method": "SHARED_CIRCUIT_BREAKER",
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "calendar": [],
+            "manual_url": manual_url,
+            "error": str(ab_c),
         }
     except ProviderChallengeError as pe:
         return {
@@ -1543,14 +2570,17 @@ def parse_kiwi_response(
     max_stops: int | None = None,
     airlines: list[str] | None = None,
     max_results: int = 25,
+    is_roundtrip: bool = False,
 ) -> list[dict[str, Any]]:
-    """Convert Kiwi MCP JSON payload into Flight Monitor itineraries."""
+    """Convert Kiwi MCP JSON payload into Flight Monitor itineraries.
+    When `is_roundtrip=True`, unpaired 1-leg items do NOT consume the `max_results` quota for complete 2-leg RT fares."""
     curr = str(resp_obj.get("currency") or default_currency or "EUR").strip().upper()
     allowed_airlines = {a.strip().upper() for a in (airlines or []) if a.strip()}
     itineraries: list[dict[str, Any]] = []
+    paired_rt_count = 0
 
     for idx, item in enumerate(resp_obj.get("itineraries") or []):
-        if len(itineraries) >= max_results:
+        if not is_roundtrip and len(itineraries) >= max_results:
             break
         if not isinstance(item, dict):
             continue
@@ -1742,11 +2772,21 @@ def parse_kiwi_response(
         if is_hidden_city:
             it_kw["hidden_city"] = True
         itineraries.append(it_kw)
+        if is_roundtrip and len(fm_legs) >= 2:
+            paired_rt_count += 1
     return itineraries
 
 
-_KIWI_TRANSIENT_HTTP_CODES = frozenset({502, 503, 504})
-_KIWI_TRANSIENT_RETRY_SLEEP = 2.5
+_KIWI_TRANSIENT_HTTP_CODES = frozenset({504})
+_KIWI_TRANSIENT_RETRY_MIN_SLEEP = 15.0
+_KIWI_TRANSIENT_RETRY_MAX_SLEEP = 30.0
+_KIWI_TRANSIENT_RETRY_SLEEP = 15.0
+
+
+def _transient_backoff_seconds() -> float:
+    import random
+
+    return random.uniform(_KIWI_TRANSIENT_RETRY_MIN_SLEEP, _KIWI_TRANSIENT_RETRY_MAX_SLEEP)
 _KIWI_TRANSIENT_ERRNOS = frozenset({32, 53, 54, 60, 103, 104, 110, 10053, 10054, 10060})
 _KIWI_NEVER_RETRY_TEXT_MARKERS = (
     "forbidden",
@@ -1854,36 +2894,22 @@ def _kiwi_http_post_with_retry(
     data: bytes,
     timeout: float,
     want_response_headers: bool = False,
+    abort_event: threading.Event | None = None,
 ) -> tuple[int, bytes, dict[str, str]]:
-    """POST to KIWI_MCP_URL with at most 1 backoff retry on HTTP 502/503/504 or pure transport-layer transient drops.
-
-    STRICT COMPLIANCE: NEVER retries HTTP 403/429 or any CAPTCHA/WAF/Turnstile/Cloudflare block.
-    """
-    req_kw: dict[str, Any] = {
-        "method": "POST",
-        "headers": headers,
-        "data": data,
-        "timeout": timeout,
-    }
-    if want_response_headers:
-        req_kw["want_response_headers"] = True
-    for attempt in range(2):
-        try:
-            st, body, hdrs = _http_request(KIWI_MCP_URL, **req_kw)
-        except Exception as exc:
-            if attempt == 0 and _is_kiwi_transient_transport_error(exc):
-                time.sleep(_KIWI_TRANSIENT_RETRY_SLEEP)
-                continue
-            raise
-        if attempt == 0 and st in _KIWI_TRANSIENT_HTTP_CODES:
-            # Single backoff retry ONLY on transient gateway 502/503/504 (NEVER retry 403/429/CAPTCHA!)
-            time.sleep(_KIWI_TRANSIENT_RETRY_SLEEP)
-            continue
-        return st, body, hdrs
-    raise RuntimeError("Kiwi MCP retry loop exited unexpectedly")
+    """POST to KIWI_MCP_URL with at most 1 backoff retry (15-30s) ONLY on pure transport timeouts/resets or HTTP 504 Gateway Timeout."""
+    return _http_request_with_r2_retry(
+        KIWI_MCP_URL,
+        method="POST",
+        headers=headers,
+        data=data,
+        timeout=timeout,
+        want_response_headers=want_response_headers,
+        abort_event=abort_event,
+        label="Kiwi MCP",
+    )
 
 
-def _init_kiwi_session(timeout: float = 12.0) -> tuple[int, str]:
+def _init_kiwi_session(timeout: float = 12.0, *, abort_event: threading.Event | None = None) -> tuple[int, str]:
     """Initialize one Kiwi MCP session and return (http_status, session_id) for reuse across a sweep."""
     init_payload = json.dumps(
         {
@@ -1897,12 +2923,15 @@ def _init_kiwi_session(timeout: float = 12.0) -> tuple[int, str]:
             },
         }
     ).encode("utf-8")
-    st_i, _, hdrs_i = _kiwi_http_post_with_retry(
+    st_i, body_i, hdrs_i = _kiwi_http_post_with_retry(
         headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
         data=init_payload,
         timeout=timeout,
         want_response_headers=True,
+        abort_event=abort_event,
     )
+    if _body_has_captcha_challenge(body_i):
+        return 403, "__CAPTCHA__"
     return st_i, str(hdrs_i.get("mcp-session-id") or "").strip()
 
 
@@ -1931,6 +2960,9 @@ def search_kiwi_direct(
     max_results: int = 25,
     session_id: str | None = None,
     skip_init: bool = False,
+    abort_event: threading.Event | None = None,
+    allowed_dep_dates: set[str] | None = None,
+    allowed_ret_dates: set[str] | None = None,
 ) -> dict[str, Any]:
     """Query Kiwi.com's official zero-API-key Streamable HTTP MCP endpoint (`https://mcp.kiwi.com`).
 
@@ -1954,15 +2986,51 @@ def search_kiwi_direct(
         sid = str(session_id or "").strip()
         used_pre_sid = bool(sid)
         if not sid and not skip_init:
-            st_i, sid = _init_kiwi_session(timeout=min(timeout, 12.0))
-            if st_i in (403, 429):
+            st_i, sid = _init_kiwi_session(timeout=min(timeout, 12.0), abort_event=abort_event)
+            if sid == "__CAPTCHA__":
                 return {
                     "provider": "Kiwi",
                     "status": "BLOCKED_BY_CAPTCHA",
                     "elapsed_seconds": round(time.perf_counter() - t0, 2),
                     "itineraries": [],
                     "manual_url": manual_url,
+                    "error": f"Kiwi MCP init challenge (HTTP {st_i})",
+                }
+            if st_i == 403:
+                return {
+                    "provider": "Kiwi",
+                    "status": "BLOCKED_BY_ACCESS_DENIED",
+                    "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                    "itineraries": [],
+                    "manual_url": manual_url,
                     "error": f"Kiwi MCP init HTTP {st_i}",
+                }
+            if st_i == 429:
+                return {
+                    "provider": "Kiwi",
+                    "status": "RATE_LIMITED",
+                    "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                    "itineraries": [],
+                    "manual_url": manual_url,
+                    "error": f"Kiwi MCP init HTTP {st_i}",
+                }
+            if st_i in (502, 503):
+                return {
+                    "provider": "Kiwi",
+                    "status": "UPSTREAM_CHALLENGE",
+                    "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                    "itineraries": [],
+                    "manual_url": manual_url,
+                    "error": f"Kiwi MCP init HTTP {st_i}",
+                }
+            if st_i == 504:
+                return {
+                    "provider": "Kiwi",
+                    "status": "TIMEOUT_RETRY_EXHAUSTED",
+                    "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                    "itineraries": [],
+                    "manual_url": manual_url,
+                    "error": "Kiwi MCP init HTTP 504 persisted after 1 backoff retry",
                 }
 
         args: dict[str, Any] = {
@@ -2020,15 +3088,35 @@ def search_kiwi_direct(
             headers=call_headers,
             data=call_payload,
             timeout=timeout,
+            abort_event=abort_event,
         )
+        cap_kiwi = _body_has_captcha_challenge(body_c)
+        if cap_kiwi:
+            return {
+                "provider": "Kiwi",
+                "status": "BLOCKED_BY_CAPTCHA",
+                "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                "itineraries": [],
+                "manual_url": manual_url,
+                "error": f"Kiwi MCP challenge ({cap_kiwi}, HTTP {st_c})",
+            }
         if st_c in (400, 404) and (skip_init or used_pre_sid):
-            # Fallback re-init ONCE if stateless/shared session unexpectedly rejected with 400/404.
-            st_fb, sid_fb = _init_kiwi_session(timeout=min(timeout, 12.0))
+            st_fb, sid_fb = _init_kiwi_session(timeout=min(timeout, 12.0), abort_event=abort_event)
             sid_fb = str(sid_fb or "").strip()
-            if st_fb in (403, 429):
+            if sid_fb == "__CAPTCHA__":
                 return {
                     "provider": "Kiwi",
                     "status": "BLOCKED_BY_CAPTCHA",
+                    "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                    "itineraries": [],
+                    "manual_url": manual_url,
+                    "error": f"Kiwi MCP fallback init challenge (HTTP {st_fb})",
+                }
+            if st_fb in (403, 429, 504):
+                st_fb_lbl = "BLOCKED_BY_ACCESS_DENIED" if st_fb == 403 else ("RATE_LIMITED" if st_fb == 429 else "TIMEOUT_RETRY_EXHAUSTED")
+                return {
+                    "provider": "Kiwi",
+                    "status": st_fb_lbl,
                     "elapsed_seconds": round(time.perf_counter() - t0, 2),
                     "itineraries": [],
                     "manual_url": manual_url,
@@ -2041,24 +3129,53 @@ def search_kiwi_direct(
                     headers=call_headers,
                     data=call_payload,
                     timeout=timeout,
+                    abort_event=abort_event,
                 )
             elif used_pre_sid and st_c == 404 and st_fb == 200 and not sid_fb:
-                # Server transitioned from stateful to stateless mid-sweep: drop stale header and retry once.
                 sid = ""
                 call_headers.pop("Mcp-Session-Id", None)
                 st_c, body_c, _ = _kiwi_http_post_with_retry(
                     headers=call_headers,
                     data=call_payload,
                     timeout=timeout,
+                    abort_event=abort_event,
                 )
-        if st_c in (403, 429):
+        cap_kiwi2 = _body_has_captcha_challenge(body_c)
+        if cap_kiwi2:
             return {
                 "provider": "Kiwi",
                 "status": "BLOCKED_BY_CAPTCHA",
                 "elapsed_seconds": round(time.perf_counter() - t0, 2),
                 "itineraries": [],
                 "manual_url": manual_url,
+                "error": f"Kiwi MCP challenge ({cap_kiwi2}, HTTP {st_c})",
+            }
+        if st_c == 403:
+            return {
+                "provider": "Kiwi",
+                "status": "BLOCKED_BY_ACCESS_DENIED",
+                "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                "itineraries": [],
+                "manual_url": manual_url,
                 "error": f"Kiwi MCP HTTP {st_c}",
+            }
+        if st_c == 429:
+            return {
+                "provider": "Kiwi",
+                "status": "RATE_LIMITED",
+                "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                "itineraries": [],
+                "manual_url": manual_url,
+                "error": f"Kiwi MCP HTTP {st_c}",
+            }
+        if st_c == 504:
+            return {
+                "provider": "Kiwi",
+                "status": "TIMEOUT_RETRY_EXHAUSTED",
+                "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                "itineraries": [],
+                "manual_url": manual_url,
+                "error": "Kiwi MCP HTTP 504 Gateway Timeout persisted after 1 backoff retry",
             }
         if st_c != 200:
             out_err: dict[str, Any] = {
@@ -2079,21 +3196,44 @@ def search_kiwi_direct(
                 )
             return out_err
         parsed = _extract_kiwi_rpc_payload(body_c)
-        its = parse_kiwi_response(
+        its_raw = parse_kiwi_response(
             parsed,
             default_currency=curr,
             max_stops=max_stops,
             airlines=airlines,
             max_results=max_results,
+            is_roundtrip=bool(return_date),
         )
+        _RADAR_REG_SET = {"EUROPE", "ASIA", "NORTH AMERICA", "SOUTH AMERICA", "OCEANIA", "AFRICA"}
+        _k_orig_p = [orig] if (orig and orig.upper() not in _RADAR_REG_SET) else None
+        _k_dest_p = [dest] if (dest and dest.upper() not in _RADAR_REG_SET) else None
+        _k_dep_ds = _date_window_set_rt(departure_date, departure_date_to, int(departure_flex_days or 0))
+        if allowed_dep_dates:
+            _k_dep_ds = (_k_dep_ds & set(allowed_dep_dates)) if _k_dep_ds else set(allowed_dep_dates)
+        _k_ret_ds = _date_window_set_rt(return_date, return_date_to, int(return_flex_days or 0)) if return_date else None
+        if return_date and allowed_ret_dates:
+            _k_ret_ds = (_k_ret_ds & set(allowed_ret_dates)) if _k_ret_ds else set(allowed_ret_dates)
+        its, unpaired_k = _split_roundtrip_complete_and_leads(
+            its_raw,
+            is_roundtrip=bool(return_date),
+            orig_pool=_k_orig_p,
+            dest_pool=_k_dest_p,
+            allowed_dep_dates=_k_dep_ds,
+            allowed_ret_dates=_k_ret_ds,
+        )
+        its = its[:max_results]
         out_ok: dict[str, Any] = {
             "provider": "Kiwi",
-            "status": "PRICED" if its else "NO_FARE",
+            "status": "PRICED" if its else ("PARTIAL_OUTBOUND_ONLY" if unpaired_k else "NO_FARE"),
             "method": "KIWI_OFFICIAL_MCP",
             "elapsed_seconds": round(time.perf_counter() - t0, 2),
             "itineraries": its,
             "manual_url": manual_url,
         }
+        if unpaired_k:
+            out_ok["outbound_leads"] = unpaired_k
+            if not its:
+                out_ok["error"] = "Kiwi returned outbound-only legs on a round-trip request; preserved in outbound_leads."
         if isinstance(parsed, dict) and parsed and "itineraries" not in parsed:
             keys_s = ",".join(sorted(str(k) for k in parsed.keys())[:6])
             out_ok["upstream_drift_signal"] = _make_drift_signal(
@@ -2104,12 +3244,31 @@ def search_kiwi_direct(
                 message_en=f"Kiwi MCP payload missing 'itineraries' key (observed keys: {keys_s}), indicating a response schema change",
             )
         return out_ok
+    except _AbortedByBreakerError as ab_k:
+        return {
+            "provider": "Kiwi",
+            "status": "BLOCKED_BY_CAPTCHA",
+            "method": "SHARED_CIRCUIT_BREAKER",
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "manual_url": manual_url,
+            "error": str(ab_k),
+        }
+    except ProviderChallengeError as pe_k:
+        return {
+            "provider": "Kiwi",
+            "status": pe_k.status,
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "manual_url": manual_url,
+            "error": str(pe_k),
+        }
     except urllib.error.HTTPError as he:
         st_he = int(getattr(he, "code", 0) or 0)
         if st_he in (403, 429):
             return {
                 "provider": "Kiwi",
-                "status": "BLOCKED_BY_CAPTCHA",
+                "status": "BLOCKED_BY_ACCESS_DENIED" if st_he == 403 else "RATE_LIMITED",
                 "elapsed_seconds": round(time.perf_counter() - t0, 2),
                 "itineraries": [],
                 "manual_url": manual_url,
@@ -2117,7 +3276,7 @@ def search_kiwi_direct(
             }
         out_he: dict[str, Any] = {
             "provider": "Kiwi",
-            "status": "FAILED",
+            "status": "TIMEOUT_RETRY_EXHAUSTED" if st_he == 504 else "FAILED",
             "elapsed_seconds": round(time.perf_counter() - t0, 2),
             "itineraries": [],
             "manual_url": manual_url,
@@ -2134,9 +3293,10 @@ def search_kiwi_direct(
         return out_he
     except Exception as exc:
         err_s = str(exc)
+        is_tr_ex = _is_kiwi_transient_transport_error(exc)
         out_exc: dict[str, Any] = {
             "provider": "Kiwi",
-            "status": "FAILED",
+            "status": "TIMEOUT_RETRY_EXHAUSTED" if is_tr_ex else "FAILED",
             "elapsed_seconds": round(time.perf_counter() - t0, 2),
             "itineraries": [],
             "manual_url": manual_url,
@@ -2282,6 +3442,7 @@ def search_ryanair_direct(
     currency: str = "EUR",
     timeout: float = 15.0,
     max_results: int = 25,
+    abort_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Query Ryanair public farfnd/v4 endpoint directly (zero API key, ~0.7s)."""
     t0 = time.perf_counter()
@@ -2311,11 +3472,30 @@ def search_ryanair_direct(
     url = f"{base}?{urllib.parse.urlencode(params)}"
     manual_url = f"https://www.ryanair.com/gb/en/trip/flights/select?adults={n_adults}&dateOut={from_date}&originIata={orig}&destinationIata={dest}"
     try:
-        st, body, _ = _http_request(url, headers={"Accept": "application/json"}, timeout=timeout)
-        if st in (403, 429):
+        st, body, _ = _http_request_with_r2_retry(
+            url,
+            headers={"Accept": "application/json"},
+            timeout=timeout,
+            abort_event=abort_event,
+            label="Ryanair",
+            manual_url=manual_url,
+        )
+        cap_ry = _body_has_captcha_challenge(body)
+        if cap_ry:
             return {
                 "provider": "Ryanair",
                 "status": "BLOCKED_BY_CAPTCHA",
+                "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                "itineraries": [],
+                "calendar": [],
+                "manual_url": manual_url,
+                "error": f"Ryanair challenge ({cap_ry}, HTTP {st})",
+            }
+        if st in (403, 429, 504):
+            ry_st = "BLOCKED_BY_ACCESS_DENIED" if st == 403 else ("RATE_LIMITED" if st == 429 else "TIMEOUT_RETRY_EXHAUSTED")
+            return {
+                "provider": "Ryanair",
+                "status": ry_st,
                 "elapsed_seconds": round(time.perf_counter() - t0, 2),
                 "itineraries": [],
                 "calendar": [],
@@ -2362,6 +3542,27 @@ def search_ryanair_direct(
                 message_en=f"Ryanair payload missing 'fares' key (observed keys: {keys_s}), indicating a response schema change",
             )
         return ry_ok
+    except _AbortedByBreakerError as ab_ry:
+        return {
+            "provider": "Ryanair",
+            "status": "BLOCKED_BY_CAPTCHA",
+            "method": "SHARED_CIRCUIT_BREAKER",
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "calendar": [],
+            "manual_url": manual_url,
+            "error": str(ab_ry),
+        }
+    except ProviderChallengeError as pe_ry:
+        return {
+            "provider": "Ryanair",
+            "status": pe_ry.status,
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "calendar": [],
+            "manual_url": manual_url,
+            "error": str(pe_ry),
+        }
     except Exception as exc:
         return {
             "provider": "Ryanair",
@@ -2389,8 +3590,9 @@ def _wizz_version() -> str:
 _WIZZ_HEAL_LOCK = threading.Lock()
 
 
-def _heal_wizz_version(current: str, *, timeout: float = 6.0) -> str | None:
-    """Self-heal Wizz Air API version rotation via Api/asset/culture within a strict total time budget (thread-safe)."""
+def _heal_wizz_version(current: str, *, timeout: float = 6.0, abort_event: threading.Event | None = None) -> str | None:
+    """Self-heal Wizz Air API version rotation via Api/asset/culture within a strict total time budget (thread-safe).
+    Aborts immediately on CAPTCHA / HTTP 403 / HTTP 429 / exhausted timeout instead of hammering additional versions."""
     global _WIZZ_ACTIVE_VERSION
     if os.environ.get("WIZZAIR_API_VERSION") or os.environ.get("WIZZAIR_NO_AUTOHEAL") == "1":
         return None
@@ -2406,21 +3608,41 @@ def _heal_wizz_version(current: str, *, timeout: float = 6.0) -> str | None:
             cands.append(f"{maj + 1}.0.0")
         deadline = time.monotonic() + min(max(2.0, timeout), 8.0)
         for cand in cands:
+            if abort_event is not None and abort_event.is_set():
+                return "__ABORTED__"
             rem = deadline - time.monotonic()
             if rem <= 0.5:
                 break
             try:
-                st, _, _ = _http_request(
+                st, body_h, _ = _http_request_with_r2_retry(
                     f"{WIZZAIR_HOST}/{cand}/Api/asset/culture",
                     method="GET",
                     headers={"Accept": "application/json"},
                     timeout=min(2.5, rem),
+                    abort_event=abort_event,
+                    label="Wizz Air version probe",
                 )
+                if _body_has_captcha_challenge(body_h):
+                    return "__CAPTCHA__"
+                if st == 403:
+                    return "__ACCESS_DENIED__"
+                if st == 429:
+                    return "__RATE_LIMITED__"
+                if st == 504:
+                    return "__TIMEOUT_EXHAUSTED__"
                 if st in (200, 405):
                     _WIZZ_ACTIVE_VERSION = cand
                     return cand
+                if st != 404:
+                    return None
+            except _AbortedByBreakerError:
+                return "__ABORTED__"
+            except ProviderChallengeError as pe_h:
+                if pe_h.status == "TIMEOUT_RETRY_EXHAUSTED":
+                    return "__TIMEOUT_EXHAUSTED__"
+                return None
             except Exception:
-                continue
+                return None
         return None
 
 
@@ -2667,6 +3889,7 @@ def search_wizzair_direct(
     adults: int = 1,
     timeout: float = 15.0,
     max_results: int = 25,
+    abort_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     """Query Wizz Air public timetable endpoint (zero API key, ~0.75s, auto-heals version rotations)."""
     t0 = time.perf_counter()
@@ -2718,24 +3941,71 @@ def search_wizzair_direct(
 
     ver = _wizz_version()
     try:
-        st, body, _ = _http_request(
+        st, body, _ = _http_request_with_r2_retry(
             f"{WIZZAIR_HOST}/{ver}/Api/search/timetable",
             method="POST",
             headers=hdrs,
             data=body_bytes,
             timeout=timeout,
+            abort_event=abort_event,
+            label="Wizz Air",
+            manual_url=manual_url,
         )
+        cap_wz0 = _body_has_captcha_challenge(body)
+        if cap_wz0:
+            return {
+                "provider": "WizzAir",
+                "status": "BLOCKED_BY_CAPTCHA",
+                "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                "itineraries": [],
+                "calendar": [],
+                "manual_url": manual_url,
+                "error": f"Wizz Air challenge ({cap_wz0}, HTTP {st})",
+            }
         if st == 404:
-            healed = _heal_wizz_version(ver, timeout=min(timeout, 6.0))
+            healed = _heal_wizz_version(ver, timeout=min(timeout, 6.0), abort_event=abort_event)
+            _sentinel_map = {
+                "__CAPTCHA__": ("BLOCKED_BY_CAPTCHA", "Wizz Air version-probe challenge"),
+                "__ACCESS_DENIED__": ("BLOCKED_BY_ACCESS_DENIED", "Wizz Air version-probe HTTP 403"),
+                "__RATE_LIMITED__": ("RATE_LIMITED", "Wizz Air version-probe HTTP 429"),
+                "__TIMEOUT_EXHAUSTED__": ("TIMEOUT_RETRY_EXHAUSTED", "Wizz Air version-probe timeout/504 exhausted"),
+                "__ABORTED__": ("BLOCKED_BY_CAPTCHA", "Wizz Air version-probe aborted by circuit-breaker"),
+            }
+            if healed in _sentinel_map:
+                s_code, s_msg = _sentinel_map[healed]
+                return {
+                    "provider": "WizzAir",
+                    "status": s_code,
+                    **({"method": "SHARED_CIRCUIT_BREAKER"} if healed == "__ABORTED__" else {}),
+                    "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                    "itineraries": [],
+                    "calendar": [],
+                    "manual_url": manual_url,
+                    "error": s_msg,
+                }
             if healed:
                 ver = healed
-                st, body, _ = _http_request(
+                st, body, _ = _http_request_with_r2_retry(
                     f"{WIZZAIR_HOST}/{ver}/Api/search/timetable",
                     method="POST",
                     headers=hdrs,
                     data=body_bytes,
                     timeout=timeout,
+                    abort_event=abort_event,
+                    label="Wizz Air",
+                    manual_url=manual_url,
                 )
+                cap_wz1 = _body_has_captcha_challenge(body)
+                if cap_wz1:
+                    return {
+                        "provider": "WizzAir",
+                        "status": "BLOCKED_BY_CAPTCHA",
+                        "elapsed_seconds": round(time.perf_counter() - t0, 2),
+                        "itineraries": [],
+                        "calendar": [],
+                        "manual_url": manual_url,
+                        "error": f"Wizz Air challenge ({cap_wz1}, HTTP {st})",
+                    }
         wizz_drift: dict[str, str] | None = None
         if ver != WIZZAIR_DEFAULT_VERSION:
             wizz_drift = _make_drift_signal(
@@ -2745,10 +4015,11 @@ def search_wizzair_direct(
                 message_zh=f"Wizz Air 接口版本已从 {WIZZAIR_DEFAULT_VERSION} 升级至 {ver}（本次查询已临时自愈适配）",
                 message_en=f"Wizz Air API version rotated from {WIZZAIR_DEFAULT_VERSION} to {ver} (auto-healed for this run)",
             )
-        if st in (403, 429):
+        if st in (403, 429, 504):
+            wz_st = "BLOCKED_BY_ACCESS_DENIED" if st == 403 else ("RATE_LIMITED" if st == 429 else "TIMEOUT_RETRY_EXHAUSTED")
             return {
                 "provider": "WizzAir",
-                "status": "BLOCKED_BY_CAPTCHA",
+                "status": wz_st,
                 "elapsed_seconds": round(time.perf_counter() - t0, 2),
                 "itineraries": [],
                 "calendar": [],
@@ -2756,7 +4027,6 @@ def search_wizzair_direct(
                 "error": f"Wizz Air HTTP {st}",
             }
         if st == 400 or st == 404:
-            # Wizz Air returns 400/empty when airport pair isn't served; 404 after failed heal can signal version drift
             wz_nf: dict[str, Any] = {
                 "provider": "WizzAir",
                 "status": "NO_FARE",
@@ -2810,6 +4080,27 @@ def search_wizzair_direct(
         if wizz_drift:
             wz_ok["upstream_drift_signal"] = wizz_drift
         return wz_ok
+    except _AbortedByBreakerError as ab_wz:
+        return {
+            "provider": "WizzAir",
+            "status": "BLOCKED_BY_CAPTCHA",
+            "method": "SHARED_CIRCUIT_BREAKER",
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "calendar": [],
+            "manual_url": manual_url,
+            "error": str(ab_wz),
+        }
+    except ProviderChallengeError as pe_wz:
+        return {
+            "provider": "WizzAir",
+            "status": pe_wz.status,
+            "elapsed_seconds": round(time.perf_counter() - t0, 2),
+            "itineraries": [],
+            "calendar": [],
+            "manual_url": manual_url,
+            "error": str(pe_wz),
+        }
     except Exception as exc:
         return {
             "provider": "WizzAir",
@@ -2988,7 +4279,8 @@ def build_google_explore_query_url(
     lang: str = "en",
 ) -> str:
     """Build a human-readable ?q=... Google Flights Explore fallback URL."""
-    orig = origin.strip() if origin.strip() in _GOOGLE_METRO_MIDS else origin.strip().upper()
+    raw_o = str(origin or "").strip()
+    orig = raw_o.upper() if re.fullmatch(r"[A-Za-z]{3}", raw_o) else raw_o
     q_parts = [f"Flights from {orig}"]
     if destination_hint and destination_hint.strip():
         q_parts.append(f"to {destination_hint.strip()}")
@@ -3032,9 +4324,14 @@ def build_google_explore_url(
         if raw_c and raw_c not in _GF_AUTO_CURRENCY_TOKENS:
             c_tok = raw_c
     hl = lang.strip() or "en"
-    if (not hint_s) or hint_s.startswith(("/m/", "/g/")) or (hint_s in _GOOGLE_REGION_MIDS):
+    orig_s = str(origin or "").strip()
+    orig_resolved = _resolve_gf_location_token(orig_s)
+    if (
+        orig_resolved is not None
+        and ((not hint_s) or hint_s.startswith(("/m/", "/g/")) or (hint_s in _GOOGLE_REGION_MIDS))
+    ):
         tfs = encode_google_explore_tfs(
-            origin,
+            orig_resolved[1],
             destination_hint=hint_s,
             depart_date=depart_date,
             return_date=return_date,
@@ -3048,7 +4345,7 @@ def build_google_explore_url(
         qs = urllib.parse.urlencode(qs_params)
         return f"https://www.google.com/travel/explore?{qs}"
     return build_google_explore_query_url(
-        origin,
+        orig_s,
         destination_hint=hint_s,
         depart_date=depart_date,
         return_date=return_date,
@@ -3089,17 +4386,25 @@ def build_trip_com_search_url(
     return "https://www.trip.com/flights/showfarefirst?" + "&".join(params)
 
 
-def _build_short_wave_session_protocol() -> dict[str, Any]:
+def _build_short_wave_session_protocol(*, is_multi_day: bool = True) -> dict[str, Any]:
     """Return the standardized short-wave browser subagent reset & wave_audit zero-omission gate contract."""
     return {
         "enabled": True,
         "reset_scope": "BROWSER_SUBAGENT_LLM_CONTEXT_PER_WAVE",
-        "max_gf_batches_per_wave": 3,
-        "max_trip_hubs_per_wave": 6,
+        "max_gf_batches_per_wave": 2 if is_multi_day else 3,
+        "max_gf_batches_per_wave_single_day": 3,
+        "max_gf_batches_per_wave_warning_threshold": 3,
+        "max_trip_hubs_per_wave": 4,
+        "max_trip_hubs_per_wave_warning_threshold": 6,
         "max_l3_candidates_per_wave": 2,
         "atomic_hub_date_window": True,
         "persist_each_wave_json_immediately": True,
         "require_wave_audit_block": True,
+        "wave_audit_first_key_required": True,
+        "dynamic_leads_machine_keys_only": True,
+        "captcha_policy": "IMMEDIATE_CIRCUIT_BREAK_ZERO_BYPASS",
+        "non_captcha_transient_timeout_max_retries": 1,
+        "non_captcha_transient_timeout_backoff_seconds": [15, 30],
         "required_wave_audit_fields": [
             "wave_id",
             "phase",
@@ -3107,15 +4412,15 @@ def _build_short_wave_session_protocol() -> dict[str, Any]:
             "checked_units",
             "blocked_or_failed_units",
             "multi_day_window_complete",
-            "dynamic_leads",
+            "dynamic_leads (machine-resolvable unit keys ONLY; put explanatory prose in 'notes')",
         ],
         "phase_conditional_wave_audit_fields": {
             "GF_L1_AND_FOLLOWUP": [
                 "gf_batch_card_counts (each item: batch_id, batch_hubs, date, direction, total_cards, card_counts_by_hub; optional no_flights_confirmed on 0-card solo requery)",
             ],
             "TRIP_L1_L2": [
-                "trip_filter_reset_confirmed (MUST be true)",
-                "trip_standard_adult_confirmed (recommended true; false is rejected)",
+                "trip_filter_reset_confirmed (MUST be true on every executed Trip.com wave)",
+                "trip_standard_adult_confirmed (MUST be true on every executed Trip.com wave; empty all-terminal-blocked waves retain A2 exemption)",
                 "trip_hubs_checked",
             ],
         },
@@ -3146,6 +4451,8 @@ def build_browser_verification_plan(
     is_reverse_region: bool | None = None,
     base_origins: list[str] | None = None,
     base_destinations: list[str] | None = None,
+    explicit_hubs: set[str] | None = None,
+    captcha_blocked_sources: list[str] | None = None,
 ) -> dict[str, Any]:
     """Generate a browser-first Google Flights (tfs= + Explore radar) & Trip.com cross-verification plan.
 
@@ -3209,7 +4516,7 @@ def build_browser_verification_plan(
     is_rev_region_early = (
         bool(is_reverse_region)
         if is_reverse_region is not None
-        else (len(metro_origins) >= 8 and len(metro_destinations) < 8 and not return_date)
+        else _is_reverse_regional_pool(metro_origins, metro_destinations)
     )
     dest_hint = _infer_region_hint(metro_destinations)
     orig_city_label = _radar_origin_label(metro_origins) or prim_orig
@@ -3288,6 +4595,7 @@ def build_browser_verification_plan(
     if is_rev_region_early:
         rev_orig_dates: dict[str, str] = {}
         rev_top_origs: list[str] = []
+        rev_orig_ret_dates: dict[str, str] = {}
         for it_r in top_itineraries[:30]:
             lgs_r = it_r.get("legs") or []
             s0_r = (lgs_r[0].get("segments") or []) if lgs_r else []
@@ -3298,6 +4606,12 @@ def build_browser_verification_plan(
                     rev_orig_dates[oi_r] = dt_r
                 if oi_r and oi_r not in rev_top_origs:
                     rev_top_origs.append(oi_r)
+                if len(lgs_r) >= 2 and oi_r and oi_r not in rev_orig_ret_dates:
+                    s1_r = lgs_r[1].get("segments") or []
+                    if s1_r:
+                        rdt_r = str(s1_r[0].get("dep_local") or "")[:10]
+                        if len(rdt_r) == 10:
+                            rev_orig_ret_dates[oi_r] = rdt_r
         for o_fallback in origins:
             if o_fallback not in rev_top_origs:
                 rev_top_origs.append(o_fallback)
@@ -3307,28 +4621,30 @@ def build_browser_verification_plan(
             if hub_o == prim_dest:
                 continue
             eff_dep_r = rev_orig_dates.get(hub_o) or departure_date
+            eff_ret_r = (rev_orig_ret_dates.get(hub_o) or return_date) if return_date else None
+            if eff_ret_r and eff_ret_r < eff_dep_r:
+                eff_ret_r = return_date
+            if eff_ret_r and eff_ret_r < eff_dep_r:
+                eff_dep_r = departure_date
+            legs_rev_top = [{"origin": hub_o, "destination": rev_gf_dest, "date": eff_dep_r}]
+            if eff_ret_r:
+                legs_rev_top.append({"origin": rev_gf_dest, "destination": hub_o, "date": eff_ret_r})
             gf_urls.append(
                 {
-                    "kind": "ONE_WAY",
-                    "route": f"{hub_o}->{dest_city_label if rev_gf_dest != prim_dest else prim_dest}",
-                    "date": eff_dep_r,
-                    "url": build_google_flights_url(
-                        [{"origin": hub_o, "destination": rev_gf_dest, "date": eff_dep_r}],
-                        cabin=cabin, adults=adults, currency=gf_curr,
-                    ),
-                    "url_fallback": build_google_flights_url(
-                        [{"origin": hub_o, "destination": rev_gf_dest, "date": eff_dep_r}],
-                        cabin=cabin, adults=adults, currency=None,
-                    ),
+                    "kind": "ROUND_TRIP" if eff_ret_r else "ONE_WAY",
+                    "route": (f"{hub_o}<->{dest_city_label if rev_gf_dest != prim_dest else prim_dest}" if eff_ret_r else f"{hub_o}->{dest_city_label if rev_gf_dest != prim_dest else prim_dest}"),
+                    "date": f"{eff_dep_r}..{eff_ret_r}" if eff_ret_r else eff_dep_r,
+                    "url": build_google_flights_url(legs_rev_top, cabin=cabin, adults=adults, currency=gf_curr),
+                    "url_fallback": build_google_flights_url(legs_rev_top, cabin=cabin, adults=adults, currency=None),
                 }
             )
             trip_urls.append(
                 {
-                    "kind": "ONE_WAY",
-                    "route": f"{hub_o}->{rev_trip_dest}",
-                    "date": eff_dep_r,
+                    "kind": "ROUND_TRIP" if eff_ret_r else "ONE_WAY",
+                    "route": f"{hub_o}<->{rev_trip_dest}" if eff_ret_r else f"{hub_o}->{rev_trip_dest}",
+                    "date": f"{eff_dep_r}..{eff_ret_r}" if eff_ret_r else eff_dep_r,
                     "url": build_trip_com_search_url(
-                        hub_o, rev_trip_dest, eff_dep_r, return_date=None, cabin=cabin, adults=adults, currency=curr
+                        hub_o, rev_trip_dest, eff_dep_r, return_date=eff_ret_r, cabin=cabin, adults=adults, currency=curr
                     ),
                 }
             )
@@ -3547,37 +4863,8 @@ def build_browser_verification_plan(
         reverse: bool,
         fallback_oneways: list[dict[str, Any]] | None = None,
     ) -> dict[str, str]:
-        """Map each hub to its cheapest itinerary's longest/intercontinental trunk flight signature (for single-trunk feeder capping)."""
-        import math
-        from time_gate import airport_tz, parse_dt_to_utc
-
+        """Map each hub to its cheapest itinerary's longest/intercontinental trunk flight signature."""
         out_t: dict[str, str] = {}
-
-        def _seg_duration_minutes(seg_x: dict[str, Any]) -> float:
-            d_raw = seg_x.get("duration_min")
-            if d_raw is not None and not isinstance(d_raw, bool):
-                try:
-                    d_val = float(d_raw)
-                    if math.isfinite(d_val) and d_val > 0:
-                        return d_val
-                except Exception:
-                    pass
-            dep_s = str(seg_x.get("dep_local") or "").strip()
-            arr_s = str(seg_x.get("arr_local") or "").strip()
-            if dep_s and arr_s:
-                try:
-                    d_ap = str(seg_x.get("dep_iata") or "").strip().upper()
-                    a_ap = str(seg_x.get("arr_iata") or "").strip().upper()
-                    d_tz = str(seg_x.get("dep_tz") or "").strip() or (airport_tz(d_ap) if d_ap else None)
-                    a_tz = str(seg_x.get("arr_tz") or "").strip() or (airport_tz(a_ap) if a_ap else None)
-                    dt_d = parse_dt_to_utc(dep_s, d_tz)
-                    dt_a = parse_dt_to_utc(arr_s, a_tz)
-                    diff_m = (dt_a - dt_d).total_seconds() / 60.0
-                    if math.isfinite(diff_m) and diff_m > 0:
-                        return diff_m
-                except Exception:
-                    pass
-            return -1.0
 
         def _record_segs(segs_x: list[dict[str, Any]]) -> None:
             if not segs_x:
@@ -3585,26 +4872,9 @@ def build_browser_verification_plan(
             hub_c = str((segs_x[0].get("dep_iata") if reverse else segs_x[-1].get("arr_iata")) or "").strip().upper()
             if not hub_c or hub_c in out_t:
                 return
-            # Identify the true longest/intercontinental trunk segment (e.g. CX297 890m HKG->MAD inside
-            # PVG/SHA->HKG->MAD->STN/LTN) rather than a short regional feeder; tie-break by direction.
-            if len(segs_x) == 1:
-                trunk_seg = segs_x[0]
-            else:
-                durs = [_seg_duration_minutes(s) for s in segs_x]
-                if all(d > 0 for d in durs) or max(durs) >= 300.0:
-                    best_i = max(range(len(segs_x)), key=lambda i: (durs[i], i if reverse else -i))
-                    trunk_seg = segs_x[best_i]
-                else:
-                    trunk_seg = segs_x[-1] if reverse else segs_x[0]
-            raw_fno = str(trunk_seg.get("operating_flight_no") or trunk_seg.get("flight_no") or "")
-            trunk_fno = re.sub(r"[^A-Z0-9]", "", raw_fno.upper())
-            if not trunk_fno:
-                t_dep = str(trunk_seg.get("dep_iata") or "").strip().upper()
-                t_arr = str(trunk_seg.get("arr_iata") or "").strip().upper()
-                if t_dep and t_arr:
-                    trunk_fno = f"{t_dep}->{t_arr}"
-            if trunk_fno:
-                out_t[hub_c] = trunk_fno
+            tk_sig = _extract_longest_trunk_sig(segs_x, reverse=reverse)
+            if tk_sig:
+                out_t[hub_c] = tk_sig
 
         for it_x in items[:500]:
             lgs_x = it_x.get("legs") or []
@@ -3619,130 +4889,201 @@ def build_browser_verification_plan(
         raw_pool: list[str],
         trunk_by_hub: dict[str, str],
         cap: int,
-    ) -> list[str]:
-        """Select up to `cap` Trip.com hubs guaranteeing core intercontinental hubs + capping non-core single-trunk floods."""
-        if len(ranked_pool) <= cap:
-            return list(ranked_pool)
-        pool_set = set(ranked_pool)
-        eu_core_list = [h for h in REGION_PRESETS["EUROPE_CORE"] if h in pool_set]
-        if len(eu_core_list) >= 8:
-            guaranteed_core = eu_core_list[:cap]
-        elif len(raw_pool) >= 16:
-            guaranteed_core = [h for h in raw_pool[:12] if h in pool_set][:cap]
-        else:
-            guaranteed_core = []
-        selected: set[str] = set(guaranteed_core)
-        trunk_counts: dict[str, int] = {}
-        # Phase 1: Add trunk-diversified non-core dynamic winners (<= max_noncore_per_trunk per shared trunk)
-        for h in ranked_pool:
-            if len(selected) >= cap:
-                break
-            if h in selected:
-                continue
-            tk_sig = trunk_by_hub.get(h) or f"UNIQUE:{h}"
-            if trunk_counts.get(tk_sig, 0) >= max_noncore_per_trunk:
-                continue
-            selected.add(h)
-            trunk_counts[tk_sig] = trunk_counts.get(tk_sig, 0) + 1
-        # Phase 2: Backfill any remaining slots up to `cap` in ranked price order
-        for h in ranked_pool:
-            if len(selected) >= cap:
-                break
-            if h not in selected:
-                selected.add(h)
-        # Preserve price-priority ordering among selected hubs (with guaranteed core hubs preserved even if ranked later)
-        ordered = [h for h in ranked_pool if h in selected]
-        for h in guaranteed_core:
-            if h in selected and h not in ordered:
-                ordered.append(h)
-        return ordered[:cap]
+        *,
+        priced_hubs: set[str] | None = None,
+        explicit_hubs: set[str] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Select up to `cap` post-GF Trip.com hubs via shared `_select_post_gf_trip_hubs`."""
+        eligible_pool, excluded_lcc = filter_trip_com_eligible_hubs(
+            ranked_pool, raw_pool, explicit_hubs=explicit_hubs
+        )
+        ordered, _, _, _ = _select_post_gf_trip_hubs(
+            eligible_pool,
+            raw_pool,
+            trunk_by_hub,
+            cap,
+            priced_hubs=priced_hubs,
+            explicit_hubs=explicit_hubs,
+            max_noncore_per_trunk=max_noncore_per_trunk,
+        )
+        return ordered, excluded_lcc
 
+    eff_ret_dates_plan = ret_dates_sorted if ret_dates_sorted else ([return_date] if return_date else [])
+    rt_date_pairs_plan = (
+        [(d_s, r_s) for d_s in dep_dates_sorted for r_s in eff_ret_dates_plan if r_s >= d_s]
+        if return_date
+        else []
+    )
+    short_rt_pairs_plan = bool(
+        return_date
+        and 1 <= len(dep_dates_sorted) <= 4
+        and 1 <= len(eff_ret_dates_plan) <= 4
+        and 2 <= len(rt_date_pairs_plan) <= 9
+    )
+    trip_win_days = max(1, len(rt_date_pairs_plan)) if return_date else max(1, int(dep_win_meta["span_days"]))
+    trip_excluded_lcc_hubs: list[str] = []
+    trip_effective_hub_cap = 0
     gf_batches: list[dict[str, Any]] = []
     trip_interleaved: list[dict[str, Any]] = []
     if is_rev_region:
         dest_city_q = dest_city_label
         orig_best_date: dict[str, str] = {}
+        orig_best_ret_date: dict[str, str] = {}
         ranked_origs: list[str] = []
+        rev_priced_hubs: set[str] = set()
         for it_t in top_itineraries[:500]:
             lgs_t = it_t.get("legs") or []
             s0_t = (lgs_t[0].get("segments") or []) if lgs_t else []
             if s0_t:
                 oi_t = str(s0_t[0].get("dep_iata") or "").strip().upper()
                 dt_t = str(s0_t[0].get("dep_local") or "")[:10]
+                if oi_t:
+                    rev_priced_hubs.add(oi_t)
                 if oi_t and oi_t not in orig_best_date and len(dt_t) == 10:
                     orig_best_date[oi_t] = dt_t
                 if oi_t and oi_t not in ranked_origs:
                     ranked_origs.append(oi_t)
+                if len(lgs_t) >= 2:
+                    s1_t = lgs_t[1].get("segments") or []
+                    if s1_t and oi_t and oi_t not in orig_best_ret_date:
+                        rdt_t = str(s1_t[0].get("dep_local") or "")[:10]
+                        if len(rdt_t) == 10:
+                            orig_best_ret_date[oi_t] = rdt_t
         for o_i in origins:
             if o_i not in ranked_origs:
                 ranked_origs.append(o_i)
-        for bi in range(0, len(ranked_origs), 4):
-            chunk = ranked_origs[bi : bi + 4]
-            b_dt = orig_best_date.get(chunk[0]) or departure_date
-            batch_gf_url = build_google_flights_url(
-                [{"origin": chunk, "destination": rev_gf_dest, "date": b_dt}],
-                cabin=cabin, adults=adults, currency=gf_curr,
-                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-            )
-            batch_gf_url_fb = build_google_flights_url(
-                [{"origin": chunk, "destination": rev_gf_dest, "date": b_dt}],
-                cabin=cabin, adults=adults, currency=None,
-                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-            )
-            batch_rec: dict[str, Any] = {
-                "batch_no": (bi // 4) + 1,
-                "origins": chunk,
-                "destination_query": dest_city_q,
-                "dates": dep_dates_sorted,
-                "wave": (bi // 4) + 1,
-                "google_flights_url": batch_gf_url,
-                "google_flights_url_fallback": batch_gf_url_fb,
-                "note": "Open google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — pre-encodes <=4 origins + metro city entity and opens Cheapest tab pre-expanded; if '&curr=CNY' triggers Google Flights 'Oops' on a non-CN IP, immediately open google_flights_url_fallback (currency-free) and let FX convert to CNY; tally per-hub cards and re-query any hub with <=10 cards when total hits >=295.",
-            }
-            if short_gf_all_dates:
-                batch_rec["google_flights_urls_by_date"] = {
-                    d_str: build_google_flights_url(
-                        [{"origin": chunk, "destination": rev_gf_dest, "date": d_str}],
-                        cabin=cabin, adults=adults, currency=gf_curr,
-                        tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-                    )
-                    for d_str in dep_dates_sorted
+        rev_fixed_groups = _google_metro_token_groups(metro_destinations, max_per_group=5) or [(rev_gf_dest, list(metro_destinations))]
+        b_idx = 0
+        for fg_tok_r, fg_cov_r in rev_fixed_groups:
+            fg_tok_r_list = list(fg_tok_r) if isinstance(fg_tok_r, list) else [fg_tok_r]
+            fg_dest_q = _radar_origin_label(fg_cov_r) or (fg_cov_r[0] if fg_cov_r else dest_city_q)
+            for tier_name, tier_max, chunk in _partition_gf_tiered_batches(ranked_origs):
+                b_idx += 1
+                b_dt = orig_best_date.get(chunk[0]) or departure_date
+                b_rt = (orig_best_ret_date.get(chunk[0]) or return_date) if return_date else None
+                legs_rb: list[dict[str, Any]] = [{"origin": chunk, "destination": fg_tok_r, "date": b_dt}]
+                if b_rt:
+                    legs_rb.append({"origin": fg_tok_r, "destination": chunk, "date": b_rt})
+                batch_gf_url = build_google_flights_url(
+                    legs_rb, cabin=cabin, adults=adults, currency=gf_curr,
+                    tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                )
+                batch_gf_url_fb = build_google_flights_url(
+                    legs_rb, cabin=cabin, adults=adults, currency=None,
+                    tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                )
+                batch_rec: dict[str, Any] = {
+                    "batch_no": b_idx,
+                    "tier": tier_name,
+                    "max_hubs_in_tier": tier_max,
+                    "direction_side": "origins",
+                    "origins": chunk,
+                    "destinations": list(fg_cov_r),
+                    "gf_origin_tokens": list(chunk),
+                    "gf_dest_tokens": list(fg_tok_r_list),
+                    "destination_query": fg_dest_q,
+                    "cabin": cabin,
+                    "adults": adults,
+                    "best_date": b_dt,
+                    **({"best_return_date": b_rt, "return_dates": list(eff_ret_dates_plan)} if return_date else {}),
+                    "dates": dep_dates_sorted,
+                    "wave": b_idx,
+                    "google_flights_url": batch_gf_url,
+                    "google_flights_url_fallback": batch_gf_url_fb,
+                    "note": "Open google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — tiered batching isolates mega-hubs (<=2/batch), major hubs (<=3/batch), and secondary/LCC airports (<=3/batch) to eliminate 300-card starvation; still tally per-hub cards and re-query any hub with <=10 cards when total hits >=295.",
                 }
-                batch_rec["google_flights_urls_by_date_fallback"] = {
-                    d_str: build_google_flights_url(
-                        [{"origin": chunk, "destination": rev_gf_dest, "date": d_str}],
-                        cabin=cabin, adults=adults, currency=None,
-                        tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-                    )
-                    for d_str in dep_dates_sorted
-                }
-            gf_batches.append(batch_rec)
-        trip_hub_cap = max(16, min(24, len(ranked_origs)))
+                by_dt_r: dict[str, str] = {}
+                by_dt_r_fb: dict[str, str] = {}
+                if not return_date:
+                    if short_gf_all_dates:
+                        by_dt_r = {
+                            d_str: build_google_flights_url(
+                                [{"origin": chunk, "destination": fg_tok_r, "date": d_str}],
+                                cabin=cabin, adults=adults, currency=gf_curr,
+                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                            )
+                            for d_str in dep_dates_sorted
+                        }
+                        by_dt_r_fb = {
+                            d_str: build_google_flights_url(
+                                [{"origin": chunk, "destination": fg_tok_r, "date": d_str}],
+                                cabin=cabin, adults=adults, currency=None,
+                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                            )
+                            for d_str in dep_dates_sorted
+                        }
+                elif short_rt_pairs_plan:
+                    for d_str, r_str in rt_date_pairs_plan:
+                        k_pair = d_str if len(eff_ret_dates_plan) == 1 else f"{d_str}..{r_str}"
+                        by_dt_r[k_pair] = build_google_flights_url(
+                            [{"origin": chunk, "destination": fg_tok_r, "date": d_str}, {"origin": fg_tok_r, "destination": chunk, "date": r_str}],
+                            cabin=cabin, adults=adults, currency=gf_curr,
+                            tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                        )
+                        by_dt_r_fb[k_pair] = build_google_flights_url(
+                            [{"origin": chunk, "destination": fg_tok_r, "date": d_str}, {"origin": fg_tok_r, "destination": chunk, "date": r_str}],
+                            cabin=cabin, adults=adults, currency=None,
+                            tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                        )
+                if by_dt_r:
+                    batch_rec["google_flights_urls_by_date"] = by_dt_r
+                    batch_rec["google_flights_urls_by_date_fallback"] = by_dt_r_fb
+                gf_batches.append(batch_rec)
+        trip_effective_hub_cap = compute_trip_com_hub_cap(len(ranked_origs), trip_win_days)
         rev_trunks = _extract_hub_trunk_map(top_itineraries, reverse=True)
-        trip_selected_origs = _select_trip_hubs_with_core_floor(ranked_origs, origins, rev_trunks, trip_hub_cap)
+        trip_selected_origs, trip_excluded_lcc_hubs = _select_trip_hubs_with_core_floor(
+            ranked_origs, origins, rev_trunks, trip_effective_hub_cap, priced_hubs=rev_priced_hubs, explicit_hubs=explicit_hubs
+        )
         for idx_h, hub_o in enumerate(trip_selected_origs):
             b_dt = orig_best_date.get(hub_o) or departure_date
-            trip_interleaved.append(
-                {
-                    "hub": hub_o,
-                    "route": f"{hub_o}->{dest_city_q}",
-                    "wave": (idx_h // 4) + 1,
-                    "best_date": b_dt,
-                    "trip_com_url": build_trip_com_search_url(
-                        hub_o, rev_trip_dest, b_dt, return_date=None, cabin=cabin, adults=adults, currency=curr
-                    ),
-                    "action": "READ_PRICE_AND_BAGGAGE_ONLY_NO_CHECKOUT",
+            b_rt = (orig_best_ret_date.get(hub_o) or return_date) if return_date else None
+            row_tr: dict[str, Any] = {
+                "hub": hub_o,
+                "direction_side": "origins",
+                "anchor_iatas": list(metro_destinations),
+                "route": f"{hub_o}<->{dest_city_q}" if b_rt else f"{hub_o}->{dest_city_q}",
+                "stage": "POST_GF_TARGETED",
+                "wave": (idx_h // 4) + 1,
+                "best_date": b_dt,
+                **({"best_return_date": b_rt} if b_rt else {}),
+                "trip_com_url": build_trip_com_search_url(
+                    hub_o, rev_trip_dest, b_dt, return_date=b_rt, cabin=cabin, adults=adults, currency=curr
+                ),
+                "action": "READ_PRICE_AND_BAGGAGE_ONLY_NO_CHECKOUT",
+            }
+            if not b_rt and short_gf_all_dates:
+                row_tr["trip_com_urls_by_date"] = {
+                    d_str: build_trip_com_search_url(
+                        hub_o, rev_trip_dest, d_str, return_date=None, cabin=cabin, adults=adults, currency=curr
+                    )
+                    for d_str in dep_dates_sorted
                 }
-            )
+            elif b_rt and short_rt_pairs_plan:
+                row_tr["trip_com_urls_by_date"] = {
+                    f"{d_str}..{r_str}": build_trip_com_search_url(
+                        hub_o, rev_trip_dest, d_str, return_date=r_str, cabin=cabin, adults=adults, currency=curr
+                    )
+                    for d_str, r_str in rt_date_pairs_plan
+                }
+            trip_interleaved.append(row_tr)
     else:
         orig_city_q = orig_city_label
         ranked_dests: list[str] = list(top_dest_hubs)
+        fwd_priced_hubs: set[str] = set()
+        for ow_f in outbound_oneways[:500]:
+            s_ow = ow_f.get("segments") or []
+            if s_ow:
+                ai_ow = str(s_ow[-1].get("arr_iata") or "").strip().upper()
+                if ai_ow and ai_ow != prim_orig:
+                    fwd_priced_hubs.add(ai_ow)
         for it_tf in top_itineraries[:500]:
             lgs_tf = it_tf.get("legs") or []
             s0_tf = (lgs_tf[0].get("segments") or []) if lgs_tf else []
             if s0_tf:
                 di_tf = str(s0_tf[-1].get("arr_iata") or "").strip().upper()
                 dt_tf = str(s0_tf[0].get("dep_local") or "")[:10]
+                if di_tf and di_tf != prim_orig:
+                    fwd_priced_hubs.add(di_tf)
                 if di_tf and di_tf not in hub_out_best_date and len(dt_tf) == 10:
                     hub_out_best_date[di_tf] = dt_tf
                 if di_tf and di_tf not in ranked_dests and di_tf != prim_orig:
@@ -3750,122 +5091,132 @@ def build_browser_verification_plan(
         for d_i in destinations:
             if d_i not in ranked_dests and d_i != prim_orig:
                 ranked_dests.append(d_i)
-        for bi in range(0, len(ranked_dests), 4):
-            chunk = ranked_dests[bi : bi + 4]
-            b_dt = hub_out_best_date.get(chunk[0]) or departure_date
-            b_rt = (hub_in_best_date.get(chunk[0]) or return_date) if return_date else None
-            legs_b: list[dict[str, Any]] = [{"origin": fwd_gf_orig, "destination": chunk, "date": b_dt}]
-            if b_rt:
-                legs_b.append({"origin": chunk, "destination": fwd_gf_orig, "date": b_rt})
-            batch_gf_url = build_google_flights_url(
-                legs_b, cabin=cabin, adults=adults, currency=gf_curr,
-                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-            )
-            batch_gf_url_fb = build_google_flights_url(
-                legs_b, cabin=cabin, adults=adults, currency=None,
-                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-            )
-            batch_rec_f: dict[str, Any] = {
-                "batch_no": (bi // 4) + 1,
-                "origin_query": orig_city_q,
-                "origins": [orig_city_q] if len(metro_origins) > 4 else list(metro_origins),
-                "destinations": chunk,
-                "destination_query": chunk[0] if len(chunk) == 1 else " / ".join(chunk),
-                "dates": dep_dates_sorted,
-                "wave": (bi // 4) + 1,
-                "google_flights_url": batch_gf_url,
-                "google_flights_url_fallback": batch_gf_url_fb,
-                "note": "Open google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — pre-encodes metro origin entity + <=4 batch destinations and opens Cheapest tab pre-expanded; if '&curr=CNY' triggers Google Flights 'Oops' on a non-CN IP, immediately open google_flights_url_fallback (currency-free) and let FX convert to CNY; tally per-hub cards and re-query any hub with <=10 cards when total hits >=295.",
-            }
-            by_dt_map: dict[str, str] = {}
-            by_dt_map_fb: dict[str, str] = {}
-            if not return_date:
-                if short_gf_all_dates:
-                    by_dt_map = {
-                        d_str: build_google_flights_url(
-                            [{"origin": fwd_gf_orig, "destination": chunk, "date": d_str}],
+        fwd_fixed_groups = _google_metro_token_groups(metro_origins, max_per_group=5) or [(fwd_gf_orig, list(metro_origins))]
+        b_idx = 0
+        for fg_tok_f, fg_cov_f in fwd_fixed_groups:
+            fg_tok_f_list = list(fg_tok_f) if isinstance(fg_tok_f, list) else [fg_tok_f]
+            fg_orig_q = _radar_origin_label(fg_cov_f) or (fg_cov_f[0] if fg_cov_f else orig_city_q)
+            for tier_name, tier_max, chunk in _partition_gf_tiered_batches(ranked_dests):
+                b_idx += 1
+                b_dt = hub_out_best_date.get(chunk[0]) or departure_date
+                b_rt = (hub_in_best_date.get(chunk[0]) or return_date) if return_date else None
+                legs_b: list[dict[str, Any]] = [{"origin": fg_tok_f, "destination": chunk, "date": b_dt}]
+                if b_rt:
+                    legs_b.append({"origin": chunk, "destination": fg_tok_f, "date": b_rt})
+                batch_gf_url = build_google_flights_url(
+                    legs_b, cabin=cabin, adults=adults, currency=gf_curr,
+                    tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                )
+                batch_gf_url_fb = build_google_flights_url(
+                    legs_b, cabin=cabin, adults=adults, currency=None,
+                    tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                )
+                batch_rec_f: dict[str, Any] = {
+                    "batch_no": b_idx,
+                    "tier": tier_name,
+                    "max_hubs_in_tier": tier_max,
+                    "direction_side": "destinations",
+                    "origin_query": fg_orig_q,
+                    "origins": list(fg_cov_f),
+                    "destinations": chunk,
+                    "gf_origin_tokens": list(fg_tok_f_list),
+                    "gf_dest_tokens": list(chunk),
+                    "destination_query": chunk[0] if len(chunk) == 1 else " / ".join(chunk),
+                    "cabin": cabin,
+                    "adults": adults,
+                    "best_date": b_dt,
+                    **({"best_return_date": b_rt, "return_dates": list(eff_ret_dates_plan)} if return_date else {}),
+                    "dates": dep_dates_sorted,
+                    "wave": b_idx,
+                    "google_flights_url": batch_gf_url,
+                    "google_flights_url_fallback": batch_gf_url_fb,
+                    "note": "Open google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — tiered batching isolates mega-hubs (<=2/batch), major hubs (<=3/batch), and secondary/LCC airports (<=3/batch) to eliminate 300-card starvation; still tally per-hub cards and re-query any hub with <=10 cards when total hits >=295.",
+                }
+                by_dt_map: dict[str, str] = {}
+                by_dt_map_fb: dict[str, str] = {}
+                if not return_date:
+                    if short_gf_all_dates:
+                        by_dt_map = {
+                            d_str: build_google_flights_url(
+                                [{"origin": fg_tok_f, "destination": chunk, "date": d_str}],
+                                cabin=cabin, adults=adults, currency=gf_curr,
+                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                            )
+                            for d_str in dep_dates_sorted
+                        }
+                        by_dt_map_fb = {
+                            d_str: build_google_flights_url(
+                                [{"origin": fg_tok_f, "destination": chunk, "date": d_str}],
+                                cabin=cabin, adults=adults, currency=None,
+                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
+                            )
+                            for d_str in dep_dates_sorted
+                        }
+                elif short_rt_pairs_plan:
+                    for d_str, r_str in rt_date_pairs_plan:
+                        k_pair = d_str if len(eff_ret_dates_plan) == 1 else f"{d_str}..{r_str}"
+                        by_dt_map[k_pair] = build_google_flights_url(
+                            [{"origin": fg_tok_f, "destination": chunk, "date": d_str}, {"origin": chunk, "destination": fg_tok_f, "date": r_str}],
                             cabin=cabin, adults=adults, currency=gf_curr,
                             tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
                         )
-                        for d_str in dep_dates_sorted
-                    }
-                    by_dt_map_fb = {
-                        d_str: build_google_flights_url(
-                            [{"origin": fwd_gf_orig, "destination": chunk, "date": d_str}],
+                        by_dt_map_fb[k_pair] = build_google_flights_url(
+                            [{"origin": fg_tok_f, "destination": chunk, "date": d_str}, {"origin": chunk, "destination": fg_tok_f, "date": r_str}],
                             cabin=cabin, adults=adults, currency=None,
                             tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
                         )
-                        for d_str in dep_dates_sorted
-                    }
-            else:
-                eff_ret_dates = ret_dates_sorted or [return_date]
-                if (
-                    1 <= len(dep_dates_sorted) <= 4
-                    and 1 <= len(eff_ret_dates) <= 4
-                    and 2 <= (len(dep_dates_sorted) * len(eff_ret_dates)) <= 9
-                ):
-                    if len(eff_ret_dates) == 1:
-                        r_fix = eff_ret_dates[0]
-                        by_dt_map = {
-                            d_str: build_google_flights_url(
-                                [{"origin": fwd_gf_orig, "destination": chunk, "date": d_str}, {"origin": chunk, "destination": fwd_gf_orig, "date": r_fix}],
-                                cabin=cabin, adults=adults, currency=gf_curr,
-                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-                            )
-                            for d_str in dep_dates_sorted
-                            if r_fix >= d_str
-                        }
-                        by_dt_map_fb = {
-                            d_str: build_google_flights_url(
-                                [{"origin": fwd_gf_orig, "destination": chunk, "date": d_str}, {"origin": chunk, "destination": fwd_gf_orig, "date": r_fix}],
-                                cabin=cabin, adults=adults, currency=None,
-                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-                            )
-                            for d_str in dep_dates_sorted
-                            if r_fix >= d_str
-                        }
-                    else:
-                        by_dt_map = {
-                            f"{d_str}..{r_str}": build_google_flights_url(
-                                [{"origin": fwd_gf_orig, "destination": chunk, "date": d_str}, {"origin": chunk, "destination": fwd_gf_orig, "date": r_str}],
-                                cabin=cabin, adults=adults, currency=gf_curr,
-                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-                            )
-                            for d_str in dep_dates_sorted
-                            for r_str in eff_ret_dates
-                            if r_str >= d_str
-                        }
-                        by_dt_map_fb = {
-                            f"{d_str}..{r_str}": build_google_flights_url(
-                                [{"origin": fwd_gf_orig, "destination": chunk, "date": d_str}, {"origin": chunk, "destination": fwd_gf_orig, "date": r_str}],
-                                cabin=cabin, adults=adults, currency=None,
-                                tfu=GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
-                            )
-                            for d_str in dep_dates_sorted
-                            for r_str in eff_ret_dates
-                            if r_str >= d_str
-                        }
-            if by_dt_map:
-                batch_rec_f["google_flights_urls_by_date"] = by_dt_map
-                batch_rec_f["google_flights_urls_by_date_fallback"] = by_dt_map_fb
-            gf_batches.append(batch_rec_f)
-        trip_hub_cap = max(16, min(24, len(ranked_dests))) if len(ranked_dests) >= 16 else len(ranked_dests)
+                if by_dt_map:
+                    batch_rec_f["google_flights_urls_by_date"] = by_dt_map
+                    batch_rec_f["google_flights_urls_by_date_fallback"] = by_dt_map_fb
+                gf_batches.append(batch_rec_f)
+        trip_effective_hub_cap = compute_trip_com_hub_cap(len(ranked_dests), trip_win_days)
         fwd_trunks = _extract_hub_trunk_map(top_itineraries, reverse=False, fallback_oneways=outbound_oneways)
-        trip_selected_dests = _select_trip_hubs_with_core_floor(ranked_dests, destinations, fwd_trunks, trip_hub_cap)
+        trip_selected_dests, trip_excluded_lcc_hubs = _select_trip_hubs_with_core_floor(
+            ranked_dests, destinations, fwd_trunks, trip_effective_hub_cap, priced_hubs=fwd_priced_hubs, explicit_hubs=explicit_hubs
+        )
         for idx_h, hub_d in enumerate(trip_selected_dests):
             b_dt = hub_out_best_date.get(hub_d) or departure_date
             b_rt = (hub_in_best_date.get(hub_d) or return_date) if return_date else None
-            trip_interleaved.append(
-                {
-                    "hub": hub_d,
-                    "route": f"{orig_city_q}<->{hub_d}" if b_rt else f"{orig_city_q}->{hub_d}",
-                    "wave": (idx_h // 4) + 1,
-                    "best_date": b_dt,
-                    "trip_com_url": build_trip_com_search_url(
-                        fwd_trip_orig, hub_d, b_dt, return_date=b_rt, cabin=cabin, adults=adults, currency=curr
-                    ),
-                    "action": "READ_PRICE_AND_BAGGAGE_ONLY_NO_CHECKOUT",
+            row_tf: dict[str, Any] = {
+                "hub": hub_d,
+                "direction_side": "destinations",
+                "anchor_iatas": list(metro_origins),
+                "route": f"{orig_city_q}<->{hub_d}" if b_rt else f"{orig_city_q}->{hub_d}",
+                "stage": "POST_GF_TARGETED",
+                "wave": (idx_h // 4) + 1,
+                "best_date": b_dt,
+                **({"best_return_date": b_rt} if b_rt else {}),
+                "trip_com_url": build_trip_com_search_url(
+                    fwd_trip_orig, hub_d, b_dt, return_date=b_rt, cabin=cabin, adults=adults, currency=curr
+                ),
+                "action": "READ_PRICE_AND_BAGGAGE_ONLY_NO_CHECKOUT",
+            }
+            if not b_rt and short_gf_all_dates:
+                row_tf["trip_com_urls_by_date"] = {
+                    d_str: build_trip_com_search_url(
+                        fwd_trip_orig, hub_d, d_str, return_date=None, cabin=cabin, adults=adults, currency=curr
+                    )
+                    for d_str in dep_dates_sorted
                 }
+            elif b_rt and short_rt_pairs_plan:
+                row_tf["trip_com_urls_by_date"] = {
+                    f"{d_str}..{r_str}": build_trip_com_search_url(
+                        fwd_trip_orig, hub_d, d_str, return_date=r_str, cabin=cabin, adults=adults, currency=curr
+                    )
+                    for d_str, r_str in rt_date_pairs_plan
+                }
+            trip_interleaved.append(row_tf)
+
+    _gf_blocked_in_base = any(
+        str(src or "").strip().upper() in ("GOOGLE_FLIGHTS", "GOOGLE", "GF", "GOOGLE_FLIGHTS_HTML")
+        for src in (captcha_blocked_sources or [])
+    )
+    if _gf_blocked_in_base:
+        for _gfb in gf_batches:
+            _gfb["status"] = "SKIPPED_SOURCE_BLOCKED"
+            _gfb["skip_reason"] = (
+                "Google Flights previously hit CAPTCHA in this run; manual URLs preserved for human inspection "
+                "(do not retry Google Flights in automated browser)."
             )
 
     browser_execution_rules = {
@@ -3875,18 +5226,30 @@ def build_browser_verification_plan(
         "gf_currency_fallback_on_oops": True,
         "gf_cheapest_expanded_tfu": GOOGLE_FLIGHTS_CHEAPEST_EXPANDED_TFU,
         "gf_short_window_preencoded_all_dates_max_days": 4,
-        "max_origins_per_gf_batch": 4,
+        "max_origins_per_gf_batch": 3,
+        "gf_tiered_batching": True,
+        "gf_tier_batch_sizes": {"TIER1_MEGA": 2, "TIER2_MAJOR": 3, "TIER3_SECONDARY_LCC": 3},
         "use_city_entity_for_multi_airport_metro": True,
         "gf_300_card_starvation_requery_guard": True,
         "gf_300_card_starvation_threshold": 10,
-        "interleave_gf_and_trip": True,
+        "trip_com_execution_stage": "POST_GF_TARGETED",
+        "post_gf_targeted_trip_com": True,
+        "interleave_gf_and_trip": False,
+        "trip_com_max_hubs": TRIP_COM_MAX_HUBS,
+        "trip_com_max_total_views": TRIP_COM_MAX_TOTAL_VIEWS,
+        "trip_com_window_days": trip_win_days,
+        "trip_com_effective_hub_cap": trip_effective_hub_cap,
+        "trip_com_excluded_secondary_lcc_hubs": trip_excluded_lcc_hubs,
         "l1_l2_price_only_skip_checkout": True,
-        "stagger_dual_worker_domains": True,
+        "stagger_dual_worker_domains": False,
         "forbid_screenshot_on_busy_or_error_page": True,
         "trip_com_reset_checked_bag_filter_between_navigations": True,
         "trip_com_reset_all_filters_nonstop_and_baggage": True,
         "trip_com_short_window_force_all_dates_max_days": 4,
         "trip_com_standard_adult_fare_only": True,
+        "airline_direct_standard_adult_fare_only": True,
+        "non_captcha_timeout_backoff_retry_once": True,
+        "non_captcha_timeout_backoff_seconds": [15, 30],
         "trip_com_guaranteed_core_hubs_floor": True,
         "trip_com_max_noncore_feeders_per_trunk": max_noncore_per_trunk,
         "trip_com_decouple_l1_l2_from_l3_session": True,
@@ -3896,44 +5259,25 @@ def build_browser_verification_plan(
         "l3_interleave_different_airlines": True,
         "l3_cn_login_wall_fallback_global_pos": True,
         "short_wave_session_reset_guard": True,
-        "short_wave_session_protocol": _build_short_wave_session_protocol(),
+        "short_wave_session_protocol": _build_short_wave_session_protocol(is_multi_day=is_multi_day),
         "browser_driver_modes": {
-            "builtin_webview": "Primary isolated Antigravity browser subagent (webview_browser): fast page-load probe (no Allow popup), screenshots auto-saved under browser_evidence/<subagent_id>/final_step_<N>.png and host-verified via BROWSER_HOST_FACTS.",
-            "external_chrome_devtools": "Fallback external Chrome DevTools MCP: call list_pages first and wait for user to click 'Allow' on Chrome remote debugging prompt; screenshots under Temp\\chrome-devtools-mcp-*\\screenshot.png or .system_generated/steps/<N>/media_0.png.",
+            "local_chrome_cdp": "Primary Gemini App local Chrome CDP driver (`verify-cdp --probe-only` -> `verify-cdp --plan ... --verify-l3`, loopback 127.0.0.1/[::1] only; confirm isolated Chrome launch with user first, never touch user tabs).",
+            "fallback_browser_subagent": "Optional fallback when user runs browser subagents: built-in webview_browser (verified via BROWSER_HOST_FACTS) or external Chrome DevTools MCP (`list_pages` + Allow handshake).",
         },
         "page_load_timeout_seconds": 30,
         "note": (
-            "Preserve broad Google Flights & Trip.com hub coverage (guaranteeing core intercontinental hubs and capping non-core single-trunk feeders at <=3 per trunk so LCC feeders never crowd out major hubs); "
-            "stagger dual browser workers across domains (e.g., Worker 1 starts on Trip.com while Worker 2 starts on Google Flights) "
-            "to avoid simultaneous cold-starts on the same domain; "
-            "open each batch's pre-encoded google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — "
-            "lands straight on the expanded Cheapest tab (zero ~4s View-more render lag) while keeping Best tab 1 click away for nonstop baselines; "
-            "chunk Google Flights multi-hub queries to <=4 airports + metro city entity; "
-            "GF 300-CARD STARVATION & NEAR-STARVATION GUARD: on Google Flights 'Cheapest' expanded view, Google hard-caps total cards at 300 across the batch — "
-            "ALWAYS tally returned card counts per batch hub, and whenever total cards hit >=295 and ANY batch hub has <=10 cards (0-card full starvation OR 1-10 card near-starvation), "
-            "MUST re-query the starved/near-starved hub(s) solo or in a 2-hub follow-up; "
-            "interleave Trip.com (3-4 hubs/wave) and Google Flights waves to prevent burst WAF; "
-            "on Trip.com, ALWAYS verify/uncheck BOTH 'Nonstop' (Stops) AND 'Checked baggage' (clear all active filters) BEFORE reading bare-fare lowest "
-            "(Trip.com persists Checked baggage in session storage and can auto-check Nonstop on hubs like FRA), then toggle Checked baggage ON for checked-bag lowest and immediately uncheck again; "
-            "ALWAYS read/select Standard Adult Economy fares on Trip.com (NEVER mix restricted Student/Youth 3rd-column or sidebar promo prices into adult rankings); "
-            "on short multi-day windows (<=4 days), click EVERY window date on Trip.com regardless of 7-day strip numbers (stale numeric strip prices can exceed live fares by CNY 480-1,400); "
-            "verify live flight prices & baggage on L1/L2 search/drawer only (do NOT click checkout on every hub); "
-            "TRIP.COM L1/L2 vs L3 SESSION DECOUPLING: never click Select/Book into Trip.com L3 checkout immediately after >24 continuous L1/L2 search queries in the same session (high anti-bot trigger risk) — "
-            "decouple L3 checkout by prioritizing Airline Direct websites and Kiwi native shortlinks first, and use a fresh or cooled session if Trip.com L3 checkout is needed; "
-            "L3 AIRLINE DIRECT ANTI-WAF & CN LOGIN-WALL GUARD: when verifying multiple candidates on Airline Direct websites, "
-            "interleave different airline domains (e.g. MU -> CX -> MF -> CX) and keep >=8-10s cooldown between consecutive L3 searches on the same Akamai/WAF-protected airline site (e.g. Cathay Pacific); "
-            "if a Mainland China airline site (e.g. XiamenAir en-cn) enforces a member login wall before fare selection, NEVER bypass login — "
-            "switch directly to that airline's guest-accessible Global/English POS (e.g. en-ww / global.*) or fall back to Kiwi/Trip.com L3, and disclose any POS settlement-currency difference honestly; "
-            "NEVER call take_screenshot on busy/loading or network-error pages — "
-            "if a page exceeds 30s timeout, immediately reload or switch/skip instead of hanging 3 minutes; "
-            "NEVER click Google Flights /travel/clk/f redirects — use Airline Direct URLs, direct Kiwi shortlinks, "
-            "or fresh/cooled Trip.com midpolicyid links for final TOP L3 verification; "
-            "SHORT-WAVE SESSION RESET + WAVE_AUDIT ZERO-OMISSION GATE: when executing via browser subagents, reset subagent LLM context per short wave "
-            "(<=3 GF batches, <=6 Trip.com hubs / 1-2 micro-waves, <=2 L3 items per wave) to prevent 511K context-rot omissions; "
-            "keep each hub's full multi-day Branch-and-Bound window atomic within one wave, preserve runner-up candidates per hub/date, "
-            "persist each wave's raw JSON + wave_audit block to disk (wave_<N>.json) and gate with merge-quotes --require-wave-audit --strict-wave-gate "
-            "(resolving any GF 300-card starved hub or open dynamic lead via a follow-up wave, handing off L3 screenshots immediately, "
-            "and NEVER spawning a fresh wave to retry/bypass a BLOCKED_BY_CAPTCHA source)."
+            "POST-GF TARGETED TRIP.COM (<=20 hubs AND <=70 views): execute Google Flights tiered batches FIRST (Tier 1 mega-hubs <=2/batch, Tier 2 major hubs <=3/batch, Tier 3 secondary/LCC airports <=3/batch isolated to eliminate 300-card starvation), "
+            "then run `plan-trip-shortlist --base <search.json> --extra wave_*_gf.json` (or `verify-cdp` post-GF phase) to rank (Kiwi+GF) Top-30 hubs + remaining EUROPE_CORE China-carrier hubs into <=20 hubs / <=70 total views (3-4 hubs/wave, auto-excluding secondary pure-LCCs HHN/BGY/LTN/STN/TRF/WMI/TSF/CRL unless explicitly requested); "
+            "GF 300-CARD STARVATION & NEAR-STARVATION GUARD (double protection): ALWAYS tally returned card counts per batch hub, and whenever total cards hit >=295 and ANY batch hub has <=10 cards, MUST re-query the starved hub(s) solo or in a 2-hub follow-up; "
+            "on Trip.com, ALWAYS clear BOTH 'Nonstop' AND 'Checked baggage' filters BEFORE reading bare-fare lowest; "
+            "ALWAYS read/select Standard Adult unrestricted Economy fares on BOTH Trip.com AND Airline Direct websites (NEVER mix restricted Student/Youth or 55+ Senior Group / Member-only promos); "
+            "decouple Trip.com L1/L2 (>24 continuous queries) from L3 checkout (prioritize Airline Direct -> Kiwi shortlink -> fresh/cooled Trip.com); "
+            "L3 AIRLINE DIRECT ANTI-WAF & CN LOGIN-WALL GUARD: interleave different airline domains and keep >=8-10s cooldown between consecutive L3 searches on the same Akamai/WAF-protected airline site; "
+            "if a Mainland China airline site enforces a member login wall before fare selection, NEVER bypass login — switch directly to its guest-accessible Global/English POS (en-ww/global.*) or Kiwi/Trip.com L3, and disclose POS settlement currency honestly; "
+            "CAPTCHA vs NON-CAPTCHA TIMEOUT POLICY: NEVER crack, click through, wait out, or bypass real CAPTCHA/anti-bot challenges (immediate BLOCKED_BY_CAPTCHA into disclosed_gaps); "
+            "for non-CAPTCHA transient network/page timeouts, perform at most 1 backoff retry (15-30s) and if still failing disclose as TIMEOUT_RETRY_EXHAUSTED; "
+            "NEVER call take_screenshot on busy/loading or network-error pages (30s page timeout); NEVER click Google Flights /travel/clk/f redirects; "
+            "when executing via browser subagents, reset LLM context per short wave (multi-day GF <=2 batches, Trip.com 3-4 hubs, L3 <=2 items) with 'wave_audit' as the FIRST JSON key, machine-resolvable keys only in 'dynamic_leads', persist waves as wave_<N>_<stage>.json (e.g. wave_01_gf.json, wave_03_trip.json), and gate with merge-quotes --base <search.json> --extra wave_*.json --align-schedule-from-base --require-wave-audit --strict-wave-gate --output <merged.json>."
         ),
     }
 
@@ -3965,12 +5309,11 @@ def build_browser_verification_plan(
 
     return {
         "preflight_gate": (
-            "MANDATORY: Probe 1 browser subagent FIRST — for built-in isolated webview_browser, verify connectivity/page load directly "
-            "(no remote-debugging popup required; screenshots auto-saved under browser_evidence/<subagent_id>/ and verified via BROWSER_HOST_FACTS); "
-            "for external Chrome DevTools MCP, call list_pages and wait until the user clicks 'Allow' on Chrome's "
-            "remote debugging prompt before running the full workflow so Google Flights & Trip.com are never skipped."
+            "MANDATORY (Gemini App Edition): Run `verify-cdp --probe-only` FIRST to confirm local isolated Chrome CDP "
+            "(loopback 127.0.0.1/[::1] only; if port is closed, ask user confirmation before launching isolated Chrome — never touch user tabs). "
+            "If explicitly falling back to browser subagents, probe 1 subagent first (webview_browser via BROWSER_HOST_FACTS, or Chrome DevTools MCP list_pages + Allow)."
         ),
-        "google_flights_policy": "BROWSER_SUBAGENT_ONLY_SLOW_PACED (never bulk-hammer Google Flights via headless urllib)",
+        "google_flights_policy": "LOCAL_CHROME_CDP_OR_BROWSER_SLOW_PACED (never bulk-hammer Google Flights via headless urllib)",
         "dual_source_rule": "Every TOP5 candidate should be cross-verified across >=2 independent sources (Kiwi + Trip.com or Google Flights / Airline Direct).",
         "departure_window": dep_win_lbl,
         "return_window": ret_win_lbl,
@@ -3987,6 +5330,7 @@ def build_browser_verification_plan(
         "google_flights_browser_urls": gf_urls,
         "trip_com_browser_urls": trip_urls,
         "cross_verify_targets": targets,
+        "captcha_blocked_sources": sorted(captcha_blocked_sources or []),
     }
 
 
@@ -4008,6 +5352,9 @@ def build_browser_only_plan(
     depart_after_tz: str | None = None,
     arrive_before_local: str | None = None,
     arrive_before_tz: str | None = None,
+    max_stops: int | None = None,
+    airlines: list[str] | None = None,
+    checked_bags: int = 0,
     max_deep_hubs: int = 10,
     max_trip_hubs: int = 8,
     open_jaw: bool = True,
@@ -4015,13 +5362,15 @@ def build_browser_only_plan(
     expand_dest_gateways_opt: bool = False,
 ) -> dict[str, Any]:
     """Generate a zero-API, pure-browser Rule A fallback plan (Explore RT+OW 15-25 city radar + Top 8-10 hub deep dive; symmetric for reverse-region)."""
-    orig_list = expand_airport_spec(origins)
-    dest_list = expand_airport_spec(destinations)
+    orig_details = parse_airport_spec_details(origins)
+    dest_details = parse_airport_spec_details(destinations)
+    orig_list = list(orig_details["iatas"])
+    dest_list = list(dest_details["iatas"])
     if not orig_list or not dest_list:
         raise ValueError(f"Empty airport pool for browser-only plan: origins={origins!r}, destinations={destinations!r}")
     base_orig_list = list(orig_list)
     base_dest_list = list(dest_list)
-    is_rev_b = len(base_orig_list) >= 8 and len(base_dest_list) < 8 and not return_date
+    is_rev_b = _is_reverse_regional_pool(base_orig_list, base_dest_list)
     origin_gateways_added: list[str] = []
     if expand_origin_gateways_opt:
         _exp_ob, origin_gateways_added = expand_origin_gateways(base_orig_list)
@@ -4037,25 +5386,55 @@ def build_browser_only_plan(
     prim_orig = base_orig_list[0]
     prim_dest = base_dest_list[0]
     dest_hint = _infer_region_hint(base_dest_list)
-    is_region_preset = (
-        isinstance(destinations, str)
-        and any(tok.strip().upper() in REGION_PRESETS for tok in destinations.split(",") if tok.strip())
-    ) or any(base_dest_list == v for v in REGION_PRESETS.values()) or is_rev_b
+    hub_details = orig_details if is_rev_b else dest_details
     all_valid_dests = [h for h in (base_orig_list if is_rev_b else dest_list) if h != (prim_dest if is_rev_b else prim_orig)]
-    if is_region_preset:
-        deep_cap = max(1, min(16 if is_rev_b else 12, int(max_deep_hubs or (16 if is_rev_b else 10))))
-        trip_cap = max(1, min(deep_cap, int(max_trip_hubs or (16 if is_rev_b else 8))))
-        deep_hubs = all_valid_dests[:deep_cap]
-    else:
-        # User explicitly named specific cities/airports -> check ALL named cities without truncating!
-        deep_hubs = all_valid_dests
-        trip_cap = len(deep_hubs)
+    raw_hub_spec = origins if is_rev_b else destinations
+    is_preexpanded_large_preset = (
+        isinstance(raw_hub_spec, (list, tuple))
+        and len(all_valid_dests) > 20
+        and any(set(all_valid_dests) == set(v) for v in REGION_PRESETS.values() if len(v) > 20)
+    )
+    is_region_preset = bool(hub_details["region_presets"]) or is_preexpanded_large_preset
+    explicit_hub_list = [h for h in hub_details["explicit_iatas"] if h in all_valid_dests] if not is_preexpanded_large_preset else []
+    explicit_hub_set = set(explicit_hub_list)
 
     dep_win_b = _resolve_date_window(departure_date, departure_date_end, flex_days=departure_flex_days)
     ret_win_b = _resolve_date_window(return_date, return_date_end, flex_days=return_flex_days) if return_date else None
     eff_dep_b = dep_win_b["center"]
     eff_ret_b = ret_win_b["center"] if ret_win_b else None
     is_multi_day_b = dep_win_b["span_days"] > 1 or bool(ret_win_b and ret_win_b["span_days"] > 1)
+    dep_dates_b = sorted(dep_win_b["allowed_dates"])
+    ret_dates_b = sorted(ret_win_b["allowed_dates"]) if ret_win_b else []
+    rt_pairs_b = [(d_s, r_s) for d_s in dep_dates_b for r_s in ret_dates_b if r_s >= d_s] if ret_win_b else []
+    if ret_win_b and open_jaw:
+        trip_views_per_hub_b = max(1, len(rt_pairs_b)) + max(1, len(dep_dates_b)) + max(1, len(ret_dates_b))
+    elif ret_win_b:
+        trip_views_per_hub_b = max(1, len(rt_pairs_b))
+    else:
+        trip_views_per_hub_b = max(1, int(dep_win_b["span_days"]))
+
+    if is_region_preset:
+        deep_cap = max(1, min(16 if is_rev_b else 12, int(max_deep_hubs or (16 if is_rev_b else 10))))
+        raw_trip_cap = max(1, min(deep_cap + len(explicit_hub_list), int(max_trip_hubs or (16 if is_rev_b else 8)) + len(explicit_hub_list)))
+        preset_only_hubs = [h for h in all_valid_dests if h not in explicit_hub_set]
+        deep_hubs = preset_only_hubs[:deep_cap]
+        for eh in explicit_hub_list:
+            if eh not in deep_hubs:
+                deep_hubs.append(eh)
+    else:
+        deep_hubs = list(all_valid_dests)
+        raw_trip_cap = len(deep_hubs)
+    trip_eligible_hubs_b, trip_excluded_lcc_b = filter_trip_com_eligible_hubs(
+        deep_hubs, all_valid_dests, explicit_hubs=explicit_hub_set
+    )
+    trip_cap = compute_trip_com_hub_cap(
+        len(trip_eligible_hubs_b),
+        trip_views_per_hub_b,
+        max_hubs=min(TRIP_COM_MAX_HUBS, raw_trip_cap),
+        max_views=TRIP_COM_MAX_TOTAL_VIEWS,
+    )
+    trip_selected_hubs_b = trip_eligible_hubs_b[:trip_cap]
+    trip_overflow_hubs_b = trip_eligible_hubs_b[trip_cap:]
 
     explore_urls: list[dict[str, str]] = []
     bo_orig_city = _radar_origin_label(base_orig_list) or prim_orig
@@ -4098,88 +5477,173 @@ def build_browser_only_plan(
                 }
             )
 
-    gf_urls: list[dict[str, str]] = []
-    trip_urls: list[dict[str, str]] = []
+    gf_urls: list[dict[str, Any]] = []
+    trip_urls: list[dict[str, Any]] = []
+    gateway_browser_urls: list[dict[str, Any]] = []
     rev_trip_dest_b = _trip_com_metro_code(base_dest_list) or prim_dest
     fwd_trip_orig_b = _trip_com_metro_code(base_orig_list) or prim_orig
-    rev_gf_dest_b = _google_metro_target(base_dest_list) or prim_dest
-    fwd_gf_orig_b = _google_metro_target(base_orig_list) or prim_orig
-    for idx_h, hub in enumerate(deep_hubs):
+    rev_gf_groups_b = _google_metro_token_groups(base_dest_list, max_per_group=5) or [(prim_dest, list(base_dest_list))]
+    fwd_gf_groups_b = _google_metro_token_groups(base_orig_list, max_per_group=5) or [(prim_orig, list(base_orig_list))]
+    trip_selected_set_b = set(trip_selected_hubs_b)
+    for hub in deep_hubs:
         if is_rev_b:
-            gf_urls.append(
-                {
-                    "kind": "ONE_WAY",
-                    "route": f"{hub}->{prim_dest}",
-                    "date": eff_dep_b,
-                    "url": build_google_flights_url(
-                        [{"origin": hub, "destination": rev_gf_dest_b, "date": eff_dep_b}],
-                        cabin=cabin, adults=adults, currency=gf_curr,
-                    ),
-                    "url_fallback": build_google_flights_url(
-                        [{"origin": hub, "destination": rev_gf_dest_b, "date": eff_dep_b}],
-                        cabin=cabin, adults=adults, currency=None,
-                    ),
-                }
-            )
-            if idx_h < trip_cap:
+            for g_tok_r, g_cov_r in rev_gf_groups_b:
+                g_lbl_r = g_cov_r[0] if g_cov_r else prim_dest
+                legs_rb_bo = [{"origin": hub, "destination": g_tok_r, "date": eff_dep_b}]
+                if eff_ret_b:
+                    legs_rb_bo.append({"origin": g_tok_r, "destination": hub, "date": eff_ret_b})
+                gf_urls.append(
+                    {
+                        "kind": "ROUND_TRIP" if eff_ret_b else "ONE_WAY",
+                        "hub": hub,
+                        "direction_side": "origins",
+                        "anchor_iatas": list(g_cov_r),
+                        "route": f"{hub}<->{g_lbl_r}" if eff_ret_b else f"{hub}->{g_lbl_r}",
+                        "date": f"{eff_dep_b}..{eff_ret_b}" if eff_ret_b else eff_dep_b,
+                        "url": build_google_flights_url(legs_rb_bo, cabin=cabin, adults=adults, currency=gf_curr),
+                        "url_fallback": build_google_flights_url(legs_rb_bo, cabin=cabin, adults=adults, currency=None),
+                    }
+                )
+                if open_jaw and eff_ret_b:
+                    gf_urls.append(
+                        {
+                            "kind": "OUTBOUND_ONE_WAY",
+                            "hub": hub,
+                            "direction_side": "origins",
+                            "anchor_iatas": list(g_cov_r),
+                            "route": f"{hub}->{g_lbl_r}",
+                            "date": eff_dep_b,
+                            "url": build_google_flights_url(
+                                [{"origin": hub, "destination": g_tok_r, "date": eff_dep_b}],
+                                cabin=cabin, adults=adults, currency=gf_curr,
+                            ),
+                            "url_fallback": build_google_flights_url(
+                                [{"origin": hub, "destination": g_tok_r, "date": eff_dep_b}],
+                                cabin=cabin, adults=adults, currency=None,
+                            ),
+                        }
+                    )
+                    gf_urls.append(
+                        {
+                            "kind": "INBOUND_ONE_WAY",
+                            "hub": hub,
+                            "direction_side": "origins",
+                            "anchor_iatas": list(g_cov_r),
+                            "route": f"{g_lbl_r}->{hub}",
+                            "date": eff_ret_b,
+                            "url": build_google_flights_url(
+                                [{"origin": g_tok_r, "destination": hub, "date": eff_ret_b}],
+                                cabin=cabin, adults=adults, currency=gf_curr,
+                            ),
+                            "url_fallback": build_google_flights_url(
+                                [{"origin": g_tok_r, "destination": hub, "date": eff_ret_b}],
+                                cabin=cabin, adults=adults, currency=None,
+                            ),
+                        }
+                    )
+            if hub in trip_selected_set_b:
                 trip_urls.append(
                     {
-                        "kind": "ONE_WAY",
-                        "route": f"{hub}->{rev_trip_dest_b}",
-                        "date": eff_dep_b,
+                        "kind": "ROUND_TRIP" if eff_ret_b else "ONE_WAY",
+                        "hub": hub,
+                        "direction_side": "origins",
+                        "anchor_iatas": list(base_dest_list),
+                        "route": f"{hub}<->{rev_trip_dest_b}" if eff_ret_b else f"{hub}->{rev_trip_dest_b}",
+                        "date": f"{eff_dep_b}..{eff_ret_b}" if eff_ret_b else eff_dep_b,
                         "url": build_trip_com_search_url(
-                            hub, rev_trip_dest_b, eff_dep_b, return_date=None, cabin=cabin, adults=adults, currency=curr
+                            hub, rev_trip_dest_b, eff_dep_b, return_date=eff_ret_b, cabin=cabin, adults=adults, currency=curr
                         ),
                     }
                 )
+                if open_jaw and eff_ret_b:
+                    trip_urls.append(
+                        {
+                            "kind": "OUTBOUND_ONE_WAY",
+                            "hub": hub,
+                            "direction_side": "origins",
+                            "anchor_iatas": list(base_dest_list),
+                            "route": f"{hub}->{rev_trip_dest_b}",
+                            "date": eff_dep_b,
+                            "url": build_trip_com_search_url(
+                                hub, rev_trip_dest_b, eff_dep_b, return_date=None, cabin=cabin, adults=adults, currency=curr
+                            ),
+                        }
+                    )
+                    trip_urls.append(
+                        {
+                            "kind": "INBOUND_ONE_WAY",
+                            "hub": hub,
+                            "direction_side": "origins",
+                            "anchor_iatas": list(base_dest_list),
+                            "route": f"{rev_trip_dest_b}->{hub}",
+                            "date": eff_ret_b,
+                            "url": build_trip_com_search_url(
+                                rev_trip_dest_b, hub, eff_ret_b, return_date=None, cabin=cabin, adults=adults, currency=curr
+                            ),
+                        }
+                    )
             continue
-        legs_rt = [{"origin": fwd_gf_orig_b, "destination": hub, "date": eff_dep_b}]
-        if eff_ret_b:
-            legs_rt.append({"origin": hub, "destination": fwd_gf_orig_b, "date": eff_ret_b})
-        gf_urls.append(
-            {
-                "kind": "ROUND_TRIP" if eff_ret_b else "ONE_WAY",
-                "route": f"{prim_orig}<->{hub}" if eff_ret_b else f"{prim_orig}->{hub}",
-                "date": f"{eff_dep_b}..{eff_ret_b}" if eff_ret_b else eff_dep_b,
-                "url": build_google_flights_url(legs_rt, cabin=cabin, adults=adults, currency=gf_curr),
-                "url_fallback": build_google_flights_url(legs_rt, cabin=cabin, adults=adults, currency=None),
-            }
-        )
-        if open_jaw and eff_ret_b:
+        for g_tok_f, g_cov_f in fwd_gf_groups_b:
+            g_lbl_f = g_cov_f[0] if g_cov_f else prim_orig
+            legs_rt = [{"origin": g_tok_f, "destination": hub, "date": eff_dep_b}]
+            if eff_ret_b:
+                legs_rt.append({"origin": hub, "destination": g_tok_f, "date": eff_ret_b})
             gf_urls.append(
                 {
-                    "kind": "OUTBOUND_ONE_WAY",
-                    "route": f"{prim_orig}->{hub}",
-                    "date": eff_dep_b,
-                    "url": build_google_flights_url(
-                        [{"origin": fwd_gf_orig_b, "destination": hub, "date": eff_dep_b}],
-                        cabin=cabin, adults=adults, currency=gf_curr,
-                    ),
-                    "url_fallback": build_google_flights_url(
-                        [{"origin": fwd_gf_orig_b, "destination": hub, "date": eff_dep_b}],
-                        cabin=cabin, adults=adults, currency=None,
-                    ),
+                    "kind": "ROUND_TRIP" if eff_ret_b else "ONE_WAY",
+                    "hub": hub,
+                    "direction_side": "destinations",
+                    "anchor_iatas": list(g_cov_f),
+                    "route": f"{g_lbl_f}<->{hub}" if eff_ret_b else f"{g_lbl_f}->{hub}",
+                    "date": f"{eff_dep_b}..{eff_ret_b}" if eff_ret_b else eff_dep_b,
+                    "url": build_google_flights_url(legs_rt, cabin=cabin, adults=adults, currency=gf_curr),
+                    "url_fallback": build_google_flights_url(legs_rt, cabin=cabin, adults=adults, currency=None),
                 }
             )
-            gf_urls.append(
-                {
-                    "kind": "INBOUND_ONE_WAY",
-                    "route": f"{hub}->{prim_orig}",
-                    "date": eff_ret_b,
-                    "url": build_google_flights_url(
-                        [{"origin": hub, "destination": fwd_gf_orig_b, "date": eff_ret_b}],
-                        cabin=cabin, adults=adults, currency=gf_curr,
-                    ),
-                    "url_fallback": build_google_flights_url(
-                        [{"origin": hub, "destination": fwd_gf_orig_b, "date": eff_ret_b}],
-                        cabin=cabin, adults=adults, currency=None,
-                    ),
-                }
-            )
-        if idx_h < trip_cap:
+            if open_jaw and eff_ret_b:
+                gf_urls.append(
+                    {
+                        "kind": "OUTBOUND_ONE_WAY",
+                        "hub": hub,
+                        "direction_side": "destinations",
+                        "anchor_iatas": list(g_cov_f),
+                        "route": f"{g_lbl_f}->{hub}",
+                        "date": eff_dep_b,
+                        "url": build_google_flights_url(
+                            [{"origin": g_tok_f, "destination": hub, "date": eff_dep_b}],
+                            cabin=cabin, adults=adults, currency=gf_curr,
+                        ),
+                        "url_fallback": build_google_flights_url(
+                            [{"origin": g_tok_f, "destination": hub, "date": eff_dep_b}],
+                            cabin=cabin, adults=adults, currency=None,
+                        ),
+                    }
+                )
+                gf_urls.append(
+                    {
+                        "kind": "INBOUND_ONE_WAY",
+                        "hub": hub,
+                        "direction_side": "destinations",
+                        "anchor_iatas": list(g_cov_f),
+                        "route": f"{hub}->{g_lbl_f}",
+                        "date": eff_ret_b,
+                        "url": build_google_flights_url(
+                            [{"origin": hub, "destination": g_tok_f, "date": eff_ret_b}],
+                            cabin=cabin, adults=adults, currency=gf_curr,
+                        ),
+                        "url_fallback": build_google_flights_url(
+                            [{"origin": hub, "destination": g_tok_f, "date": eff_ret_b}],
+                            cabin=cabin, adults=adults, currency=None,
+                        ),
+                    }
+                )
+        if hub in trip_selected_set_b:
             trip_urls.append(
                 {
                     "kind": "ROUND_TRIP" if eff_ret_b else "ONE_WAY",
+                    "hub": hub,
+                    "direction_side": "destinations",
+                    "anchor_iatas": list(base_orig_list),
                     "route": f"{fwd_trip_orig_b}<->{hub}" if eff_ret_b else f"{fwd_trip_orig_b}->{hub}",
                     "date": f"{eff_dep_b}..{eff_ret_b}" if eff_ret_b else eff_dep_b,
                     "url": build_trip_com_search_url(
@@ -4191,6 +5655,9 @@ def build_browser_only_plan(
                 trip_urls.append(
                     {
                         "kind": "OUTBOUND_ONE_WAY",
+                        "hub": hub,
+                        "direction_side": "destinations",
+                        "anchor_iatas": list(base_orig_list),
                         "route": f"{fwd_trip_orig_b}->{hub}",
                         "date": eff_dep_b,
                         "url": build_trip_com_search_url(
@@ -4201,6 +5668,9 @@ def build_browser_only_plan(
                 trip_urls.append(
                     {
                         "kind": "INBOUND_ONE_WAY",
+                        "hub": hub,
+                        "direction_side": "destinations",
+                        "anchor_iatas": list(base_orig_list),
                         "route": f"{hub}->{fwd_trip_orig_b}",
                         "date": eff_ret_b,
                         "url": build_trip_com_search_url(
@@ -4209,19 +5679,65 @@ def build_browser_only_plan(
                     }
                 )
 
+    gw_hubs_sample = deep_hubs[:3]
+    if is_rev_b and dest_gateways_added and gw_hubs_sample:
+        for gw_d in dest_gateways_added:
+            legs_gwd = [{"origin": gw_hubs_sample, "destination": gw_d, "date": eff_dep_b}]
+            if eff_ret_b and not open_jaw:
+                legs_gwd.append({"origin": gw_d, "destination": gw_hubs_sample, "date": eff_ret_b})
+            gateway_browser_urls.append(
+                {
+                    "gateway": gw_d,
+                    "direction_side": "origins",
+                    "hubs": list(gw_hubs_sample),
+                    "route": f"{'/'.join(gw_hubs_sample)}->{gw_d}",
+                    "date": eff_dep_b,
+                    "google_flights_url": build_google_flights_url(legs_gwd, cabin=cabin, adults=adults, currency=gf_curr),
+                    "trip_com_url": build_trip_com_search_url(
+                        gw_hubs_sample[0], gw_d, eff_dep_b, return_date=(eff_ret_b if not open_jaw else None), cabin=cabin, adults=adults, currency=curr
+                    ),
+                }
+            )
+    elif (not is_rev_b) and origin_gateways_added and gw_hubs_sample:
+        for gw_o in origin_gateways_added:
+            legs_gwo = [{"origin": gw_o, "destination": gw_hubs_sample, "date": eff_dep_b}]
+            if eff_ret_b and not open_jaw:
+                legs_gwo.append({"origin": gw_hubs_sample, "destination": gw_o, "date": eff_ret_b})
+            gateway_browser_urls.append(
+                {
+                    "gateway": gw_o,
+                    "direction_side": "destinations",
+                    "hubs": list(gw_hubs_sample),
+                    "route": f"{gw_o}->{'/'.join(gw_hubs_sample)}",
+                    "date": eff_dep_b,
+                    "google_flights_url": build_google_flights_url(legs_gwo, cabin=cabin, adults=adults, currency=gf_curr),
+                    "trip_com_url": build_trip_com_search_url(
+                        gw_o, gw_hubs_sample[0], eff_dep_b, return_date=(eff_ret_b if not open_jaw else None), cabin=cabin, adults=adults, currency=curr
+                    ),
+                }
+            )
+
     return {
         "run_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "search_mode": "browser_only",
         "rule_label": "RULE_A_BROWSER_ONLY_FALLBACK",
         "query": {
             "origins": orig_list,
+            "base_origins": base_orig_list,
+            "explicit_origins": list(orig_details["explicit_iatas"]),
+            "origin_presets": list(orig_details["presets"]),
             "origin_gateways_expanded": bool(expand_origin_gateways_opt),
             "origin_gateways_added": origin_gateways_added,
             "destinations": dest_list,
+            "base_destinations": base_dest_list,
+            "explicit_destinations": list(dest_details["explicit_iatas"]),
+            "dest_presets": list(dest_details["presets"]),
             "dest_gateways_expanded": bool(expand_dest_gateways_opt),
             "dest_gateways_added": dest_gateways_added,
+            "is_reverse_region": bool(is_rev_b),
             "deep_dive_hubs": deep_hubs,
-            "trip_com_hubs": deep_hubs[:trip_cap],
+            "trip_com_hubs": trip_selected_hubs_b,
+            "trip_com_excluded_secondary_lcc_hubs": trip_excluded_lcc_b,
             "departure_date": dep_win_b["start"],
             "departure_date_end": dep_win_b["end"] if dep_win_b["span_days"] > 1 else None,
             "departure_window": dep_win_b["window_label"],
@@ -4233,6 +5749,9 @@ def build_browser_only_plan(
             "depart_after_tz": depart_after_tz,
             "arrive_before_local": arrive_before_local,
             "arrive_before_tz": arrive_before_tz,
+            "max_stops": max_stops,
+            "airlines": airlines or [],
+            "checked_bags": max(0, min(2, int(checked_bags or 0))),
             "cabin": cabin.upper(),
             "adults": adults,
             "currency": curr,
@@ -4240,10 +5759,9 @@ def build_browser_only_plan(
             "providers": ["browser_google_flights", "browser_trip_com", "browser_airline_direct"],
         },
         "preflight_gate": (
-            "MANDATORY: Probe 1 browser subagent FIRST — for built-in isolated webview_browser, verify connectivity/page load directly "
-            "(no remote-debugging popup required; screenshots auto-saved under browser_evidence/<subagent_id>/ and verified via BROWSER_HOST_FACTS); "
-            "for external Chrome DevTools MCP, call list_pages and wait until the user clicks 'Allow' on Chrome's "
-            "remote debugging prompt before starting Rule A browser verification."
+            "MANDATORY (Gemini App Edition): Run `verify-cdp --probe-only` FIRST to confirm local isolated Chrome CDP "
+            "(loopback 127.0.0.1/[::1] only; confirm isolated Chrome launch with user before starting Rule A browser verification). "
+            "If falling back to browser subagents, probe 1 subagent first (webview_browser via BROWSER_HOST_FACTS, or Chrome DevTools MCP list_pages + Allow)."
         ),
         "multi_day_strategy": (
             f"Multi-day window ({dep_win_b['window_label']}"
@@ -4281,22 +5799,27 @@ def build_browser_only_plan(
         },
         "stage2_deep_dive": {
             "max_parallel_browser_workers": 2,
-            "stagger_dual_worker_domains": True,
+            "stagger_dual_worker_domains": False,
             "forbid_screenshot_on_busy_or_error_page": True,
             "page_load_timeout_seconds": 30,
-            "short_wave_session_protocol": _build_short_wave_session_protocol(),
-            "pacing": "Slow-paced real Chrome session (stagger dual workers across Trip.com vs Google Flights to avoid same-domain cold-start collisions; when using browser subagents, reset LLM context per short wave <=3 GF batches / <=6 Trip.com hubs with immediate wave_<N>.json persistence and wave_audit gap gating; 2-3s between navigations; NEVER call take_screenshot on busy/error pages; reload or switch/skip after 30s timeout; strict 0 CAPTCHA bypass).",
+            "short_wave_session_protocol": _build_short_wave_session_protocol(is_multi_day=is_multi_day_b),
+            "pacing": "Slow-paced real Chrome session (execute Google Flights deep-dive first, then targeted Trip.com <=20 hubs / <=70 views; when using browser subagents, reset LLM context per short wave <=2 multi-day GF batches / 3-4 Trip.com hubs with wave_audit placed FIRST in JSON, immediate wave_<N>.json persistence and wave_audit gap gating; 2-3s between navigations; NEVER call take_screenshot on busy/error pages; 1x backoff retry 15-30s on non-CAPTCHA timeouts; strict 0 CAPTCHA bypass).",
             "target_hub_count": len(deep_hubs),
             "deep_dive_hubs": deep_hubs,
-            "trip_com_focus_hubs": deep_hubs[:trip_cap],
+            "trip_com_focus_hubs": trip_selected_hubs_b,
+            "trip_com_excluded_secondary_lcc_hubs": trip_excluded_lcc_b,
+            "trip_com_budget_overflow_hubs": trip_overflow_hubs_b,
+            "trip_com_views_per_hub": trip_views_per_hub_b,
             "google_flights_browser_urls": gf_urls,
             "trip_com_browser_urls": trip_urls,
+            **({"gateway_browser_urls": gateway_browser_urls} if gateway_browser_urls else {}),
         },
         "stage3_l3_verification": {
             "decouple_trip_com_l1_l2_from_l3": True,
             "trip_com_l1_l2_max_continuous_queries_before_l3": 24,
             "max_candidates_per_wave": 2,
             "immediate_screenshot_handoff": True,
+            "airline_direct_standard_adult_fare_only": True,
             "l3_priority_order": ["Airline_Direct", "Kiwi_Native_Shortlink", "Trip_Com_Fresh_Or_Cooled_Session"],
             "l3_airline_same_domain_cooldown_seconds": 10,
             "l3_interleave_different_airlines": True,
@@ -4307,10 +5830,805 @@ def build_browser_only_plan(
         "itineraries": [],
         "coverage": [],
         "verification_note": (
-            "Rule A pure browser-only plan generated with 0 aggregator API calls. Execute via <=2 browser subagents "
-            "(built-in isolated webview_browser probe with BROWSER_HOST_FACTS, or external Chrome DevTools list_pages + Allow handshake), "
+            "Rule A pure browser-only plan generated with 0 aggregator API calls. Execute via local Chrome CDP "
+            "(`verify-cdp --probe-only` -> `verify-cdp --plan ... --verify-l3`, or optional browser subagent fallback), "
             "decoupling Trip.com L1/L2 sweeps from L3 checkout."
         ),
+    }
+
+
+_SHORTLIST_APPROX_TO_CNY: dict[str, float] = {
+    "CNY": 1.0, "RMB": 1.0, "USD": 7.25, "EUR": 7.85, "GBP": 9.15, "HKD": 0.93,
+    "JPY": 0.048, "KRW": 0.0052, "SGD": 5.35, "CHF": 8.15, "AUD": 4.70, "CAD": 5.20,
+    "TWD": 0.225, "MYR": 1.62, "THB": 0.21, "AED": 1.97, "QAR": 1.99, "SAR": 1.93,
+    "PLN": 1.82, "CZK": 0.31, "HUF": 0.0195, "RON": 1.58, "SEK": 0.68, "NOK": 0.66,
+    "DKK": 1.05, "TRY": 0.21,
+}
+
+
+def build_post_gf_trip_shortlist(
+    base_data: dict[str, Any],
+    extra_payloads: list[dict[str, Any]] | None = None,
+    *,
+    max_hubs: int = TRIP_COM_MAX_HUBS,
+    max_views: int = TRIP_COM_MAX_TOTAL_VIEWS,
+    explicit_include_hubs: list[str] | None = None,
+    wave_size: int = 4,
+) -> dict[str, Any]:
+    """Deterministically fuse base (Kiwi/Ryanair/Wizz) + Google Flights wave JSONs into a post-GF targeted Trip.com plan."""
+    from decimal import Decimal, InvalidOperation
+    from time_gate import airport_tz, normalize_airport_alias, parse_dt_to_utc
+
+    eff_max_hubs = min(TRIP_COM_MAX_HUBS, max(0, int(max_hubs)))
+    eff_max_views = min(TRIP_COM_MAX_TOTAL_VIEWS, max(0, int(max_views)))
+    q_meta = base_data.get("query") if isinstance(base_data.get("query"), dict) else {}
+    bvp_meta = base_data.get("browser_verification_plan") if isinstance(base_data.get("browser_verification_plan"), dict) else {}
+    fx_snap = base_data.get("fx_snapshot") if isinstance(base_data.get("fx_snapshot"), dict) else None
+    fx_rates_map = (fx_snap.get("rates") if isinstance(fx_snap.get("rates"), dict) else fx_snap) if fx_snap else {}
+
+    def _norm_ap_list(raw_v: Any) -> list[str]:
+        if isinstance(raw_v, str):
+            items = [x.strip() for x in re.split(r"[,/\s]+", raw_v) if x.strip()]
+        elif isinstance(raw_v, (list, tuple)):
+            items = [str(x).strip() for x in raw_v if str(x).strip()]
+        else:
+            items = []
+        out_l: list[str] = []
+        for x in items:
+            code = normalize_airport_alias(x.upper()) or x.upper()
+            if code and code not in out_l:
+                out_l.append(code)
+        return out_l
+
+    raw_origins = _norm_ap_list(q_meta.get("origins") or q_meta.get("origin") or [])
+    raw_dests = _norm_ap_list(q_meta.get("destinations") or q_meta.get("destination") or [])
+    orig_gw_added = set(_norm_ap_list(q_meta.get("origin_gateways_added") or []))
+    dest_gw_added = set(_norm_ap_list(q_meta.get("dest_gateways_added") or []))
+    base_origins_q = _norm_ap_list(q_meta.get("base_origins") or []) or [x for x in raw_origins if x not in orig_gw_added] or list(raw_origins)
+    base_dests_q = _norm_ap_list(q_meta.get("base_destinations") or []) or [x for x in raw_dests if x not in dest_gw_added] or list(raw_dests)
+
+    all_its: list[dict[str, Any]] = []
+    gateway_trip_com_leads: list[dict[str, Any]] = []
+    seen_gw_lead_keys: set[tuple[str, str, str, str]] = set()
+    oneway_only_leads: list[dict[str, Any]] = []
+    seen_ow_lead_keys: set[tuple[str, str, str]] = set()
+
+    payload_sources = [base_data] + [ep for ep in (extra_payloads or []) if isinstance(ep, dict)]
+    for p_src in payload_sources:
+        for it_b in (p_src.get("itineraries") or []):
+            if isinstance(it_b, dict):
+                all_its.append(it_b)
+        for ow_k in ("outbound_oneways", "inbound_oneways", "return_oneways"):
+            for ow_item in (p_src.get(ow_k) or []):
+                if not isinstance(ow_item, dict):
+                    continue
+                if ow_item.get("legs"):
+                    it_w = dict(ow_item)
+                elif isinstance(ow_item.get("segments"), list) and ow_item["segments"]:
+                    it_w = {
+                        "legs": [{"segments": ow_item["segments"]}],
+                        "tickets": ow_item.get("tickets") or [],
+                        "provider": ow_item.get("provider") or "",
+                        "_from_oneway_bucket": ow_k,
+                    }
+                else:
+                    continue
+                all_its.append(it_w)
+        for ol_item in (p_src.get("outbound_leads") or []):
+            if isinstance(ol_item, dict):
+                it_ol = dict(ol_item)
+                it_ol["_from_outbound_lead"] = True
+                all_its.append(it_ol)
+
+    dep_start = str(q_meta.get("departure_date") or "")[:10]
+    dep_end = str(q_meta.get("departure_date_end") or "")[:10] or None
+    ret_start = str(q_meta.get("return_date") or "")[:10] or None
+    ret_end = str(q_meta.get("return_date_end") or "")[:10] or None
+    dep_win_meta = _resolve_date_window(dep_start, dep_end, per_day=True) if dep_start else {"allowed_dates": [], "span_days": 1, "start": ""}
+    dep_dates_sorted = sorted(dep_win_meta.get("allowed_dates") or ([dep_start] if dep_start else []))
+    ret_win_meta = _resolve_date_window(ret_start, ret_end, per_day=True) if ret_start else None
+    ret_dates_sorted = sorted(ret_win_meta.get("allowed_dates") or ([ret_start] if ret_start else [])) if ret_win_meta else []
+    allowed_date_set = set(dep_dates_sorted)
+    allowed_ret_date_set = set(ret_dates_sorted)
+
+    def _extract_all_leg_segs(it_x: dict[str, Any]) -> list[list[dict[str, Any]]]:
+        lgs = it_x.get("legs") or []
+        if not isinstance(lgs, list) or not lgs:
+            return []
+        if isinstance(lgs[0], dict) and "segments" in lgs[0]:
+            out_legs: list[list[dict[str, Any]]] = []
+            for lg in lgs:
+                if isinstance(lg, dict):
+                    sgs = [normalize_segment_aliases(s) for s in (lg.get("segments") or []) if isinstance(s, dict)]
+                    if sgs:
+                        out_legs.append(sgs)
+            return out_legs
+        if all(isinstance(s, dict) for s in lgs):
+            norm_lgs = [normalize_segment_aliases(s) for s in lgs]
+            has_dir_key = any(str(s.get("direction") or s.get("leg_id") or "").strip() for s in norm_lgs)
+            if has_dir_key:
+                buckets: list[tuple[str, list[dict[str, Any]]]] = []
+                for s in norm_lgs:
+                    dk = str(s.get("direction") or s.get("leg_id") or "out").strip().upper()
+                    if dk in ("INBOUND", "RETURN", "RET", "BACK"):
+                        dk = "RET"
+                    elif dk in ("OUTBOUND", "OUT", "DEP", "DEPART"):
+                        dk = "OUT"
+                    if not buckets or buckets[-1][0] != dk:
+                        buckets.append((dk, [s]))
+                    else:
+                        buckets[-1][1].append(s)
+                if len(buckets) >= 2:
+                    return [b[1] for b in buckets]
+            if len(norm_lgs) >= 2:
+                o0 = normalize_airport_alias(str(norm_lgs[0].get("dep_iata") or "").strip().upper())
+                a_end = normalize_airport_alias(str(norm_lgs[-1].get("arr_iata") or "").strip().upper())
+                if o0 and a_end and _same_metro_or_iata_rt(o0, a_end):
+                    if len(norm_lgs) == 2:
+                        return [[norm_lgs[0]], [norm_lgs[1]]]
+                    _cand_splits: list[tuple[int, int, int, int]] = []
+                    _dest_hints_sp = set(base_dests_q) | set(base_origins_q)
+                    for idx_sp in range(1, len(norm_lgs)):
+                        prev_a = normalize_airport_alias(str(norm_lgs[idx_sp - 1].get("arr_iata") or "").strip().upper())
+                        cur_d = normalize_airport_alias(str(norm_lgs[idx_sp].get("dep_iata") or "").strip().upper())
+                        if not (prev_a and cur_d and _same_metro_or_iata_rt(prev_a, cur_d) and not _same_metro_or_iata_rt(prev_a, o0)):
+                            continue
+                        t_prev_d = str(norm_lgs[idx_sp - 1].get("arr_local") or "").strip()[:10]
+                        t_cur_d = str(norm_lgs[idx_sp].get("dep_local") or "").strip()[:10]
+                        ret_match = 1 if (allowed_ret_date_set and len(t_cur_d) == 10 and t_cur_d in allowed_ret_date_set) else 0
+                        hub_match = 1 if (prev_a in _dest_hints_sp) else 0
+                        gap_days = 0
+                        if len(t_prev_d) == 10 and len(t_cur_d) == 10:
+                            try:
+                                gap_days = (date.fromisoformat(t_cur_d) - date.fromisoformat(t_prev_d)).days
+                            except Exception:
+                                gap_days = 0
+                        if ret_match or gap_days > 0:
+                            _cand_splits.append((ret_match, hub_match, gap_days, idx_sp))
+                    if _cand_splits:
+                        _cand_splits.sort(reverse=True)
+                        best_sp = _cand_splits[0][3]
+                        return [list(norm_lgs[:best_sp]), list(norm_lgs[best_sp:])]
+            return [norm_lgs]
+        return []
+
+    if not base_origins_q or not base_dests_q:
+        agg_o: list[str] = []
+        agg_d: list[str] = []
+        for b_bvp in (bvp_meta.get("google_flights_batches") or []):
+            if not isinstance(b_bvp, dict):
+                continue
+            for code_o in _norm_ap_list(b_bvp.get("origins") or []):
+                if code_o not in agg_o:
+                    agg_o.append(code_o)
+            for code_d in _norm_ap_list(b_bvp.get("destinations") or []):
+                if code_d not in agg_d:
+                    agg_d.append(code_d)
+        if not base_origins_q and agg_o:
+            base_origins_q = agg_o
+        if not base_dests_q and agg_d:
+            base_dests_q = agg_d
+    if not base_origins_q or not base_dests_q:
+        inf_o: list[str] = []
+        inf_d: list[str] = []
+        for it_inf in all_its:
+            lgs_i = _extract_all_leg_segs(it_inf)
+            if not lgs_i:
+                continue
+            s0_i = lgs_i[0][0]
+            sl_i = lgs_i[0][-1]
+            oa = normalize_airport_alias(str(s0_i.get("dep_iata") or s0_i.get("origin") or s0_i.get("from") or "").strip().upper())
+            da = normalize_airport_alias(str(sl_i.get("arr_iata") or sl_i.get("dest") or sl_i.get("destination") or sl_i.get("to") or "").strip().upper())
+            if oa and oa not in inf_o:
+                inf_o.append(oa)
+            if da and da not in inf_d:
+                inf_d.append(da)
+        if not base_origins_q:
+            base_origins_q = inf_o
+        if not base_dests_q:
+            base_dests_q = inf_d
+
+    cabin = str(q_meta.get("cabin") or "ECONOMY").strip().upper() or "ECONOMY"
+    adults = max(1, int(q_meta.get("adults") or 1))
+    curr = str(q_meta.get("currency") or "CNY").strip().upper() or "CNY"
+    max_stops_q = q_meta.get("max_stops")
+    try:
+        max_stops_limit = int(max_stops_q) if (max_stops_q is not None and not isinstance(max_stops_q, bool)) else None
+    except Exception:
+        max_stops_limit = None
+    allowed_airlines_q = {
+        str(a).strip().upper()
+        for a in (q_meta.get("airlines") or [])
+        if str(a).strip()
+    }
+
+    rt_date_pairs = (
+        [(d_s, r_s) for d_s in dep_dates_sorted for r_s in ret_dates_sorted if r_s >= d_s]
+        if ret_start
+        else []
+    )
+    rt_date_pair_set = set(rt_date_pairs)
+    win_days = max(1, len(dep_dates_sorted))
+    views_per_hub = len(rt_date_pairs) if ret_start else win_days
+
+    if "is_reverse_region" in q_meta and isinstance(q_meta.get("is_reverse_region"), bool):
+        is_rev = bool(q_meta["is_reverse_region"])
+    else:
+        is_rev = _is_reverse_regional_pool(base_origins_q, base_dests_q)
+
+    raw_pool = list(base_origins_q if is_rev else base_dests_q)
+    anchor_pool = list(base_dests_q if is_rev else base_origins_q)
+    allowed_anchor_pool = set(anchor_pool) | (dest_gw_added if is_rev else orig_gw_added)
+    diagnostics: list[str] = []
+    if not anchor_pool:
+        diagnostics.append("ANCHOR_POOL_UNDETERMINED")
+    if ret_start and not rt_date_pairs:
+        diagnostics.append("NO_VALID_DATE_PAIRS")
+    anchor_targets = _distinct_anchor_trip_targets(anchor_pool)
+    ap_to_anchor_target: dict[str, tuple[str, str, list[str]]] = {}
+    for a_lbl, a_code, a_mems in anchor_targets:
+        ordered_m = [ap for ap in anchor_pool if ap in a_mems] or sorted(a_mems)
+        for m_ap in a_mems:
+            ap_to_anchor_target[m_ap] = (a_lbl, a_code, ordered_m)
+    anchor_city_label = (anchor_targets[0][0] if anchor_targets else (_radar_origin_label(anchor_pool) or (anchor_pool[0] if anchor_pool else "")))
+    anchor_trip_code = (anchor_targets[0][1] if anchor_targets else (_trip_com_metro_code(anchor_pool) or (anchor_pool[0] if anchor_pool else "")))
+    allowed_date_set = set(dep_dates_sorted)
+    allowed_ret_date_set = set(ret_dates_sorted)
+
+    dep_after_s = str(q_meta.get("depart_after_local") or "").strip()
+    dep_after_tz = str(q_meta.get("depart_after_tz") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    dep_cut_utc = None
+    if dep_after_s:
+        try:
+            dep_cut_utc = parse_dt_to_utc(dep_after_s, dep_after_tz)
+        except Exception:
+            dep_cut_utc = None
+
+    arr_before_s = str(q_meta.get("arrive_before_local") or "").strip()
+    arr_before_tz = str(q_meta.get("arrive_before_tz") or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    arr_cut_utc = None
+    if arr_before_s:
+        try:
+            arr_cut_utc = parse_dt_to_utc(arr_before_s, arr_before_tz)
+        except Exception:
+            arr_cut_utc = None
+
+    _NON_RANKING_TIERS = frozenset({"INDICATIVE", "NOT_VERIFIED", "CACHE_ESTIMATE", "STATIC_START_FROM"})
+
+    def _fx_rate_dec(ccy_code: str) -> Decimal | None:
+        c_u = str(ccy_code or "").strip().upper()
+        if c_u in ("CNY", "RMB"):
+            return Decimal("1")
+        if isinstance(fx_rates_map, dict) and c_u in fx_rates_map:
+            rv = fx_rates_map[c_u]
+            if isinstance(rv, dict):
+                rv = rv.get("rate_to_cny") or rv.get("rate")
+            try:
+                rd = Decimal(str(rv))
+                if rd > 0:
+                    return rd
+            except Exception:
+                pass
+        approx_v = _SHORTLIST_APPROX_TO_CNY.get(c_u)
+        if approx_v is not None:
+            return Decimal(str(approx_v))
+        return None
+
+    def _est_cny_item(it_x: dict[str, Any]) -> tuple[Decimal | None, str]:
+        tks = it_x.get("tickets")
+        if isinstance(tks, list) and tks:
+            tot = Decimal("0")
+            for tk in tks:
+                if not isinstance(tk, dict):
+                    continue
+                vt = str(tk.get("verification_tier") or "").strip().upper()
+                if vt in _NON_RANKING_TIERS:
+                    return None, "INDICATIVE"
+                pv = tk.get("price_orig") if tk.get("price_orig") is not None else tk.get("price")
+                ccy = str(tk.get("currency") or "").strip().upper()
+                if not ccy:
+                    return None, "MISSING_CURRENCY"
+                try:
+                    p_dec = Decimal(str(pv).replace(",", "").strip())
+                except (InvalidOperation, ValueError, TypeError):
+                    return None, "INVALID_PRICE"
+                if not p_dec.is_finite() or p_dec <= 0:
+                    return None, "INVALID_PRICE"
+                mf_raw = tk.get("mandatory_fee_orig")
+                mf_dec = Decimal("0")
+                if mf_raw is not None and str(mf_raw).strip() != "":
+                    try:
+                        mf_dec = Decimal(str(mf_raw).replace(",", "").strip())
+                        if not mf_dec.is_finite() or mf_dec < 0:
+                            return None, "INVALID_FEE"
+                    except (InvalidOperation, ValueError, TypeError):
+                        return None, "INVALID_FEE"
+                rate = _fx_rate_dec(ccy)
+                if rate is None:
+                    return None, f"UNKNOWN_CURRENCY:{ccy}"
+                tot += (p_dec + mf_dec) * rate
+            return (tot, "") if tot > 0 else (None, "INVALID_PRICE")
+        vt0 = str(it_x.get("verification_tier") or "").strip().upper()
+        if vt0 in _NON_RANKING_TIERS:
+            return None, "INDICATIVE"
+        pv0 = it_x.get("price_orig") if it_x.get("price_orig") is not None else it_x.get("price")
+        if pv0 is not None:
+            ccy0 = str(it_x.get("currency") or "").strip().upper()
+            if not ccy0:
+                return None, "MISSING_CURRENCY"
+            try:
+                p_dec0 = Decimal(str(pv0).replace(",", "").strip())
+            except (InvalidOperation, ValueError, TypeError):
+                return None, "INVALID_PRICE"
+            if not p_dec0.is_finite() or p_dec0 <= 0:
+                return None, "INVALID_PRICE"
+            mf0_raw = it_x.get("mandatory_fee_orig")
+            mf0_dec = Decimal("0")
+            if mf0_raw is not None and str(mf0_raw).strip() != "":
+                try:
+                    mf0_dec = Decimal(str(mf0_raw).replace(",", "").strip())
+                    if not mf0_dec.is_finite() or mf0_dec < 0:
+                        return None, "INVALID_FEE"
+                except (InvalidOperation, ValueError, TypeError):
+                    return None, "INVALID_FEE"
+            rate0 = _fx_rate_dec(ccy0)
+            if rate0 is None:
+                return None, f"UNKNOWN_CURRENCY:{ccy0}"
+            return (p_dec0 + mf0_dec) * rate0, ""
+        return None, "INVALID_PRICE"
+
+    def _same_metro_or_iata(ap1: str, ap2: str) -> bool:
+        a1, a2 = str(ap1 or "").strip().upper(), str(ap2 or "").strip().upper()
+        if not a1 or not a2:
+            return False
+        if a1 == a2:
+            return True
+        for _mn, mems in _METRO_CITY_GROUPS:
+            if a1 in mems and a2 in mems:
+                return True
+        return False
+
+    def _add_gw_lead(gw_code: str, hub_code: str, route_txt: str, b_dt_g: str, b_rt_g: str | None, est_v: float, u_g: str) -> None:
+        gk = (gw_code, hub_code, route_txt, b_dt_g, b_rt_g or "")
+        est_r = round(float(est_v), 2)
+        if gk in seen_gw_lead_keys:
+            for existing_g in gateway_trip_com_leads:
+                if (
+                    existing_g.get("gateway") == gw_code
+                    and existing_g.get("hub") == hub_code
+                    and existing_g.get("route") == route_txt
+                    and existing_g.get("best_date") == b_dt_g
+                    and (existing_g.get("best_return_date") or "") == (b_rt_g or "")
+                ):
+                    if est_r < float(existing_g.get("est_cny") or 1e12):
+                        existing_g["est_cny"] = est_r
+                        existing_g["trip_com_url"] = u_g
+                    break
+            return
+        seen_gw_lead_keys.add(gk)
+        rec_g: dict[str, Any] = {
+            "gateway": gw_code,
+            "hub": hub_code,
+            "route": route_txt,
+            "best_date": b_dt_g,
+            "est_cny": est_r,
+            "trip_com_url": u_g,
+        }
+        if b_rt_g:
+            rec_g["best_return_date"] = b_rt_g
+        gateway_trip_com_leads.append(rec_g)
+
+    def _add_ow_lead(hub_code: str, route_txt: str, dep_d_l: str, est_v: float, reason_l: str, u_l: str) -> None:
+        ok = (hub_code, route_txt, dep_d_l)
+        if ok in seen_ow_lead_keys:
+            return
+        seen_ow_lead_keys.add(ok)
+        oneway_only_leads.append({
+            "hub": hub_code,
+            "route": route_txt,
+            "dep_date": dep_d_l,
+            "est_cny": round(float(est_v), 2),
+            "reason": reason_l,
+            "trip_com_url": u_l,
+        })
+
+    for p_src in payload_sources:
+        for gw_sum in (p_src.get("nearby_gateway_summary") or []):
+            if not isinstance(gw_sum, dict):
+                continue
+            lh_b = gw_sum.get("long_haul_best") if isinstance(gw_sum.get("long_haul_best"), dict) else None
+            if not lh_b:
+                continue
+            gw_ap = normalize_airport_alias(str(gw_sum.get("gateway") or "").strip().upper())
+            lh_o = normalize_airport_alias(str(lh_b.get("origin") or "").strip().upper())
+            lh_d = normalize_airport_alias(str(lh_b.get("dest") or lh_b.get("destination") or "").strip().upper())
+            lh_dt = str(lh_b.get("dep_local") or "")[:10] or dep_start
+            lh_cny = lh_b.get("approx_cny")
+            if not gw_ap or not lh_o or not lh_d or lh_cny is None:
+                continue
+            try:
+                lh_est = float(lh_cny)
+            except Exception:
+                continue
+            if lh_est <= 0:
+                continue
+            hub_gw = lh_o if lh_d == gw_ap else lh_d
+            u_gw = build_trip_com_search_url(lh_o, lh_d, lh_dt, return_date=None, cabin=cabin, adults=adults, currency=curr)
+            _add_gw_lead(gw_ap, hub_gw, f"{lh_o}->{lh_d}", lh_dt, None, lh_est, u_gw)
+
+    pair_best_price: dict[tuple[str, str], Decimal] = {}
+    pair_best_date: dict[tuple[str, str], str] = {}
+    pair_best_ret_date: dict[tuple[str, str], str] = {}
+    pair_best_trunk: dict[tuple[str, str], str] = {}
+    pair_best_sources: dict[tuple[str, str], set[str]] = {}
+    hub_best_price: dict[str, Decimal] = {}
+    hub_best_date: dict[str, str] = {}
+    hub_best_ret_date: dict[str, str] = {}
+    hub_best_trunk: dict[str, str] = {}
+    hub_best_sources: dict[str, set[str]] = {}
+    indicative_only_leads: list[str] = []
+    unpriced_unknown_currency_hubs: list[str] = []
+    unpriced_missing_currency_hubs: list[str] = []
+    anchor_set = set(anchor_pool)
+
+    for it_x in all_its:
+        all_leg_segs = _extract_all_leg_segs(it_x)
+        if not all_leg_segs:
+            continue
+        out_segs = all_leg_segs[0]
+        final_segs = all_leg_segs[-1]
+        if max_stops_limit is not None and any((len(l_s) - 1) > max_stops_limit for l_s in all_leg_segs):
+            continue
+        if allowed_airlines_q:
+            seg_carriers = {
+                re.sub(r"[^A-Z0-9]", "", str(sg.get("operating_flight_no") or sg.get("airline") or "").upper())[:2]
+                for lg_s in all_leg_segs
+                for sg in lg_s
+            } - {""}
+            if seg_carriers and not (seg_carriers & allowed_airlines_q):
+                continue
+        s0, s_out_last = out_segs[0], out_segs[-1]
+        s_final_last = final_segs[-1]
+        dep_ap = normalize_airport_alias(str(s0.get("dep_iata") or "").strip().upper())
+        arr_ap = normalize_airport_alias(str(s_out_last.get("arr_iata") or "").strip().upper())
+        final_arr_ap = normalize_airport_alias(str(s_final_last.get("arr_iata") or "").strip().upper())
+        dep_ts = str(s0.get("dep_local") or "").strip()
+        final_arr_ts = str(s_final_last.get("arr_local") or "").strip()
+        dep_dt = dep_ts[:10]
+        ret_dt = ""
+        if len(all_leg_segs) >= 2 and all_leg_segs[1]:
+            ret_dt = str(all_leg_segs[1][0].get("dep_local") or "").strip()[:10]
+        from_ow_bucket = str(it_x.get("_from_oneway_bucket") or "")
+        is_inbound_ow_bucket = from_ow_bucket in ("inbound_oneways", "return_oneways")
+        if is_inbound_ow_bucket:
+            if allowed_ret_date_set and len(dep_dt) == 10 and dep_dt not in allowed_ret_date_set:
+                continue
+        else:
+            if allowed_date_set and len(dep_dt) == 10 and dep_dt not in allowed_date_set:
+                continue
+        if ret_start and len(all_leg_segs) >= 2:
+            if not rt_date_pair_set:
+                continue
+            if len(dep_dt) == 10 and len(ret_dt) == 10 and (dep_dt, ret_dt) not in rt_date_pair_set:
+                continue
+            if allowed_ret_date_set and len(ret_dt) == 10 and ret_dt not in allowed_ret_date_set:
+                continue
+        if dep_cut_utc is not None and dep_ts and not is_inbound_ow_bucket:
+            try:
+                d_tz = str(s0.get("dep_tz") or "").strip() or (airport_tz(dep_ap) if dep_ap else None) or dep_after_tz
+                if parse_dt_to_utc(dep_ts, d_tz) < dep_cut_utc:
+                    continue
+            except Exception:
+                pass
+        if arr_cut_utc is not None and final_arr_ts and (not from_ow_bucket or is_inbound_ow_bucket or not ret_start):
+            try:
+                a_tz = str(s_final_last.get("arr_tz") or "").strip() or (airport_tz(final_arr_ap) if final_arr_ap else None) or arr_before_tz
+                if parse_dt_to_utc(final_arr_ts, a_tz) >= arr_cut_utc:
+                    continue
+            except Exception:
+                pass
+
+        if is_inbound_ow_bucket:
+            fixed_end = dep_ap if is_rev else arr_ap
+            hub_c = arr_ap if is_rev else dep_ap
+        else:
+            fixed_end = arr_ap if is_rev else dep_ap
+            hub_c = dep_ap if is_rev else arr_ap
+        if allowed_anchor_pool and fixed_end and fixed_end not in allowed_anchor_pool:
+            continue
+        if not hub_c or hub_c in anchor_set:
+            continue
+        est, skip_r = _est_cny_item(it_x)
+        if est is None:
+            if skip_r == "INDICATIVE" and hub_c not in indicative_only_leads:
+                indicative_only_leads.append(hub_c)
+            elif skip_r == "MISSING_CURRENCY" and hub_c not in unpriced_missing_currency_hubs:
+                unpriced_missing_currency_hubs.append(hub_c)
+            elif skip_r.startswith("UNKNOWN_CURRENCY:") and f"{hub_c}({skip_r.split(':', 1)[1]})" not in unpriced_unknown_currency_hubs:
+                unpriced_unknown_currency_hubs.append(f"{hub_c}({skip_r.split(':', 1)[1]})")
+            continue
+
+        if ret_start and len(all_leg_segs) < 2:
+            u_ow = build_trip_com_search_url(dep_ap, arr_ap, dep_dt or dep_start, return_date=None, cabin=cabin, adults=adults, currency=curr)
+            reason_ow = (
+                "UNPAIRED_OUTBOUND_LEAD"
+                if it_x.get("_from_outbound_lead")
+                else ("OPEN_JAW_ONEWAY_LEAD" if from_ow_bucket else "ONE_WAY_QUOTE_ON_ROUND_TRIP_QUERY")
+            )
+            if anchor_set and fixed_end and fixed_end not in anchor_set:
+                _add_gw_lead(fixed_end, hub_c, f"{dep_ap}->{arr_ap}", dep_dt or dep_start, None, float(est), u_ow)
+            else:
+                _add_ow_lead(hub_c, f"{dep_ap}->{arr_ap}", dep_dt or dep_start, float(est), reason_ow, u_ow)
+            continue
+
+        if ret_start and len(all_leg_segs) >= 2:
+            ret_segs_chk = all_leg_segs[1]
+            r_dep_ap = normalize_airport_alias(str(ret_segs_chk[0].get("dep_iata") or "").strip().upper())
+            r_arr_ap = normalize_airport_alias(str(ret_segs_chk[-1].get("arr_iata") or "").strip().upper())
+            ret_fixed_end = r_dep_ap if is_rev else r_arr_ap
+            ret_hub_c = r_arr_ap if is_rev else r_dep_ap
+            if allowed_anchor_pool and ret_fixed_end and ret_fixed_end not in allowed_anchor_pool:
+                continue
+            out_is_gw = bool(anchor_set and fixed_end and fixed_end not in anchor_set)
+            ret_is_gw = bool(anchor_set and ret_fixed_end and ret_fixed_end not in anchor_set)
+            if out_is_gw or ret_is_gw:
+                gw_code_rt = fixed_end if out_is_gw else ret_fixed_end
+                route_rt_g = f"{dep_ap}->{arr_ap} // {r_dep_ap}->{r_arr_ap}"
+                if out_is_gw and ret_is_gw and _same_metro_or_iata(fixed_end, ret_fixed_end) and _same_metro_or_iata(hub_c, ret_hub_c):
+                    u_gw_leg = build_trip_com_search_url(
+                        dep_ap,
+                        arr_ap,
+                        dep_dt or dep_start,
+                        return_date=ret_dt or ret_start,
+                        cabin=cabin,
+                        adults=adults,
+                        currency=curr,
+                    )
+                elif out_is_gw:
+                    u_gw_leg = build_trip_com_search_url(
+                        dep_ap,
+                        arr_ap,
+                        dep_dt or dep_start,
+                        return_date=None,
+                        cabin=cabin,
+                        adults=adults,
+                        currency=curr,
+                    )
+                else:
+                    u_gw_leg = build_trip_com_search_url(
+                        r_dep_ap,
+                        r_arr_ap,
+                        ret_dt or ret_start,
+                        return_date=None,
+                        cabin=cabin,
+                        adults=adults,
+                        currency=curr,
+                    )
+                _add_gw_lead(gw_code_rt, hub_c, route_rt_g, dep_dt or dep_start, ret_dt or ret_start, float(est), u_gw_leg)
+                continue
+            if hub_c and ret_hub_c and not _same_metro_or_iata(hub_c, ret_hub_c):
+                u_oj_out = build_trip_com_search_url(dep_ap, arr_ap, dep_dt or dep_start, return_date=None, cabin=cabin, adults=adults, currency=curr)
+                _add_ow_lead(
+                    f"{hub_c}/{ret_hub_c}",
+                    f"{dep_ap}->{arr_ap} // {r_dep_ap}->{r_arr_ap}",
+                    f"{dep_dt}..{ret_dt}" if (dep_dt and ret_dt) else (dep_dt or dep_start),
+                    float(est),
+                    "ASYMMETRIC_OPEN_JAW_ROUND_TRIP",
+                    u_oj_out,
+                )
+                continue
+            if fixed_end and ret_fixed_end and not _same_metro_or_iata(fixed_end, ret_fixed_end):
+                u_oj_f = build_trip_com_search_url(dep_ap, arr_ap, dep_dt or dep_start, return_date=None, cabin=cabin, adults=adults, currency=curr)
+                _add_ow_lead(
+                    hub_c,
+                    f"{dep_ap}->{arr_ap} // {r_dep_ap}->{r_arr_ap}",
+                    f"{dep_dt}..{ret_dt}" if (dep_dt and ret_dt) else (dep_dt or dep_start),
+                    float(est),
+                    "ASYMMETRIC_FIXED_ANCHOR_ROUND_TRIP",
+                    u_oj_f,
+                )
+                continue
+
+        if anchor_set and fixed_end and fixed_end not in anchor_set:
+            gw_u = (
+                build_trip_com_search_url(hub_c, fixed_end, dep_dt or dep_start, return_date=ret_dt or ret_start, cabin=cabin, adults=adults, currency=curr)
+                if is_rev
+                else build_trip_com_search_url(fixed_end, hub_c, dep_dt or dep_start, return_date=ret_dt or ret_start, cabin=cabin, adults=adults, currency=curr)
+            )
+            rt_lbl_g = f"{hub_c}<->{fixed_end}" if (is_rev and ret_start) else (f"{hub_c}->{fixed_end}" if is_rev else (f"{fixed_end}<->{hub_c}" if ret_start else f"{fixed_end}->{hub_c}"))
+            _add_gw_lead(fixed_end, hub_c, rt_lbl_g, dep_dt or dep_start, (ret_dt or ret_start) if ret_start else None, float(est), gw_u)
+            continue
+
+        _, item_anchor_code, _ = ap_to_anchor_target.get(fixed_end, (anchor_city_label, anchor_trip_code or fixed_end, list(anchor_pool)))
+        pair_key = (item_anchor_code, hub_c)
+        slr = str(((it_x.get("tickets") or [{}])[0]).get("seller") if isinstance(it_x.get("tickets"), list) and it_x.get("tickets") else (it_x.get("seller") or it_x.get("provider") or "")).strip()
+        if slr:
+            hub_best_sources.setdefault(hub_c, set()).add(slr)
+            pair_best_sources.setdefault(pair_key, set()).add(slr)
+        if pair_key not in pair_best_price or est < pair_best_price[pair_key]:
+            pair_best_price[pair_key] = est
+            if len(dep_dt) == 10:
+                pair_best_date[pair_key] = dep_dt
+            if len(ret_dt) == 10:
+                pair_best_ret_date[pair_key] = ret_dt
+            tk_sig_p = _extract_longest_trunk_sig(out_segs, reverse=is_rev)
+            if tk_sig_p:
+                pair_best_trunk[pair_key] = tk_sig_p
+        if hub_c not in hub_best_price or est < hub_best_price[hub_c]:
+            hub_best_price[hub_c] = est
+            if len(dep_dt) == 10:
+                hub_best_date[hub_c] = dep_dt
+            if len(ret_dt) == 10:
+                hub_best_ret_date[hub_c] = ret_dt
+            tk_sig = _extract_longest_trunk_sig(out_segs, reverse=is_rev)
+            if tk_sig:
+                hub_best_trunk[hub_c] = tk_sig
+
+    ranked_pool = [h for h, _ in sorted(hub_best_price.items(), key=lambda kv: (kv[1], kv[0]))]
+    for h_raw in raw_pool:
+        if h_raw and h_raw not in ranked_pool and h_raw not in anchor_set:
+            ranked_pool.append(h_raw)
+
+    q_explicit_hubs = _norm_ap_list(q_meta.get("explicit_origins" if is_rev else "explicit_destinations") or [])
+    explicit_list: list[str] = []
+    for h_inc in list(q_explicit_hubs) + list(explicit_include_hubs or []):
+        h_u = normalize_airport_alias(str(h_inc).strip().upper()) or str(h_inc).strip().upper()
+        if re.fullmatch(r"[A-Z]{3}", h_u) and h_u not in anchor_set and h_u not in explicit_list:
+            explicit_list.append(h_u)
+            if h_u not in ranked_pool:
+                ranked_pool.append(h_u)
+    explicit_set = set(explicit_list)
+
+    eligible_pool, excluded_lcc = filter_trip_com_eligible_hubs(
+        ranked_pool, raw_pool or ranked_pool, explicit_hubs=explicit_set
+    )
+    if ret_start and not rt_date_pairs:
+        eff_cap = 0
+        selected, priority_reason = [], {}
+        unselected_priced = [h for h in eligible_pool if h in hub_best_price]
+        unselected_explicit = [h for h in eligible_pool if h in explicit_set]
+    else:
+        eff_cap = compute_trip_com_hub_cap(len(eligible_pool), max(1, views_per_hub), max_hubs=eff_max_hubs, max_views=eff_max_views)
+        selected, priority_reason, unselected_priced, unselected_explicit = _select_post_gf_trip_hubs(
+            eligible_pool,
+            raw_pool or ranked_pool,
+            hub_best_trunk,
+            eff_cap,
+            priced_hubs=set(hub_best_price.keys()),
+            explicit_hubs=explicit_set,
+            max_noncore_per_trunk=3,
+        )
+        if eff_cap == 0 and eligible_pool and views_per_hub > eff_max_views:
+            diagnostics.append(
+                f"BUDGET_OVERFLOW_VIEWS_PER_HUB({views_per_hub}>{eff_max_views}):reduce_window_or_use_branch_and_bound_dates"
+            )
+
+    w_sz = max(1, min(4, int(wave_size or 4)))
+    expand_ow_dates = (not ret_start) and (2 <= len(dep_dates_sorted) <= 16)
+    expand_rt_pairs = bool(ret_start and 2 <= len(rt_date_pairs) <= 16)
+    schedule: list[dict[str, Any]] = []
+    generated_url_count = 0
+    anchor_code_to_meta = {
+        a_code: (a_lbl, [ap for ap in anchor_pool if ap in a_mems] or sorted(a_mems))
+        for a_lbl, a_code, a_mems in anchor_targets
+    }
+
+    scheduled_pairs: list[tuple[str, str]] = []
+    max_pair_slots = (eff_max_views // max(1, views_per_hub)) if (views_per_hub > 0 and eff_cap > 0) else 0
+    if len(anchor_targets) > 1 and max_pair_slots > 0:
+        selected_set_s = set(selected)
+        priced_pairs_by_hub: dict[str, list[tuple[str, str]]] = {}
+        for pk in sorted([pk for pk in pair_best_price.keys() if pk[1] in selected_set_s], key=lambda pk: (pair_best_price[pk], pk[0])):
+            priced_pairs_by_hub.setdefault(pk[1], []).append(pk)
+        for h in selected:
+            if len(scheduled_pairs) >= max_pair_slots:
+                break
+            best_pks = priced_pairs_by_hub.get(h) or []
+            if best_pks:
+                scheduled_pairs.append(best_pks[0])
+            else:
+                scheduled_pairs.append((anchor_trip_code, h))
+        scheduled_pair_set = set(scheduled_pairs)
+        secondary_pks = sorted(
+            [pk for pk in pair_best_price.keys() if pk[1] in selected_set_s and pk not in scheduled_pair_set],
+            key=lambda pk: (pair_best_price[pk], pk[1], pk[0]),
+        )
+        for pk in secondary_pks:
+            if len(scheduled_pairs) >= max_pair_slots:
+                break
+            scheduled_pairs.append(pk)
+            scheduled_pair_set.add(pk)
+        actual_sched_hubs = {pk[1] for pk in scheduled_pairs}
+        for h_ex in selected:
+            if h_ex not in actual_sched_hubs:
+                if h_ex in explicit_set and h_ex not in unselected_explicit:
+                    unselected_explicit.append(h_ex)
+                if h_ex in hub_best_price and h_ex not in unselected_priced:
+                    unselected_priced.append(h_ex)
+        for pk in secondary_pks:
+            if pk not in scheduled_pair_set:
+                lbl_ov = f"{pk[0]}->{pk[1]}" if not is_rev else f"{pk[1]}->{pk[0]}"
+                if lbl_ov not in unselected_priced:
+                    unselected_priced.append(lbl_ov)
+    else:
+        scheduled_pairs = [(anchor_trip_code, h) for h in selected]
+    actual_distinct_hubs_count = len({pk[1] for pk in scheduled_pairs})
+
+    for idx_s, (row_anc_code, h) in enumerate(scheduled_pairs):
+        row_anc_lbl, row_anc_iatas = anchor_code_to_meta.get(row_anc_code, (anchor_city_label or row_anc_code, list(anchor_pool)))
+        pk = (row_anc_code, h)
+        b_dt = pair_best_date.get(pk) or hub_best_date.get(h) or (dep_dates_sorted[0] if dep_dates_sorted else dep_start)
+        b_rt = (pair_best_ret_date.get(pk) or hub_best_ret_date.get(h) or (ret_dates_sorted[0] if ret_dates_sorted else ret_start)) if ret_start else None
+        if b_rt and b_dt and b_rt < b_dt and rt_date_pairs:
+            b_dt, b_rt = rt_date_pairs[0]
+        if is_rev:
+            route_s = f"{h}<->{row_anc_lbl}" if b_rt else f"{h}->{row_anc_lbl}"
+            t_url = build_trip_com_search_url(h, row_anc_code, b_dt, return_date=b_rt, cabin=cabin, adults=adults, currency=curr) if row_anc_code else ""
+            if expand_ow_dates and row_anc_code:
+                by_d = {d_s: build_trip_com_search_url(h, row_anc_code, d_s, return_date=None, cabin=cabin, adults=adults, currency=curr) for d_s in dep_dates_sorted}
+            elif expand_rt_pairs and row_anc_code:
+                by_d = {f"{d_s}..{r_s}": build_trip_com_search_url(h, row_anc_code, d_s, return_date=r_s, cabin=cabin, adults=adults, currency=curr) for d_s, r_s in rt_date_pairs}
+            else:
+                by_d = {}
+        else:
+            route_s = f"{row_anc_lbl}<->{h}" if b_rt else f"{row_anc_lbl}->{h}"
+            t_url = build_trip_com_search_url(row_anc_code, h, b_dt, return_date=b_rt, cabin=cabin, adults=adults, currency=curr) if row_anc_code else ""
+            if expand_ow_dates and row_anc_code:
+                by_d = {d_s: build_trip_com_search_url(row_anc_code, h, d_s, return_date=None, cabin=cabin, adults=adults, currency=curr) for d_s in dep_dates_sorted}
+            elif expand_rt_pairs and row_anc_code:
+                by_d = {f"{d_s}..{r_s}": build_trip_com_search_url(row_anc_code, h, d_s, return_date=r_s, cabin=cabin, adults=adults, currency=curr) for d_s, r_s in rt_date_pairs}
+            else:
+                by_d = {}
+        generated_url_count += len(by_d) if by_d else (1 if t_url else 0)
+        best_p_row = pair_best_price.get(pk) if pk in pair_best_price else (hub_best_price.get(h) if len(anchor_targets) <= 1 else None)
+        srcs_row = pair_best_sources.get(pk) or (hub_best_sources.get(h) if len(anchor_targets) <= 1 else set()) or set()
+        rec_s: dict[str, Any] = {
+            "hub": h,
+            "direction_side": "origins" if is_rev else "destinations",
+            "anchor_trip_code": row_anc_code,
+            "anchor_iatas": list(row_anc_iatas),
+            "route": route_s,
+            "stage": "POST_GF_TARGETED",
+            "priority_tier": priority_reason.get(h, "TOP30_CORE"),
+            "wave": (idx_s // w_sz) + 1,
+            "best_est_cny": round(float(best_p_row), 2) if best_p_row is not None else None,
+            "best_date": b_dt,
+            **({"best_return_date": b_rt} if b_rt else {}),
+            "seen_sources": sorted(srcs_row),
+            "trip_com_url": t_url,
+            "action": "READ_PRICE_AND_BAGGAGE_ONLY_NO_CHECKOUT",
+        }
+        if by_d:
+            rec_s["trip_com_urls_by_date"] = by_d
+        schedule.append(rec_s)
+
+    return {
+        "execution_stage": "POST_GF_TARGETED",
+        "direction_side": "origins" if is_rev else "destinations",
+        "anchor_pool": anchor_pool,
+        "window_days": win_days,
+        "views_per_hub": views_per_hub,
+        "departure_dates": dep_dates_sorted,
+        **({"return_dates": ret_dates_sorted, "date_pairs_count": len(rt_date_pairs)} if ret_start else {}),
+        "max_hubs": eff_max_hubs,
+        "max_views": eff_max_views,
+        "effective_hub_cap": eff_cap,
+        "selected_hubs_count": actual_distinct_hubs_count,
+        "scheduled_rows_count": len(schedule),
+        "total_planned_views": len(schedule) * views_per_hub,
+        "generated_url_count": generated_url_count,
+        "branch_and_bound_required": bool(views_per_hub > 16),
+        "waves_count": (len(schedule) + w_sz - 1) // w_sz if schedule else 0,
+        "excluded_secondary_lcc_hubs": excluded_lcc,
+        "unselected_priced_candidates": unselected_priced,
+        "unselected_explicit_hubs": unselected_explicit,
+        "indicative_only_leads": indicative_only_leads,
+        "unpriced_unknown_currency_hubs": unpriced_unknown_currency_hubs,
+        "unpriced_missing_currency_hubs": unpriced_missing_currency_hubs,
+        **({"oneway_only_leads": oneway_only_leads} if oneway_only_leads else {}),
+        **({"gateway_trip_com_leads": gateway_trip_com_leads} if gateway_trip_com_leads else {}),
+        **({"diagnostics": diagnostics} if diagnostics else {}),
+        "trip_com_schedule": schedule,
     }
 
 
@@ -4434,6 +6752,8 @@ def search_flights_concurrent(
                 }
 
     all_itineraries: list[dict[str, Any]] = []
+    all_outbound_leads: list[dict[str, Any]] = []
+    captcha_blocked_sources: set[str] = set()
     coverage: list[dict[str, Any]] = []
     provider_statuses: list[dict[str, Any]] = []
     raw_drift_signals: list[dict[str, Any]] = []
@@ -4443,8 +6763,26 @@ def search_flights_concurrent(
     for pname in prov_list:
         res = results_by_prov.get(pname) or {"provider": pname, "status": "FAILED", "itineraries": []}
         prov_label = str(res.get("provider") or pname)
-        its = res.get("itineraries") or []
+        its_raw = res.get("itineraries") or []
+        its, extra_leads = _split_roundtrip_complete_and_leads(
+            its_raw,
+            is_roundtrip=bool(return_date),
+            orig_pool=[orig] if orig else None,
+            dest_pool=[dest] if dest else None,
+            allowed_dep_dates=_date_window_set_rt(departure_date, None, int(departure_flex_days or 0)),
+            allowed_ret_dates=_date_window_set_rt(return_date, None, int(return_flex_days or 0)) if return_date else None,
+        )
         all_itineraries.extend(its)
+        for ld_item in list(res.get("outbound_leads") or []) + extra_leads:
+            if isinstance(ld_item, dict):
+                ld_cp = dict(ld_item)
+                ld_cp.setdefault("provider", prov_label)
+                all_outbound_leads.append(ld_cp)
+        res_st = str(res.get("status") or "FAILED").upper()
+        if return_date and extra_leads and not its and res_st == "PRICED":
+            res_st = "PARTIAL_OUTBOUND_ONLY"
+        if res_st == "BLOCKED_BY_CAPTCHA":
+            captcha_blocked_sources.add(prov_label.upper())
         if res.get("price_insights") and price_insights is None:
             price_insights = res["price_insights"]
         if isinstance(res.get("upstream_drift_signal"), dict):
@@ -4461,7 +6799,7 @@ def search_flights_concurrent(
             "date_cond": f"{departure_date}..{return_date}" if return_date else departure_date,
             "planned": 1,
             "attempted": 1,
-            "status": str(res.get("status") or "FAILED"),
+            "status": res_st,
             "queried_at_utc": now_iso,
             "evidence": str(res.get("manual_url") or ""),
             "error_detail": str(res.get("error") or ""),
@@ -4526,6 +6864,8 @@ def search_flights_concurrent(
         outbound_oneways=[],
         inbound_oneways=[],
         per_day_active=False,
+        explicit_hubs={dest},
+        captcha_blocked_sources=sorted(captcha_blocked_sources),
     )
     drift_alerts = _collect_drift_alerts(raw_drift_signals)
     res_conc: dict[str, Any] = {
@@ -4533,23 +6873,37 @@ def search_flights_concurrent(
         "query": {
             "origin": orig,
             "destination": dest,
-            "departure_date": departure_date,
-            "return_date": return_date,
+            "origins": [orig],
+            "destinations": [dest],
+            "explicit_origins": [orig],
+            "explicit_destinations": [dest],
+            "departure_date": dep_win_c["start"],
+            "departure_date_end": dep_win_c["end"] if dep_win_c["span_days"] > 1 else None,
+            "departure_window": dep_win_c["window_label"],
+            "departure_flex_days": int(departure_flex_days or 0),
+            "return_date": ret_win_c["start"] if ret_win_c else None,
+            "return_date_end": ret_win_c["end"] if (ret_win_c and ret_win_c["span_days"] > 1) else None,
+            "return_window": ret_win_c["window_label"] if ret_win_c else None,
+            "return_flex_days": int(return_flex_days or 0) if return_date else 0,
+            "per_day": False,
             "cabin": cabin.upper(),
             "adults": adults,
             "currency": curr,
+            "gf_currency": _normalize_gf_currency(gf_currency, curr) or "AUTO",
             "max_stops": max_stops,
             "airlines": airlines or [],
             "providers": prov_list,
         },
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
         "provider_statuses": provider_statuses,
+        "captcha_blocked_sources": sorted(captcha_blocked_sources),
         "price_insights": price_insights,
         "upstream_drift_alerts": drift_alerts,
         "currencies_seen": currencies_seen,
         "mixed_currencies": mixed_ccy,
         "itineraries_count": len(all_itineraries),
         "itineraries": all_itineraries,
+        **({"outbound_leads": all_outbound_leads} if all_outbound_leads else {}),
         "raw_search_records_count": len(raw_conc_records),
         "raw_search_records": raw_conc_records,
         "coverage": coverage,
@@ -4586,6 +6940,7 @@ def search_price_calendar(
     max_stops: int | None = None,
     airlines: list[str] | None = None,
     timeout: float = 18.0,
+    abort_events: dict[str, threading.Event] | None = None,
 ) -> dict[str, Any]:
     """Scan a multi-day date window concurrently across Google CalendarGraph, Ryanair, and Wizz Air."""
     t0 = time.perf_counter()
@@ -4597,13 +6952,18 @@ def search_price_calendar(
         req_provs = ["google", "ryanair", "wizzair"]
 
     allowed_airlines = {a.strip().upper() for a in (airlines or []) if str(a).strip()}
+    ev_map = abort_events or {}
 
     def _cal_one(p: str) -> dict[str, Any]:
+        ab_ev = ev_map.get(p)
+        if ab_ev is not None and ab_ev.is_set():
+            p_lbl_ab = {"google": "Google_Flights", "ryanair": "Ryanair", "wizzair": "WizzAir"}.get(p, p)
+            return {"provider": p_lbl_ab, "status": "BLOCKED_BY_CAPTCHA", "method": "SHARED_CIRCUIT_BREAKER", "calendar": [], "error": "Aborted by shared provider circuit-breaker"}
         if p == "google":
             return search_google_calendar(
                 orig, dest, from_date, to_date,
                 return_trip_days=return_trip_days, cabin=cabin, adults=adults, currency=curr,
-                max_stops=max_stops, airlines=airlines, timeout=timeout,
+                max_stops=max_stops, airlines=airlines, timeout=timeout, abort_event=ab_ev,
             )
         if p == "ryanair":
             if allowed_airlines and not (allowed_airlines & {"FR", "RK", "RYANAIR"}):
@@ -4620,7 +6980,7 @@ def search_price_calendar(
             return search_ryanair_direct(
                 orig, dest, from_date,
                 to_date=to_date, return_from_date=ret_from, return_to_date=ret_to,
-                adults=adults, currency=curr, timeout=timeout, max_results=60,
+                adults=adults, currency=curr, timeout=timeout, max_results=60, abort_event=ab_ev,
             )
         if p == "wizzair":
             if allowed_airlines and not (allowed_airlines & {"W6", "W4", "W9", "5W", "WIZZAIR"}):
@@ -4644,6 +7004,7 @@ def search_price_calendar(
                 adults=adults,
                 timeout=timeout,
                 max_results=60,
+                abort_event=ab_ev,
             )
         return {"provider": p, "status": "FAILED", "calendar": []}
 
@@ -5216,20 +7577,29 @@ def search_multi_airport(
             adults=adults,
             currency=currency,
             gf_currency=gf_currency,
+            depart_after_local=depart_after_local,
+            depart_after_tz=depart_after_tz,
+            arrive_before_local=arrive_before_local,
+            arrive_before_tz=arrive_before_tz,
+            max_stops=max_stops,
+            airlines=airlines,
+            checked_bags=checked_bags,
             open_jaw=bool(open_jaw or smart_diy3),
             expand_origin_gateways_opt=expand_origin_gateways_opt,
             expand_dest_gateways_opt=expand_dest_gateways_opt,
         )
 
     t0 = time.perf_counter()
-    orig_list = expand_airport_spec(origins)
-    dest_list = expand_airport_spec(destinations)
+    orig_details = parse_airport_spec_details(origins)
+    dest_details = parse_airport_spec_details(destinations)
+    orig_list = list(orig_details["iatas"])
+    dest_list = list(dest_details["iatas"])
     if not orig_list or not dest_list:
         raise ValueError(f"Empty airport pool after expanding origins={origins!r}, destinations={destinations!r}")
     base_orig_list = list(orig_list)
     base_dest_list = list(dest_list)
-    is_reverse_region = len(base_orig_list) >= 8 and len(base_dest_list) < 8
-    is_forward_region = len(base_dest_list) >= 8 and len(base_orig_list) < 8
+    is_reverse_region = _is_reverse_regional_pool(base_orig_list, base_dest_list)
+    is_forward_region = (not is_reverse_region) and (len(base_dest_list) >= 8 and len(base_orig_list) < 8)
     origin_gateways_added: list[str] = []
     if expand_origin_gateways_opt:
         _exp_o, origin_gateways_added = expand_origin_gateways(orig_list)
@@ -5283,33 +7653,70 @@ def search_multi_airport(
         effective_caps[p] = cap
         sems[p] = threading.Semaphore(cap)
 
-    # Shared Google & Kiwi circuit-breakers across pairs: never keep hammering a rate-limited/challenged provider!
     google_tripped = threading.Event()
     google_trip_lock = threading.Lock()
-    google_trip_err = {"msg": ""}
+    google_trip_err = {"msg": "", "status": "BLOCKED_BY_CAPTCHA"}
     kiwi_tripped = threading.Event()
     kiwi_trip_lock = threading.Lock()
-    kiwi_trip_state: dict[str, Any] = {"consec_blocked": 0, "msg": ""}
+    kiwi_trip_state: dict[str, Any] = {"consec_blocked": 0, "msg": "", "status": "BLOCKED_BY_CAPTCHA"}
+    ryanair_tripped = threading.Event()
+    ryanair_trip_lock = threading.Lock()
+    ryanair_trip_err = {"msg": ""}
+    wizzair_tripped = threading.Event()
+    wizzair_trip_lock = threading.Lock()
+    wizzair_trip_err = {"msg": ""}
+    real_captcha_sources: set[str] = set()
+    real_captcha_lock = threading.Lock()
 
-    # Shared/stateless Kiwi MCP session probe across the entire multi-airport sweep (halves HTTP round-trips):
-    # - HTTP 200 + non-empty mcp-session-id -> "shared" (reuse session_id on every tools/call)
-    # - HTTP 200 + empty mcp-session-id     -> "stateless" (skip per-call initialize; fallback re-init only on 400/404)
-    # - non-200 or probe failure            -> "per_call" (each call initializes normally; 403/429 counts toward circuit breaker)
+    def _record_real_captcha(src_name: str) -> None:
+        with real_captcha_lock:
+            real_captcha_sources.add(str(src_name).strip().upper())
+
     shared_kiwi_sid = ""
     kiwi_session_mode = "per_call"
     if "kiwi" in prov_list:
         try:
-            st_k, sid_k = _init_kiwi_session(timeout=min(timeout, 12.0))
+            st_k, sid_k = _init_kiwi_session(timeout=min(timeout, 12.0), abort_event=kiwi_tripped)
             sid_k = str(sid_k or "").strip()
-            if st_k == 200:
+            if sid_k == "__CAPTCHA__":
+                kiwi_trip_state["consec_blocked"] = 1
+                kiwi_trip_state["status"] = "BLOCKED_BY_CAPTCHA"
+                kiwi_trip_state["msg"] = f"Kiwi MCP init real CAPTCHA challenge (HTTP {st_k})"
+                _record_real_captcha("KIWI")
+                kiwi_tripped.set()
+            elif st_k == 200:
                 if sid_k:
                     shared_kiwi_sid = sid_k
                     kiwi_session_mode = "shared"
                 else:
                     kiwi_session_mode = "stateless"
-            elif st_k in (403, 429):
+            elif st_k == 403:
                 kiwi_trip_state["consec_blocked"] = 1
+                kiwi_trip_state["status"] = "BLOCKED_BY_ACCESS_DENIED"
                 kiwi_trip_state["msg"] = f"Kiwi MCP init HTTP {st_k}"
+                kiwi_tripped.set()
+            elif st_k == 429:
+                kiwi_trip_state["consec_blocked"] = 1
+                kiwi_trip_state["status"] = "RATE_LIMITED"
+                kiwi_trip_state["msg"] = f"Kiwi MCP init HTTP {st_k}"
+                kiwi_session_mode = "stateless"
+            elif st_k in (502, 503):
+                kiwi_trip_state["consec_blocked"] = 1
+                kiwi_trip_state["status"] = "UPSTREAM_CHALLENGE"
+                kiwi_trip_state["msg"] = f"Kiwi MCP init HTTP {st_k}"
+                kiwi_tripped.set()
+            elif st_k == 504:
+                kiwi_trip_state["consec_blocked"] = 1
+                kiwi_trip_state["status"] = "TIMEOUT_RETRY_EXHAUSTED"
+                kiwi_trip_state["msg"] = "Kiwi MCP init HTTP 504 persisted after 1 backoff retry"
+                kiwi_tripped.set()
+        except ProviderChallengeError as pe_ki:
+            kiwi_trip_state["consec_blocked"] = 1
+            kiwi_trip_state["status"] = pe_ki.status
+            kiwi_trip_state["msg"] = str(pe_ki)
+            if pe_ki.status == "BLOCKED_BY_CAPTCHA":
+                _record_real_captcha("KIWI")
+            kiwi_tripped.set()
         except Exception:
             shared_kiwi_sid = ""
             kiwi_session_mode = "per_call"
@@ -5364,15 +7771,15 @@ def search_multi_airport(
             man_url = build_google_flights_url(
                 [{"origin": orig, "destination": dest, "date": dep_d}]
                 + ([{"origin": dest, "destination": orig, "date": ret_d}] if ret_d else []),
-                cabin=cabin, adults=adults, currency=curr,
+                cabin=cabin, adults=adults, currency=_normalize_gf_currency(gf_currency, curr),
             )
             return direction, orig, dest, prov, {
                 "provider": "Google_Flights",
-                "status": "BLOCKED_BY_CAPTCHA",
+                "status": google_trip_err["status"],
                 "method": "SHARED_CIRCUIT_BREAKER",
                 "itineraries": [],
                 "manual_url": man_url,
-                "error": google_trip_err["msg"] or "Circuit-broken after earlier pair challenge",
+                "error": google_trip_err["msg"] or "Circuit-broken after earlier pair challenge/rate-limit",
             }, allowed_orig_filter, allowed_dest_filter
         if prov == "kiwi" and kiwi_tripped.is_set():
             k_o = _norm_kiwi_loc(orig)
@@ -5382,11 +7789,23 @@ def search_multi_airport(
                 k_url += f"/{ret_d}"
             return direction, orig, dest, prov, {
                 "provider": "Kiwi",
-                "status": "BLOCKED_BY_CAPTCHA",
+                "status": kiwi_trip_state.get("status") or "BLOCKED_BY_CAPTCHA",
                 "method": "SHARED_CIRCUIT_BREAKER",
                 "itineraries": [],
                 "manual_url": k_url,
-                "error": kiwi_trip_state["msg"] or "Circuit-broken after consecutive Kiwi HTTP 403/429 responses",
+                "error": kiwi_trip_state["msg"] or "Circuit-broken after Kiwi challenge/rate-limit",
+            }, allowed_orig_filter, allowed_dest_filter
+        if prov == "ryanair" and ryanair_tripped.is_set():
+            return direction, orig, dest, prov, {
+                "provider": "Ryanair", "status": "BLOCKED_BY_CAPTCHA", "method": "SHARED_CIRCUIT_BREAKER",
+                "itineraries": [], "calendar": [],
+                "error": ryanair_trip_err["msg"] or "Circuit-broken after earlier Ryanair CAPTCHA",
+            }, allowed_orig_filter, allowed_dest_filter
+        if prov == "wizzair" and wizzair_tripped.is_set():
+            return direction, orig, dest, prov, {
+                "provider": "WizzAir", "status": "BLOCKED_BY_CAPTCHA", "method": "SHARED_CIRCUIT_BREAKER",
+                "itineraries": [], "calendar": [],
+                "error": wizzair_trip_err["msg"] or "Circuit-broken after earlier Wizz Air CAPTCHA",
             }, allowed_orig_filter, allowed_dest_filter
         with sems[prov]:
             if prov == "google":
@@ -5394,23 +7813,31 @@ def search_multi_airport(
                     man_url = build_google_flights_url(
                         [{"origin": orig, "destination": dest, "date": dep_d}]
                         + ([{"origin": dest, "destination": orig, "date": ret_d}] if ret_d else []),
-                        cabin=cabin, adults=adults, currency=curr,
+                        cabin=cabin, adults=adults, currency=_normalize_gf_currency(gf_currency, curr),
                     )
                     return direction, orig, dest, prov, {
                         "provider": "Google_Flights",
-                        "status": "BLOCKED_BY_CAPTCHA",
+                        "status": google_trip_err["status"],
                         "method": "SHARED_CIRCUIT_BREAKER",
                         "itineraries": [],
                         "manual_url": man_url,
-                        "error": google_trip_err["msg"] or "Circuit-broken after earlier pair challenge",
+                        "error": google_trip_err["msg"] or "Circuit-broken after earlier pair challenge/rate-limit",
                     }, allowed_orig_filter, allowed_dest_filter
                 res = search_google_flights(
                     orig, dest, dep_d, return_date=ret_d, cabin=cabin, adults=adults, currency=curr,
                     max_stops=max_stops, airlines=airlines, timeout=timeout, max_results=max_results_per_pair,
+                    abort_event=google_tripped,
                 )
-                if res.get("status") in ("BLOCKED_BY_CAPTCHA", "UPSTREAM_CHALLENGE"):
+                if res.get("method") == "SHARED_CIRCUIT_BREAKER":
+                    res["status"] = google_trip_err["status"]
+                    res["error"] = google_trip_err["msg"] or res.get("error") or "Aborted by shared breaker"
+                elif res.get("status") in ("BLOCKED_BY_CAPTCHA", "RATE_LIMITED"):
                     with google_trip_lock:
-                        google_trip_err["msg"] = str(res.get("error") or f"Google {res.get('status')}")
+                        if not google_tripped.is_set() or res.get("status") == "BLOCKED_BY_CAPTCHA":
+                            google_trip_err["status"] = str(res.get("status"))
+                            google_trip_err["msg"] = str(res.get("error") or f"Google {res.get('status')}")
+                        if res.get("status") == "BLOCKED_BY_CAPTCHA":
+                            _record_real_captcha("GOOGLE_FLIGHTS")
                         google_tripped.set()
                 return direction, orig, dest, prov, res, allowed_orig_filter, allowed_dest_filter
             if prov == "kiwi":
@@ -5422,11 +7849,11 @@ def search_multi_airport(
                         k_url += f"/{ret_d}"
                     return direction, orig, dest, prov, {
                         "provider": "Kiwi",
-                        "status": "BLOCKED_BY_CAPTCHA",
+                        "status": kiwi_trip_state.get("status") or "BLOCKED_BY_CAPTCHA",
                         "method": "SHARED_CIRCUIT_BREAKER",
                         "itineraries": [],
                         "manual_url": k_url,
-                        "error": kiwi_trip_state["msg"] or "Circuit-broken after consecutive Kiwi HTTP 403/429 responses",
+                        "error": kiwi_trip_state["msg"] or "Circuit-broken after Kiwi challenge/rate-limit",
                     }, allowed_orig_filter, allowed_dest_filter
                 _kiwi_acquire_slot()
                 if kiwi_tripped.is_set():
@@ -5437,13 +7864,15 @@ def search_multi_airport(
                         k_url += f"/{ret_d}"
                     return direction, orig, dest, prov, {
                         "provider": "Kiwi",
-                        "status": "BLOCKED_BY_CAPTCHA",
+                        "status": kiwi_trip_state.get("status") or "BLOCKED_BY_CAPTCHA",
                         "method": "SHARED_CIRCUIT_BREAKER",
                         "itineraries": [],
                         "manual_url": k_url,
-                        "error": kiwi_trip_state["msg"] or "Circuit-broken after consecutive Kiwi HTTP 403/429 responses",
+                        "error": kiwi_trip_state["msg"] or "Circuit-broken after Kiwi challenge/rate-limit",
                     }, allowed_orig_filter, allowed_dest_filter
                 t_kw = time.perf_counter()
+                _kw_allowed_dep = dep_win["allowed_dates"] if direction in ("MAIN", "ROUND_TRIP", "RADAR_ROUNDTRIP", "OUTBOUND", "RADAR_OUTBOUND") else None
+                _kw_allowed_ret = ret_win["allowed_dates"] if (ret_d and ret_win) else None
                 res = search_kiwi_direct(
                     orig, dest, dep_d, return_date=ret_d, cabin=cabin, adults=adults, currency=curr,
                     departure_flex_days=dep_fl, return_flex_days=ret_fl if ret_d else 0,
@@ -5451,21 +7880,49 @@ def search_multi_airport(
                     timeout=timeout, max_results=max_results_per_pair,
                     session_id=shared_kiwi_sid or None,
                     skip_init=(kiwi_session_mode == "stateless"),
+                    abort_event=kiwi_tripped,
+                    allowed_dep_dates=_kw_allowed_dep,
+                    allowed_ret_dates=_kw_allowed_ret,
                 )
                 dt_kw = time.perf_counter() - t_kw
                 with kiwi_pace_lock:
                     kiwi_pace_state["samples"] += 1
                     kiwi_pace_state["total_dur"] += dt_kw
-                with kiwi_trip_lock:
-                    if str(res.get("status") or "").upper() in ("BLOCKED_BY_CAPTCHA", "UPSTREAM_CHALLENGE"):
-                        kiwi_trip_state["consec_blocked"] += 1
-                        kiwi_trip_state["msg"] = str(res.get("error") or "Kiwi HTTP 403/429")
-                        if kiwi_trip_state["consec_blocked"] >= 3:
+                if res.get("method") == "SHARED_CIRCUIT_BREAKER":
+                    res["status"] = kiwi_trip_state.get("status") or "BLOCKED_BY_CAPTCHA"
+                    res["error"] = kiwi_trip_state.get("msg") or res.get("error") or "Aborted by shared breaker"
+                else:
+                    with kiwi_trip_lock:
+                        st_kw_u = str(res.get("status") or "").upper()
+                        if st_kw_u == "BLOCKED_BY_CAPTCHA":
+                            kiwi_trip_state["consec_blocked"] += 1
+                            kiwi_trip_state["status"] = "BLOCKED_BY_CAPTCHA"
+                            kiwi_trip_state["msg"] = str(res.get("error") or "Kiwi real CAPTCHA challenge")
+                            _record_real_captcha("KIWI")
                             kiwi_tripped.set()
-                    else:
-                        kiwi_trip_state["consec_blocked"] = 0
+                        elif st_kw_u in ("RATE_LIMITED", "BLOCKED_BY_ACCESS_DENIED", "UPSTREAM_CHALLENGE"):
+                            kiwi_trip_state["consec_blocked"] += 1
+                            if not kiwi_tripped.is_set():
+                                kiwi_trip_state["status"] = st_kw_u
+                                kiwi_trip_state["msg"] = str(res.get("error") or f"Kiwi {st_kw_u}")
+                            if kiwi_trip_state["consec_blocked"] >= 3:
+                                kiwi_tripped.set()
+                        else:
+                            kiwi_trip_state["consec_blocked"] = 0
                 return direction, orig, dest, prov, res, allowed_orig_filter, allowed_dest_filter
             if prov in ("ryanair", "wizzair"):
+                if prov == "ryanair" and ryanair_tripped.is_set():
+                    return direction, orig, dest, prov, {
+                        "provider": "Ryanair", "status": "BLOCKED_BY_CAPTCHA", "method": "SHARED_CIRCUIT_BREAKER",
+                        "itineraries": [], "calendar": [],
+                        "error": ryanair_trip_err["msg"] or "Circuit-broken after earlier Ryanair CAPTCHA",
+                    }, allowed_orig_filter, allowed_dest_filter
+                if prov == "wizzair" and wizzair_tripped.is_set():
+                    return direction, orig, dest, prov, {
+                        "provider": "WizzAir", "status": "BLOCKED_BY_CAPTCHA", "method": "SHARED_CIRCUIT_BREAKER",
+                        "itineraries": [], "calendar": [],
+                        "error": wizzair_trip_err["msg"] or "Circuit-broken after earlier Wizz Air CAPTCHA",
+                    }, allowed_orig_filter, allowed_dest_filter
                 if prov == "ryanair" and allowed_airlines and not (allowed_airlines & {"FR", "RK", "RYANAIR"}):
                     return direction, orig, dest, prov, {"provider": "Ryanair", "status": "NO_FARE", "method": "FILTERED_BY_AIRLINES", "itineraries": [], "calendar": []}, allowed_orig_filter, allowed_dest_filter
                 if prov == "wizzair" and allowed_airlines and not (allowed_airlines & {"W6", "W4", "W9", "5W", "WIZZAIR"}):
@@ -5499,7 +7956,13 @@ def search_multi_airport(
                     res = search_ryanair_direct(
                         orig, dest, from_d, to_date=to_d, return_from_date=r_from, return_to_date=r_to,
                         adults=adults, currency=curr, timeout=timeout, max_results=max_results_per_pair,
+                        abort_event=ryanair_tripped,
                     )
+                    if str(res.get("status") or "").upper() == "BLOCKED_BY_CAPTCHA" and res.get("method") != "SHARED_CIRCUIT_BREAKER":
+                        with ryanair_trip_lock:
+                            ryanair_trip_err["msg"] = str(res.get("error") or "Ryanair real CAPTCHA")
+                            _record_real_captcha("RYANAIR")
+                            ryanair_tripped.set()
                     return direction, orig, dest, prov, res, allowed_orig_filter, allowed_dest_filter
                 wz_allow_d = (
                     {(from_dt + timedelta(days=off)).isoformat() for off in range((to_dt - from_dt).days + 1)}
@@ -5519,7 +7982,13 @@ def search_multi_airport(
                     allowed_dates=wz_allow_d,
                     allowed_return_dates=wz_allow_r,
                     adults=adults, timeout=timeout, max_results=max_results_per_pair,
+                    abort_event=wizzair_tripped,
                 )
+                if str(res.get("status") or "").upper() == "BLOCKED_BY_CAPTCHA" and res.get("method") != "SHARED_CIRCUIT_BREAKER":
+                    with wizzair_trip_lock:
+                        wizzair_trip_err["msg"] = str(res.get("error") or "Wizz Air real CAPTCHA")
+                        _record_real_captcha("WIZZAIR")
+                        wizzair_tripped.set()
                 return direction, orig, dest, prov, res, allowed_orig_filter, allowed_dest_filter
             return direction, orig, dest, prov, {"provider": prov, "status": "FAILED", "itineraries": []}, allowed_orig_filter, allowed_dest_filter
 
@@ -5623,7 +8092,7 @@ def search_multi_airport(
         for tok in (origins.split(",") if isinstance(origins, str) else origins)
         if str(tok).strip()
     }
-    _WILDCARD_REGIONS = {"EUROPE", "EU_ALL", "SE_ASIA", "US_WEST", "US_EAST", "AU_NZ", "MEDITERRANEAN", "NORDIC", "GULF"}
+    _WILDCARD_REGIONS = {"EUROPE", "EU_ALL"}
     radar_allows_wildcards = bool(
         raw_dest_tokens & _WILDCARD_REGIONS
         or dest_set >= set(REGION_PRESETS["EUROPE"])
@@ -5687,20 +8156,59 @@ def search_multi_airport(
                     orig_set,
                 )
     elif rev_region_radar:
-        for sd, sfl in dep_slices:
-            _enqueue_job(
-                phase1_jobs,
-                "RADAR_MAIN",
-                orig_region_hint,
-                radar_dest,
-                sd,
-                None,
-                "kiwi",
-                sfl,
-                0,
-                radar_allowed_orig,
-                dest_set,
-            )
+        if use_open_jaw or not return_date:
+            for sd, sfl in dep_slices:
+                _enqueue_job(
+                    phase1_jobs,
+                    "RADAR_OUTBOUND" if use_open_jaw else "RADAR_MAIN",
+                    orig_region_hint,
+                    radar_dest,
+                    sd,
+                    None,
+                    "kiwi",
+                    sfl,
+                    0,
+                    radar_allowed_orig,
+                    dest_set,
+                )
+        if use_open_jaw and return_date and ret_slices:
+            for rd, rfl in ret_slices:
+                _enqueue_job(
+                    phase1_jobs,
+                    "RADAR_INBOUND",
+                    radar_dest,
+                    orig_region_hint,
+                    rd,
+                    None,
+                    "kiwi",
+                    rfl,
+                    0,
+                    dest_set,
+                    radar_allowed_orig,
+                )
+        if return_date and ret_slices and (include_roundtrip or not use_open_jaw):
+            if len(dep_slices) * len(ret_slices) > 2 and ret_win_merged:
+                rev_rt_pairs = [
+                    (sd, sfl, rd, rfl)
+                    for sd, sfl in dep_win_merged["query_slices"]
+                    for rd, rfl in ret_win_merged["query_slices"]
+                ][:4]
+            else:
+                rev_rt_pairs = [(sd, sfl, rd, rfl) for sd, sfl in dep_slices for rd, rfl in ret_slices]
+            for sd, sfl, rd, rfl in rev_rt_pairs:
+                _enqueue_job(
+                    phase1_jobs,
+                    "RADAR_ROUNDTRIP",
+                    orig_region_hint,
+                    radar_dest,
+                    sd,
+                    rd,
+                    "kiwi",
+                    sfl,
+                    rfl,
+                    radar_allowed_orig,
+                    radar_allowed_orig,
+                )
 
     rev_feeder_start: str | None = None
     rev_feeder_end: str | None = None
@@ -5782,38 +8290,36 @@ def search_multi_airport(
                         for sd, sfl in dep_slices:
                             _enqueue_job(phase1_jobs, "MAIN", o_m, d_m, sd, None, p, sfl, 0, ao_m, ad_m)
 
-        # Opt-in destination nearby intercontinental gateways on reverse regional sweeps
-        # Per-day full-window feeder coverage: [dep_win.start .. min(dep_win.end + 1d, arrive_before_local_date)]!
-        if expand_dest_gateways_opt and is_reverse_region and dest_gateways_added and "kiwi" in prov_list:
-            gw_orig_lbl = orig_region_hint if orig_region_hint in _VALID_RADAR_REGIONS else orig_list[0]
-            gw_dest_lbl = radar_dest or dest_list[0]
-            rev_feeder_start = dep_win["start"]
+    if expand_dest_gateways_opt and is_reverse_region and dest_gateways_added and "kiwi" in prov_list:
+        gw_orig_lbl = orig_region_hint if orig_region_hint in _VALID_RADAR_REGIONS else orig_list[0]
+        gw_dest_lbl = radar_dest or dest_list[0]
+        rev_feeder_start = dep_win["start"]
+        rev_feeder_end = dep_win["end"]
+        try:
+            d_start_rev = date.fromisoformat(dep_win["start"])
+            d_end_rev = date.fromisoformat(dep_win["end"])
+            next_d = d_end_rev + timedelta(days=1)
+            if arrive_before_local:
+                arr_d_str = str(arrive_before_local)[:10]
+                rev_feeder_end = arr_d_str if next_d.isoformat() > arr_d_str else next_d.isoformat()
+            else:
+                rev_feeder_end = next_d.isoformat()
+            if rev_feeder_end < rev_feeder_start:
+                rev_feeder_end = rev_feeder_start
+            rev_span = (date.fromisoformat(rev_feeder_end) - d_start_rev).days + 1
+        except ValueError:
             rev_feeder_end = dep_win["end"]
-            try:
-                d_start_rev = date.fromisoformat(dep_win["start"])
-                d_end_rev = date.fromisoformat(dep_win["end"])
-                next_d = d_end_rev + timedelta(days=1)
-                if arrive_before_local:
-                    arr_d_str = str(arrive_before_local)[:10]
-                    rev_feeder_end = arr_d_str if next_d.isoformat() > arr_d_str else next_d.isoformat()
-                else:
-                    rev_feeder_end = next_d.isoformat()
-                if rev_feeder_end < rev_feeder_start:
-                    rev_feeder_end = rev_feeder_start
-                rev_span = (date.fromisoformat(rev_feeder_end) - d_start_rev).days + 1
-            except ValueError:
-                rev_feeder_end = dep_win["end"]
-                rev_span = 1
-            rev_feeder_win = _resolve_date_window(
-                rev_feeder_start, rev_feeder_end, per_day=bool(per_day and rev_span <= 14)
-            )
-            for gw in dest_gateways_added:
-                for sd, sfl in dep_slices:
-                    _enqueue_job(phase1_jobs, "GATEWAY_DEST", gw_orig_lbl, gw, sd, None, "kiwi", sfl, 0, None, {gw})
-                hsr_ref_d = _get_hsr_gateway_ref(dest_list, gw)
-                if not (hsr_ref_d and hsr_ref_d.get("hsr_only")):
-                    for fd, ffl in rev_feeder_win["query_slices"]:
-                        _enqueue_job(phase1_jobs, "GATEWAY_FEEDER", gw, gw_dest_lbl, fd, None, "kiwi", ffl, 0, {gw}, dest_set)
+            rev_span = 1
+        rev_feeder_win = _resolve_date_window(
+            rev_feeder_start, rev_feeder_end, per_day=bool(per_day and rev_span <= 14)
+        )
+        for gw in dest_gateways_added:
+            for sd, sfl in dep_slices:
+                _enqueue_job(phase1_jobs, "GATEWAY_DEST", gw_orig_lbl, gw, sd, None, "kiwi", sfl, 0, radar_allowed_orig, {gw})
+            hsr_ref_d = _get_hsr_gateway_ref(dest_list, gw)
+            if not (hsr_ref_d and hsr_ref_d.get("hsr_only")):
+                for fd, ffl in rev_feeder_win["query_slices"]:
+                    _enqueue_job(phase1_jobs, "GATEWAY_FEEDER", gw, gw_dest_lbl, fd, None, "kiwi", ffl, 0, {gw}, dest_set)
 
     # Symmetric opt-in origin nearby intercontinental gateways on wide forward-region sweeps
     # Per-day full-window feeder coverage: [dep_win.start - 1d .. dep_win.end] (no missed same-day feeders on last window day!)
@@ -5850,6 +8356,8 @@ def search_multi_airport(
     outbound_oneways: list[dict[str, Any]] = []
     inbound_oneways: list[dict[str, Any]] = []
     direct_itineraries: list[dict[str, Any]] = []
+    outbound_leads: list[dict[str, Any]] = []
+    out_of_region_radar_leads: list[dict[str, Any]] = []
     raw_search_records: list[dict[str, Any]] = []
     seen_archive_keys: set[str] = set()
     seen_ow_keys: set[str] = set()
@@ -5873,6 +8381,7 @@ def search_multi_airport(
     if depart_after_local:
         dep_cutoff_utc = parse_dt_to_utc(depart_after_local, depart_after_tz or "Asia/Shanghai")
     arr_cutoff_utc: datetime | None = None
+    arr_cutoff_pruned_count = 0
     if arrive_before_local:
         arr_cutoff_utc = parse_dt_to_utc(arrive_before_local, arrive_before_tz or "Asia/Shanghai")
 
@@ -5963,7 +8472,7 @@ def search_multi_airport(
         return True
 
     def _process_job_batch(batch: list[JobTuple]) -> None:
-        nonlocal price_insights, dep_cutoff_pruned_count
+        nonlocal price_insights, dep_cutoff_pruned_count, arr_cutoff_pruned_count
         if not batch:
             return
         import sys
@@ -6001,12 +8510,42 @@ def search_multi_airport(
                 j_dep_d, j_ret_d, j_dep_fl, j_ret_fl = j_meta[3], j_meta[4], j_meta[6], j_meta[7]
                 try:
                     direction, orig, dest, prov, res, allowed_o, allowed_d = fut.result()
-                except Exception:
-                    prov_tallies.setdefault("error", {"priced": 0, "no_fare": 0, "blocked": 0, "failed": 0})["failed"] += 1
-                    _maybe_emit_batch_progress()
-                    continue
+                except Exception as fut_exc:
+                    direction, orig, dest, _, _, prov, _, _, allowed_o, allowed_d = j_meta
+                    prov_lbl_ex = {"kiwi": "Kiwi", "google": "Google_Flights", "ryanair": "Ryanair", "wizzair": "WizzAir"}.get(prov, str(prov))
+                    res = {
+                        "provider": prov_lbl_ex,
+                        "status": "FAILED",
+                        "itineraries": [],
+                        "error": f"Worker exception: {fut_exc}",
+                    }
                 plbl = str(res.get("provider") or prov)
                 st = str(res.get("status") or "FAILED").upper()
+                is_rt_job = bool(direction in ("ROUND_TRIP", "RADAR_ROUNDTRIP") or (direction == "MAIN" and return_date))
+                its_raw_j = res.get("itineraries") or []
+                _rt_orig_p = list(allowed_o) if allowed_o else ([orig] if (orig and len(str(orig)) == 3) else None)
+                _rt_dest_p = (
+                    [dest]
+                    if (not direction.startswith("RADAR_") and dest and len(str(dest)) == 3)
+                    else (list(dest_set) if (direction == "RADAR_ROUNDTRIP" and not radar_allows_wildcards) else None)
+                )
+                its, extra_unpaired_j = _split_roundtrip_complete_and_leads(
+                    its_raw_j,
+                    is_roundtrip=is_rt_job,
+                    orig_pool=_rt_orig_p,
+                    dest_pool=_rt_dest_p,
+                    allowed_dep_dates=(dep_win["allowed_dates"] if (is_rt_job and dep_win) else None),
+                    allowed_ret_dates=(ret_win["allowed_dates"] if (is_rt_job and ret_win) else None),
+                    require_same_hub=(is_rt_job and not open_jaw),
+                )
+                if is_rt_job and extra_unpaired_j and not its and st == "PRICED":
+                    st = "PARTIAL_OUTBOUND_ONLY"
+                for ld_j in list(res.get("outbound_leads") or []) + extra_unpaired_j:
+                    if isinstance(ld_j, dict):
+                        ld_cp = dict(ld_j)
+                        ld_cp.setdefault("provider", plbl)
+                        ld_cp.setdefault("direction", direction)
+                        outbound_leads.append(ld_cp)
                 tally = prov_tallies.setdefault(plbl, {"priced": 0, "no_fare": 0, "blocked": 0, "failed": 0})
                 if st == "PRICED":
                     tally["priced"] += 1
@@ -6051,7 +8590,6 @@ def search_multi_airport(
                         "remediation": str(res.get("remediation") or ""),
                     }
                 )
-                its = res.get("itineraries") or []
                 # Track metro-merged outbound Kiwi saturation/empty hubs for Phase-1B 0-omission per-airport top-up
                 if (
                     merge_city_outbound_applied
@@ -6082,12 +8620,31 @@ def search_multi_airport(
                     dep_ap = str(s_first[0].get("dep_iata") or "").strip().upper()
                     arr_ap_first = str(s_first[-1].get("arr_iata") or "").strip().upper()
                     arr_ap_last = str(s_last[-1].get("arr_iata") or "").strip().upper()
-                    # Respect origin/destination membership filters on metro-merged & region-radar calls
+                    out_of_scope = False
                     if allowed_o is not None and dep_ap not in allowed_o:
-                        continue
+                        out_of_scope = True
                     if allowed_d is not None and arr_ap_last not in allowed_d:
-                        continue
-                    if direction == "RADAR_ROUNDTRIP" and radar_allowed_dest is not None and arr_ap_first not in radar_allowed_dest:
+                        out_of_scope = True
+                    if direction == "RADAR_ROUNDTRIP":
+                        if is_reverse_region:
+                            if arr_ap_first not in dest_set:
+                                out_of_scope = True
+                            if radar_allowed_orig is not None and dep_ap not in radar_allowed_orig:
+                                out_of_scope = True
+                        elif radar_allowed_dest is not None and arr_ap_first not in radar_allowed_dest:
+                            out_of_scope = True
+                    if out_of_scope:
+                        if is_radar:
+                            out_of_region_radar_leads.append({
+                                "direction": direction,
+                                "provider": plbl,
+                                "origin": dep_ap,
+                                "dest": arr_ap_first,
+                                "approx_cny": round(_approx_cny_total(tks), 2),
+                                "dep_local": str(s_first[0].get("dep_local") or ""),
+                                "booking_url": str(tks[0].get("booking_url") or ""),
+                                "reason": "OUT_OF_REQUESTED_REGION_POOL",
+                            })
                         continue
                     # Strict multi-day window pruning (eliminates spillover days on even-day/asymmetric ranges)
                     if not _in_allowed_date_window(direction, it_legs):
@@ -6096,7 +8653,7 @@ def search_multi_airport(
                     if direction in ("GATEWAY_DEST", "GATEWAY_FEEDER", "GATEWAY_ORIGIN", "GATEWAY_ORIGIN_FEEDER"):
                         gw_cutoff_missed = False
                         gw_cutoff_reason = ""
-                        if dep_cutoff_utc is not None and direction in ("GATEWAY_ORIGIN", "GATEWAY_ORIGIN_FEEDER"):
+                        if dep_cutoff_utc is not None and direction in ("GATEWAY_ORIGIN", "GATEWAY_ORIGIN_FEEDER", "GATEWAY_DEST"):
                             first_s_gw = s_first[0]
                             dc_gw = str(first_s_gw.get("dep_iata") or "").strip().upper()
                             try:
@@ -6220,15 +8777,22 @@ def search_multi_airport(
 
                     # Track newly discovered out-of-preset dark-horse airports across ALL non-gateway jobs
                     # (captures both RADAR_* finds like KRK and city-level secondary airports like WMI/CRL!).
-                    if direction in ("OUTBOUND", "RADAR_OUTBOUND", "ROUND_TRIP", "RADAR_ROUNDTRIP"):
+                    if is_reverse_region:
+                        if direction in ("INBOUND", "RADAR_INBOUND"):
+                            hub_cand = arr_ap_first
+                            q_tok = dest
+                        else:
+                            hub_cand = dep_ap
+                            q_tok = orig
+                    elif direction in ("OUTBOUND", "RADAR_OUTBOUND", "ROUND_TRIP", "RADAR_ROUNDTRIP"):
                         hub_cand = arr_ap_first
                         q_tok = dest
                     elif direction in ("INBOUND", "RADAR_INBOUND", "RADAR_MAIN"):
                         hub_cand = dep_ap
                         q_tok = orig
                     else:
-                        hub_cand = dep_ap if is_reverse_region else arr_ap_first
-                        q_tok = orig if is_reverse_region else dest
+                        hub_cand = arr_ap_first
+                        q_tok = dest
                     if hub_cand and hub_cand not in dest_set and hub_cand not in orig_set and hub_cand not in radar_dark_horse_hubs:
                         radar_dark_horse_hubs.append(hub_cand)
                         cc_dh = str((ap_db.get(hub_cand) or {}).get("country") or "")
@@ -6266,6 +8830,7 @@ def search_multi_airport(
                             if a_u >= arr_cutoff_utc:
                                 cutoff_missed = True
                                 cutoff_reason_lbl = f"CUTOFF_PRUNED (>{arrive_before_local})"
+                                arr_cutoff_pruned_count += 1
                         except Exception:
                             pass
 
@@ -6302,6 +8867,8 @@ def search_multi_airport(
                     it_copy = dict(it)
                     it_copy.setdefault("coverage_unit", unit_key)
                     if not use_open_jaw or direction in ("ROUND_TRIP", "RADAR_ROUNDTRIP"):
+                        if return_date and len(it_legs) < 2:
+                            continue
                         rt_sig = _it_dedup_sig(it_legs, tks)
                         if rt_sig in seen_rt_keys:
                             continue
@@ -6386,7 +8953,7 @@ def search_multi_airport(
     outbound_oneways.sort(key=lambda x: x["price_sort"])
     inbound_oneways.sort(key=lambda x: x["price_sort"])
 
-    # Phase 2: Dynamic Top-K Round-Trip Hub Pairing (ranks ALL discovered hubs + radar dark horses by Phase 1 lowest fare!)
+    # Phase 2: Dynamic Top-K Round-Trip Hub Pairing (symmetric for forward AND reverse open-jaw!)
     phase2_jobs: list[JobTuple] = []
     dynamic_rt_hubs: list[str] = []
     phase2_elapsed = 0.0
@@ -6396,7 +8963,7 @@ def search_multi_airport(
         for ow in outbound_oneways:
             segs = ow.get("segments") or []
             if segs:
-                h = str(segs[-1].get("arr_iata") or "").strip().upper()
+                h = str((segs[0].get("dep_iata") if is_reverse_region else segs[-1].get("arr_iata")) or "").strip().upper()
                 d_day = str(segs[0].get("dep_local") or "")[:10]
                 if h and (h not in best_out_by_hub or ow["price_sort"] < best_out_by_hub[h]):
                     best_out_by_hub[h] = ow["price_sort"]
@@ -6407,7 +8974,7 @@ def search_multi_airport(
         for iw in inbound_oneways:
             segs = iw.get("segments") or []
             if segs:
-                h = str(segs[0].get("dep_iata") or "").strip().upper()
+                h = str((segs[-1].get("arr_iata") if is_reverse_region else segs[0].get("dep_iata")) or "").strip().upper()
                 r_day = str(segs[0].get("dep_local") or "")[:10]
                 if h and (h not in best_in_by_hub or iw["price_sort"] < best_in_by_hub[h]):
                     best_in_by_hub[h] = iw["price_sort"]
@@ -6418,14 +8985,16 @@ def search_multi_airport(
             lgs = rt_it.get("legs") or []
             s0 = (lgs[0].get("segments") or []) if lgs else []
             if s0:
-                h = str(s0[-1].get("arr_iata") or "").strip().upper()
+                h = str((s0[0].get("dep_iata") if is_reverse_region else s0[-1].get("arr_iata")) or "").strip().upper()
                 sc = _approx_cny_total(rt_it.get("tickets") or [])
                 if h and (h not in best_rt_by_hub or sc < best_rt_by_hub[h]):
                     best_rt_by_hub[h] = sc
 
+        hub_source_list = orig_list if is_reverse_region else dest_list
+        anchor_excl_set = dest_set if is_reverse_region else orig_set
         candidate_hubs: list[str] = []
-        for h in list(dest_list) + list(radar_dark_horse_hubs):
-            if h and h not in orig_set and h not in candidate_hubs:
+        for h in list(hub_source_list) + list(radar_dark_horse_hubs):
+            if h and h not in anchor_excl_set and h not in candidate_hubs:
                 candidate_hubs.append(h)
 
         def _hub_rt_score(h: str) -> tuple[float, int]:
@@ -6441,25 +9010,25 @@ def search_multi_airport(
                 est = min(est, i_p * 2.05)
             if r_p is not None:
                 est = min(est, r_p)
-            orig_rank = dest_list.index(h) if h in dest_list else (len(dest_list) + 1)
+            orig_rank = hub_source_list.index(h) if h in hub_source_list else (len(hub_source_list) + 1)
             return (est, orig_rank)
 
         ranked_hubs = sorted(candidate_hubs, key=_hub_rt_score)
         rt_cap = _parse_max_rt_hubs(max_roundtrip_hubs, len(ranked_hubs))
         dynamic_rt_hubs = ranked_hubs[:rt_cap]
-        for d in dynamic_rt_hubs:
+        for hub_rt in dynamic_rt_hubs:
             for p in prov_list:
-                # Merge same-metro RT origins (e.g. "Shanghai" <-> hub) on >=15-hub Kiwi sweeps to halve RT calls without losing SHA
-                rt_targets = inbound_kiwi_targets[:2] if (p == "kiwi" and use_inbound_merge) else [(o, {o}) for o in orig_list[:2]]
-                for o_rt, allowed_o_rt in rt_targets:
-                    if o_rt == d or (len(allowed_o_rt) == 1 and d in allowed_o_rt):
+                if is_reverse_region:
+                    anchor_rt_targets = reverse_dest_kiwi_targets[:2] if (p == "kiwi" and merge_city_dest_applied) else [(d_a, {d_a}) for d_a in dest_list[:2]]
+                else:
+                    anchor_rt_targets = inbound_kiwi_targets[:2] if (p == "kiwi" and use_inbound_merge) else [(o_a, {o_a}) for o_a in orig_list[:2]]
+                for anc_rt, allowed_anc_rt in anchor_rt_targets:
+                    if anc_rt == hub_rt or (len(allowed_anc_rt) == 1 and hub_rt in allowed_anc_rt):
                         continue
-                    # Avoid quadratic D_dep x D_ret blowup in Phase 2 when per-day Cartesian > 2:
-                    # query hub's empirically cheapest Phase-1 exact day pair (flex=0) + 1 compact merged-window RT fallback!
                     if len(dep_slices) * len(ret_slices) > 2 and ret_win_merged:
                         rt_date_pairs: list[tuple[str, int, str, int]] = []
-                        win_d = best_out_day_by_hub.get(d)
-                        win_r = best_in_day_by_hub.get(d)
+                        win_d = best_out_day_by_hub.get(hub_rt)
+                        win_r = best_in_day_by_hub.get(hub_rt)
                         if win_d and win_r and win_d <= win_r:
                             rt_date_pairs.append((win_d, 0, win_r, 0))
                         for m_sd, m_sfl in dep_win_merged["query_slices"]:
@@ -6470,19 +9039,34 @@ def search_multi_airport(
                     else:
                         rt_date_pairs = [(sd, sfl, rd, rfl) for sd, sfl in dep_slices for rd, rfl in ret_slices]
                     for sd, sfl, rd, rfl in rt_date_pairs:
-                        _enqueue_job(
-                            phase2_jobs,
-                            "ROUND_TRIP",
-                            o_rt,
-                            d,
-                            sd,
-                            rd,
-                            p,
-                            sfl,
-                            rfl,
-                            allowed_o_rt if o_rt not in orig_set else None,
-                            allowed_o_rt if o_rt not in orig_set else None,
-                        )
+                        if is_reverse_region:
+                            _enqueue_job(
+                                phase2_jobs,
+                                "ROUND_TRIP",
+                                hub_rt,
+                                anc_rt,
+                                sd,
+                                rd,
+                                p,
+                                sfl,
+                                rfl,
+                                None,
+                                None,
+                            )
+                        else:
+                            _enqueue_job(
+                                phase2_jobs,
+                                "ROUND_TRIP",
+                                anc_rt,
+                                hub_rt,
+                                sd,
+                                rd,
+                                p,
+                                sfl,
+                                rfl,
+                                allowed_anc_rt if anc_rt not in orig_set else None,
+                                allowed_anc_rt if anc_rt not in orig_set else None,
+                            )
 
         t_p2 = time.perf_counter()
         _process_job_batch(phase2_jobs)
@@ -6603,25 +9187,42 @@ def search_multi_airport(
             found: list[dict[str, Any]] = []
             if not (_is_eu_lcc_reachable(a_from, ap_db) and _is_eu_lcc_reachable(a_to, ap_db)):
                 return found
-            with ry_sem:
-                r_ry = search_ryanair_direct(
-                    a_from, a_to, d_f, to_date=d_t, adults=adults, currency="EUR",
-                    timeout=min(timeout, 10.0), max_results=3,
-                )
-            if isinstance(r_ry.get("upstream_drift_signal"), dict):
-                with multi_drift_lock:
-                    multi_drift_signals.append(r_ry["upstream_drift_signal"])
-            for idx_r, it_r in enumerate(r_ry.get("itineraries") or []):
-                segs_r = (it_r.get("legs") or [{}])[0].get("segments") or []
-                tks_r = it_r.get("tickets") or []
-                if segs_r and tks_r:
-                    found.append({"id": f"ry-{a_from.lower()}-{a_to.lower()}-{idx_r+1}", "coverage_unit": f"Ryanair|DIY3_{kind}|{a_from}|{a_to}|{d_f}", "segments": segs_r, "tickets": tks_r, "provider": "Ryanair"})
-            if not found and ("BUD" in (a_from, a_to) or "LTN" in (a_from, a_to) or "WAW" in (a_from, a_to) or "VIE" in (a_from, a_to) or "FCO" in (a_from, a_to)):
+            if not ryanair_tripped.is_set():
+                with ry_sem:
+                    if not ryanair_tripped.is_set():
+                        r_ry = search_ryanair_direct(
+                            a_from, a_to, d_f, to_date=d_t, adults=adults, currency="EUR",
+                            timeout=min(timeout, 10.0), max_results=3, abort_event=ryanair_tripped,
+                        )
+                    else:
+                        r_ry = {}
+                if str(r_ry.get("status") or "").upper() == "BLOCKED_BY_CAPTCHA" and r_ry.get("method") != "SHARED_CIRCUIT_BREAKER":
+                    with ryanair_trip_lock:
+                        ryanair_trip_err["msg"] = str(r_ry.get("error") or "Ryanair real CAPTCHA")
+                        _record_real_captcha("RYANAIR")
+                        ryanair_tripped.set()
+                if isinstance(r_ry.get("upstream_drift_signal"), dict):
+                    with multi_drift_lock:
+                        multi_drift_signals.append(r_ry["upstream_drift_signal"])
+                for idx_r, it_r in enumerate(r_ry.get("itineraries") or []):
+                    segs_r = (it_r.get("legs") or [{}])[0].get("segments") or []
+                    tks_r = it_r.get("tickets") or []
+                    if segs_r and tks_r:
+                        found.append({"id": f"ry-{a_from.lower()}-{a_to.lower()}-{idx_r+1}", "coverage_unit": f"Ryanair|DIY3_{kind}|{a_from}|{a_to}|{d_f}", "segments": segs_r, "tickets": tks_r, "provider": "Ryanair"})
+            if (not found) and (not wizzair_tripped.is_set()) and ("BUD" in (a_from, a_to) or "LTN" in (a_from, a_to) or "WAW" in (a_from, a_to) or "VIE" in (a_from, a_to) or "FCO" in (a_from, a_to)):
                 with wz_sem:
-                    r_wz = search_wizzair_direct(
-                        a_from, a_to, d_f, to_date=d_t, adults=adults,
-                        timeout=min(timeout, 10.0), max_results=3,
-                    )
+                    if not wizzair_tripped.is_set():
+                        r_wz = search_wizzair_direct(
+                            a_from, a_to, d_f, to_date=d_t, adults=adults,
+                            timeout=min(timeout, 10.0), max_results=3, abort_event=wizzair_tripped,
+                        )
+                    else:
+                        r_wz = {}
+                if str(r_wz.get("status") or "").upper() == "BLOCKED_BY_CAPTCHA" and r_wz.get("method") != "SHARED_CIRCUIT_BREAKER":
+                    with wizzair_trip_lock:
+                        wizzair_trip_err["msg"] = str(r_wz.get("error") or "Wizz Air real CAPTCHA")
+                        _record_real_captcha("WIZZAIR")
+                        wizzair_tripped.set()
                 if isinstance(r_wz.get("upstream_drift_signal"), dict):
                     with multi_drift_lock:
                         multi_drift_signals.append(r_wz["upstream_drift_signal"])
@@ -6708,7 +9309,10 @@ def search_multi_airport(
     if check_flex and orig_list and dest_list:
         cal_provs = [
             p for p in prov_list
-            if p in ("google", "ryanair", "wizzair") and not (p == "google" and google_tripped.is_set())
+            if p in ("google", "ryanair", "wizzair")
+            and not (p == "google" and google_tripped.is_set())
+            and not (p == "ryanair" and ryanair_tripped.is_set())
+            and not (p == "wizzair" and wizzair_tripped.is_set())
         ]
         if cal_provs:
             d_mid = date.fromisoformat(eff_dep_center)
@@ -6730,11 +9334,53 @@ def search_multi_airport(
                     airlines=airlines,
                     providers=cal_provs,
                     currency=curr, timeout=min(timeout, 12.0),
+                    abort_events={"google": google_tripped, "ryanair": ryanair_tripped, "wizzair": wizzair_tripped},
                 )
                 flex_calendar_pts = cal_r.get("calendar") or []
+                for c_st in (cal_r.get("provider_statuses") or []):
+                    c_prov = str(c_st.get("provider") or "")
+                    c_status = str(c_st.get("status") or "").upper()
+                    if c_status == "BLOCKED_BY_CAPTCHA":
+                        _record_real_captcha(c_prov)
+                        if "GOOGLE" in c_prov.upper():
+                            google_trip_err["status"] = "BLOCKED_BY_CAPTCHA"
+                            google_trip_err["msg"] = str(c_st.get("error") or "Google Calendar CAPTCHA")
+                            google_tripped.set()
+                        elif "RYANAIR" in c_prov.upper():
+                            ryanair_trip_err["msg"] = str(c_st.get("error") or "Ryanair Calendar CAPTCHA")
+                            ryanair_tripped.set()
+                        elif "WIZZ" in c_prov.upper():
+                            wizzair_trip_err["msg"] = str(c_st.get("error") or "Wizz Air Calendar CAPTCHA")
+                            wizzair_tripped.set()
+                    if c_status and c_status not in ("PRICED", "OK", "NO_FARE"):
+                        c_tally = prov_tallies.setdefault(c_prov, {"priced": 0, "no_fare": 0, "blocked": 0, "failed": 0})
+                        if "BLOCKED" in c_status or c_status == "RATE_LIMITED":
+                            c_tally["blocked"] += 1
+                        else:
+                            c_tally["failed"] += 1
+                        coverage.append({
+                            "unit_key": f"{c_prov}|CALENDAR|{orig_list[0]}|{dest_list[0]}|{c_start}..{c_end}",
+                            "source": c_prov,
+                            "purchase_structure": "ROUND_TRIP" if rt_days else "ONE_WAY",
+                            "dep_iata": orig_list[0],
+                            "dest_scope": dest_list[0],
+                            "date_cond": f"{c_start}..{c_end}",
+                            "planned": 1,
+                            "attempted": 1,
+                            "status": c_status,
+                            "queried_at_utc": now_iso,
+                            "evidence": str(c_st.get("manual_url") or ""),
+                            "error_detail": str(c_st.get("error") or c_status),
+                            "remediation": (
+                                "Flex calendar provider hit CAPTCHA; circuit-broken cleanly."
+                                if c_status == "BLOCKED_BY_CAPTCHA"
+                                else f"Flex calendar provider returned {c_status}; disclosed cleanly."
+                            ),
+                        })
             except Exception:
                 flex_calendar_pts = []
 
+    explicit_hub_set_m = set(orig_details["explicit_iatas"] if is_reverse_region else dest_details["explicit_iatas"])
     browser_plan = build_browser_verification_plan(
         origins=orig_list,
         destinations=dest_list,
@@ -6750,9 +9396,11 @@ def search_multi_airport(
         outbound_oneways=outbound_oneways,
         inbound_oneways=inbound_oneways,
         per_day_active=bool(per_day),
-        is_reverse_region=bool(is_reverse_region and not return_date),
+        is_reverse_region=bool(is_reverse_region),
         base_origins=base_orig_list,
         base_destinations=base_dest_list,
+        explicit_hubs=explicit_hub_set_m,
+        captcha_blocked_sources=sorted(real_captcha_sources),
     )
 
     def _strip_gw_priv(rec: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -6987,7 +9635,7 @@ def search_multi_airport(
                         _au_dt = parse_dt_to_utc(_al_s, _atz_s) if _al_s else None
                     except Exception:
                         _au_dt = None
-                    if _au_dt is not None and _au_dt > _co_utc:
+                    if _au_dt is not None and _au_dt >= _co_utc:
                         _over_cnt += 1
                     else:
                         _pass_cnt += 1
@@ -6996,6 +9644,7 @@ def search_multi_airport(
                     "arrive_before_tz": _co_tz,
                     "arrive_before_utc": _co_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
                     "within_cutoff_count": _pass_cnt,
+                    "after_arrive_cutoff_pruned_count": arr_cutoff_pruned_count,
                     "after_cutoff_retained_for_audit_count": _over_cnt,
                 })
 
@@ -7044,11 +9693,18 @@ def search_multi_airport(
         "query": {
             "search_mode": norm_mode,
             "origins": orig_list,
+            "base_origins": base_orig_list,
+            "explicit_origins": list(orig_details["explicit_iatas"]),
+            "origin_presets": list(orig_details["presets"]),
             "origin_gateways_expanded": bool(expand_origin_gateways_opt),
             "origin_gateways_added": origin_gateways_added,
             "destinations": dest_list,
+            "base_destinations": base_dest_list,
+            "explicit_destinations": list(dest_details["explicit_iatas"]),
+            "dest_presets": list(dest_details["presets"]),
             "dest_gateways_expanded": bool(expand_dest_gateways_opt),
             "dest_gateways_added": dest_gateways_added,
+            "is_reverse_region": bool(is_reverse_region),
             "departure_date": dep_win["start"],
             "departure_date_end": dep_win["end"] if dep_win["span_days"] > 1 else None,
             "departure_window": dep_win["window_label"],
@@ -7093,13 +9749,17 @@ def search_multi_airport(
             "phase2_rt_jobs": len(phase2_jobs),
             "phase2_elapsed_seconds": phase2_elapsed,
             "kiwi_paced_waits": kiwi_pace_state["paced_waits"],
+            "google_circuit_broken": google_tripped.is_set(),
             "kiwi_circuit_broken": kiwi_tripped.is_set(),
+            "ryanair_circuit_broken": ryanair_tripped.is_set(),
+            "wizzair_circuit_broken": wizzair_tripped.is_set(),
             "pruned_out_of_network_jobs": pruned_out_of_network_jobs,
             "shared_kiwi_session": bool(shared_kiwi_sid),
             "kiwi_session_mode": kiwi_session_mode if "kiwi" in prov_list else None,
         },
         "elapsed_seconds": round(time.perf_counter() - t0, 2),
         "provider_summary": prov_tallies,
+        "captcha_blocked_sources": sorted(real_captcha_sources),
         "price_insights": price_insights,
         "upstream_drift_alerts": multi_drift_alerts,
         "currencies_seen": currencies_seen,
@@ -7112,6 +9772,8 @@ def search_multi_airport(
         "itineraries": all_itineraries,
         "outbound_oneways": outbound_oneways[:40],
         "inbound_oneways": inbound_oneways[:40],
+        **({"outbound_leads": outbound_leads} if outbound_leads else {}),
+        **({"out_of_region_radar_leads": out_of_region_radar_leads} if out_of_region_radar_leads else {}),
         "raw_search_records_count": len(raw_search_records),
         "raw_search_records": raw_search_records,
         "calendar_points": flex_calendar_pts,
@@ -7143,6 +9805,13 @@ def search_multi_airport(
             adults=adults,
             currency=curr,
             gf_currency=gf_currency,
+            depart_after_local=depart_after_local,
+            depart_after_tz=depart_after_tz,
+            arrive_before_local=arrive_before_local,
+            arrive_before_tz=arrive_before_tz,
+            max_stops=max_stops,
+            airlines=airlines,
+            checked_bags=checked_bags,
             open_jaw=bool(use_open_jaw),
             expand_origin_gateways_opt=expand_origin_gateways_opt,
             expand_dest_gateways_opt=expand_dest_gateways_opt,
@@ -7248,32 +9917,50 @@ def watch_upstream_interfaces(
     except Exception as exc:
         checks["kiwi_mcp"] = {"status": "ERROR", "error": str(exc)}
 
-    # 2. Wizz Air API version rotation check
+    # 2. Wizz Air API version rotation check (check CAPTCHA/403/429/502/503 BEFORE probing versions; never treat sentinel as live version!)
     try:
         cur_wizz = _wizz_version()
-        st_w, _, _ = _http_request(
+        st_w, body_w, _ = _http_request(
             f"{WIZZAIR_HOST}/{cur_wizz}/Api/asset/culture",
             method="GET",
             headers={"Accept": "application/json"},
             timeout=min(timeout, 6.0),
         )
-        healed = None
-        if st_w not in (200, 405):
-            healed = _heal_wizz_version(cur_wizz, timeout=min(timeout, 6.0))
-        checks["wizzair"] = {
-            "status": "OK" if (st_w in (200, 405) or healed) else f"HTTP_{st_w}",
-            "default_version": WIZZAIR_DEFAULT_VERSION,
-            "live_version": healed or cur_wizz,
-        }
-        if healed and healed != WIZZAIR_DEFAULT_VERSION:
-            drifts.append(
-                {
-                    "severity": "MEDIUM",
-                    "component": "Wizz Air",
-                    "summary_zh": f"Wizz Air 接口版本已升级：{WIZZAIR_DEFAULT_VERSION} → {healed}",
-                    "summary_en": f"Wizz Air API version rotated: {WIZZAIR_DEFAULT_VERSION} -> {healed}",
-                }
-            )
+        cap_w = _body_has_captcha_challenge(body_w)
+        if cap_w:
+            checks["wizzair"] = {"status": "BLOCKED_BY_CAPTCHA", "default_version": WIZZAIR_DEFAULT_VERSION, "error": f"CAPTCHA ({cap_w})"}
+        elif st_w == 403:
+            checks["wizzair"] = {"status": "BLOCKED_BY_ACCESS_DENIED", "default_version": WIZZAIR_DEFAULT_VERSION, "error": "HTTP 403"}
+        elif st_w == 429:
+            checks["wizzair"] = {"status": "RATE_LIMITED", "default_version": WIZZAIR_DEFAULT_VERSION, "error": "HTTP 429"}
+        elif st_w in (502, 503):
+            checks["wizzair"] = {"status": "UPSTREAM_CHALLENGE", "default_version": WIZZAIR_DEFAULT_VERSION, "error": f"HTTP {st_w}"}
+        elif st_w in (200, 405):
+            checks["wizzair"] = {"status": "OK", "default_version": WIZZAIR_DEFAULT_VERSION, "live_version": cur_wizz}
+        else:
+            healed = _heal_wizz_version(cur_wizz, timeout=min(timeout, 6.0)) if st_w == 404 else None
+            _sentinel_map = {
+                "__CAPTCHA__": "BLOCKED_BY_CAPTCHA",
+                "__ACCESS_DENIED__": "BLOCKED_BY_ACCESS_DENIED",
+                "__RATE_LIMITED__": "RATE_LIMITED",
+                "__TIMEOUT_EXHAUSTED__": "TIMEOUT_RETRY_EXHAUSTED",
+                "__ABORTED__": "ABORTED",
+            }
+            if healed in _sentinel_map:
+                checks["wizzair"] = {"status": _sentinel_map[healed], "default_version": WIZZAIR_DEFAULT_VERSION}
+            elif healed and not str(healed).startswith("__"):
+                checks["wizzair"] = {"status": "OK", "default_version": WIZZAIR_DEFAULT_VERSION, "live_version": healed}
+                if healed != WIZZAIR_DEFAULT_VERSION:
+                    drifts.append(
+                        {
+                            "severity": "MEDIUM",
+                            "component": "Wizz Air",
+                            "summary_zh": f"Wizz Air 接口版本已升级：{WIZZAIR_DEFAULT_VERSION} → {healed}",
+                            "summary_en": f"Wizz Air API version rotated: {WIZZAIR_DEFAULT_VERSION} -> {healed}",
+                        }
+                    )
+            else:
+                checks["wizzair"] = {"status": f"HTTP_{st_w}", "default_version": WIZZAIR_DEFAULT_VERSION}
     except Exception as exc:
         checks["wizzair"] = {"status": "ERROR", "error": str(exc)}
 
