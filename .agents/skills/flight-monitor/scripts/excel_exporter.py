@@ -500,12 +500,31 @@ def export_and_verify_excel(
     exports_dir.mkdir(parents=True, exist_ok=True)
     ts_bj = (now_utc or datetime.now(timezone.utc)).astimezone(ZoneInfo("Asia/Shanghai"))
     route_owner_id = hashlib.sha256(f"{task_key}\x00{route_label}".encode("utf-8")).hexdigest()[:16]
-    safe_task_fallback = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(task_key)).strip("_") or "flight"
+    safe_task_fallback = (
+        re.sub(
+            r"-{2,}",
+            "-",
+            re.sub(r"[-_]*_+[-_]*", "_", "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in str(task_key))),
+        ).strip("_-")
+        or "flight"
+    )
     raw_safe_route = (
-        "".join(ch if ch.isalnum() or ch in ("-", "_", "→", "⇄") else "_" for ch in route_label).strip("_")
+        re.sub(
+            r"-{2,}",
+            "-",
+            re.sub(
+                r"[-_]*_+[-_]*",
+                "_",
+                "".join(ch if ch.isalnum() or ch in ("-", "_", "→", "⇄") else "_" for ch in route_label),
+            ),
+        ).strip("_-")
         or safe_task_fallback
     )
-    safe_route = f"{raw_safe_route[:31]}_{route_owner_id[:8]}" if len(raw_safe_route) > 40 else raw_safe_route
+    if len(raw_safe_route) > 40:
+        trunc_prefix = raw_safe_route[:31].rstrip("_-") or safe_task_fallback[:31].rstrip("_-") or "flight"
+        safe_route = f"{trunc_prefix}_{route_owner_id[:8]}"
+    else:
+        safe_route = raw_safe_route
     file_tag = "Flight_Deals" if is_en else "机票比价"
     filename = f"{safe_route}_{file_tag}_{ts_bj.strftime('%Y%m%d_%H%M')}.xlsx"
     out_path = exports_dir / filename

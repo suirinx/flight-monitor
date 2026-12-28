@@ -5981,9 +5981,9 @@ class TestCLISmoke(unittest.TestCase):
             self.assertEqual(mq_res["aliases_normalized"], 1, mq_res)
             self.assertEqual(mq_res["missing_evidence_count"], 1, mq_res)
             self.assertTrue(any("flat-fru-alias" in m for m in mq_res["missing_evidence"]), mq_res)
-            # Schema warning MUST fire for bad-single-2tks and missing evidence_path on BOOKING_CHECKED, and MUST NOT fire for ok-diy2-2tks or flat-bcn-l3
+            # Schema warning MUST fire for bad-single-2tks (auto-split) and missing evidence_path on BOOKING_CHECKED, and MUST NOT fire for ok-diy2-2tks or flat-bcn-l3
             sw = mq_res.get("schema_warnings") or []
-            self.assertIn("bad-single-2tks:SINGLE_STRUCTURE_MULTIPLE_TICKETS(2)", sw, sw)
+            self.assertIn("bad-single-2tks:SINGLE_MULTI_SELLER_AUTO_SPLIT(2)", sw, sw)
             self.assertIn("flat-rt-explicit:BOOKING_CHECKED_MISSING_EVIDENCE_PATH", sw, sw)
             self.assertFalse(any("ok-diy2-2tks" in w for w in sw), sw)
             self.assertFalse(any("flat-bcn-l3" in w for w in sw), sw)
@@ -6029,8 +6029,11 @@ class TestCLISmoke(unittest.TestCase):
             self.assertEqual(rt_it["legs"][1]["segments"][0]["operating_flight_no"], "MU710")
             self.assertEqual(rt_it["legs"][1]["segments"][0]["arr_local"], "2027-02-13T07:00:00")
 
-            # Verify bad-single-2tks did NOT silently drop either ticket!
-            self.assertEqual(len(by_id["bad-single-2tks"]["tickets"]), 2)
+            # Verify bad-single-2tks auto-split into separate SINGLE seller candidates without dropping either ticket!
+            self.assertIn("bad-single-2tks-seller1", by_id)
+            self.assertIn("bad-single-2tks-seller2", by_id)
+            self.assertEqual(by_id["bad-single-2tks-seller1"]["tickets"][0]["price_orig"], "3640")
+            self.assertEqual(by_id["bad-single-2tks-seller2"]["tickets"][0]["price_orig"], "3838")
 
             # End-to-end query verification: flat-bcn-l3 & flat-prg-align rank cleanly as BOOKING_CHECKED / REFRESHED!
             cfg_18 = {
@@ -8522,7 +8525,7 @@ class TestCLISmoke(unittest.TestCase):
                 return False
             def call(self, method="", params=None, **kw):
                 if method == "Runtime.evaluate" and params and "remaining" in str(params.get("expression") or ""):
-                    return {"result": {"value": json.dumps({"heads": [trip_card_raw], "sortTabs": ["Cheapest"], "remaining": [], "bodyText": "Trip.com flights"})}}
+                    return {"result": {"value": json.dumps({"heads": [trip_card_raw], "sortTabs": ["Cheapest"], "cheapestActive": True, "remaining": [], "bodyText": "Trip.com flights"})}}
                 return {}
 
         def _fake_nav(ws, url, **kwargs):
@@ -10070,10 +10073,17 @@ class TestCLISmoke(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(p_cap.returncode, 2, p_cap.stdout + p_cap.stderr)
-            bg_cap = "\n".join(json.loads(p_cap.stdout)["wave_audit_summary"]["blocking_gaps"])
-            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:TRIP:LHR:2027-02-11)", bg_cap)
-            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:cdg:2027-02-11)", bg_cap)
-            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:ams:2027-02-11)", bg_cap)
+            was_cap = json.loads(p_cap.stdout)["wave_audit_summary"]
+            bg_cap = "\n".join(was_cap["blocking_gaps"])
+            hyg_cap = "\n".join(was_cap["hygiene_warnings"])
+            dg_cap = "\n".join(was_cap["disclosed_gaps"])
+            self.assertNotIn("CAPTCHA_RETRY_FORBIDDEN", bg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:TRIP:LHR:2027-02-11)", hyg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:cdg:2027-02-11)", hyg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:ams:2027-02-11)", hyg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:TRIP:LHR:2027-02-11)", dg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:cdg:2027-02-11)", dg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:ams:2027-02-11)", dg_cap)
             self.assertIn("SPLIT_HUB_WINDOW_INCOMPLETE(GF:BUD/OUTBOUND)", bg_cap)
             self.assertIn("TRIP_FILTER_RESET_UNCONFIRMED(w_cap1.json)", bg_cap)
 
@@ -10218,12 +10228,17 @@ class TestCLISmoke(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(p_r2_b.returncode, 2, p_r2_b.stdout + p_r2_b.stderr)
-            bg_r2 = "\n".join(json.loads(p_r2_b.stdout)["wave_audit_summary"]["blocking_gaps"])
+            was_r2 = json.loads(p_r2_b.stdout)["wave_audit_summary"]
+            bg_r2 = "\n".join(was_r2["blocking_gaps"])
+            hyg_r2 = "\n".join(was_r2["hygiene_warnings"])
+            dg_r2 = "\n".join(was_r2["disclosed_gaps"])
             self.assertIn("UNRESOLVED_GF_STARVED_HUB(WAW@2027-02-11/OUTBOUND)", bg_r2)
             self.assertIn("UNRESOLVED_GF_STARVED_HUB(MXP@2027-02-11/OUTBOUND)", bg_r2)
             self.assertNotIn("PVG@2027-02-11", bg_r2)
             self.assertIn("UNRESOLVED_GF_STARVED_HUB(GVA@2027-02-11/OUTBOUND)", bg_r2)
-            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_01b_retry:trip:CDG:2027-02-11)", bg_r2)
+            self.assertNotIn("CAPTCHA_RETRY_FORBIDDEN", bg_r2)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_01b_retry:trip:CDG:2027-02-11)", hyg_r2)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_01b_retry:trip:CDG:2027-02-11)", dg_r2)
             self.assertIn("WAVE_AUDIT_INVALID_FIELD(wave_01_a:multi_day_window_complete)", bg_r2)
 
             w_r2_fatal_only = root / "w_r2_fatal_only.json"
@@ -10335,7 +10350,7 @@ class TestCLISmoke(unittest.TestCase):
                 return False
             def call(self, method="", params=None, **kw):
                 if method == "Runtime.evaluate" and params and "remaining" in str(params.get("expression") or ""):
-                    return {"result": {"value": json.dumps({"heads": [], "sortTabs": ["Cheapest"], "remaining": [], "bodyText": "Trip.com flights"})}}
+                    return {"result": {"value": json.dumps({"heads": [], "sortTabs": ["Cheapest"], "cheapestActive": True, "remaining": [], "bodyText": "Trip.com flights"})}}
                 return {}
 
         cdp_plan = {
@@ -11339,8 +11354,12 @@ class TestCLISmoke(unittest.TestCase):
                 [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(m_ce1), "--extra", str(w_ce2), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_ce2.json")],
                 capture_output=True, text=True, encoding="utf-8",
             )
-            self.assertEqual(p_ce2.returncode, 2)
-            self.assertTrue(any("DOMAIN:CEAIR.COM" in g for g in json.loads(p_ce2.stdout)["wave_audit_summary"]["blocking_gaps"]))
+            self.assertEqual(p_ce2.returncode, 0, p_ce2.stdout + p_ce2.stderr)
+            was_ce2 = json.loads(p_ce2.stdout)["wave_audit_summary"]
+            self.assertEqual(was_ce2["gate_status"], "PASS_WITH_DISCLOSED_GAPS")
+            self.assertEqual(was_ce2["blocking_gaps"], [])
+            self.assertTrue(any("DOMAIN:CEAIR.COM" in g for g in was_ce2["hygiene_warnings"]))
+            self.assertTrue(any("DOMAIN:CEAIR.COM" in g for g in was_ce2["disclosed_gaps"]))
 
 
 if __name__ == "__main__":

@@ -284,8 +284,10 @@ GF_TIER1_MEGA_HUBS: frozenset[str] = frozenset({
     "JFK", "EWR", "LAX", "SFO", "ORD", "NRT", "HND", "ICN", "HKG", "SIN",
     "DXB", "DOH", "SYD", "MEL", "PVG", "PEK", "PKX", "CAN", "BKK",
 })
+# Tier 3 is reserved for low-volume ultra-LCC / secondary dark-horse airports (incl. ORY);
+# mid/high-volume hubs (EDI/OTP/OPO/NAP/SOF/BEG/SAW) stay in TIER2_MAJOR (3 hubs/batch).
 GF_TIER3_SECONDARY_LCC_HUBS: frozenset[str] = frozenset({
-    "OTP", "SOF", "BEG", "SAW", "STN", "LTN", "BGY", "OPO", "NAP", "EDI",
+    "STN", "LTN", "BGY", "ORY",
     "HHN", "CRL", "WMI", "TRF", "TSF", "RDO", "CIA", "BVA", "NYO", "EIN",
     "GRO", "REU", "PIK", "KRK", "GDN", "KTW", "WRO", "POZ", "SKG", "MLA",
     "LCA", "TIA", "SJJ", "TGD", "SKP", "PRN", "CLJ", "IAS", "TSR", "VAR", "BOJ",
@@ -4153,6 +4155,76 @@ def _get_hsr_gateway_ref(home_airports: list[str], gateway: str) -> dict[str, An
     return None
 
 
+# Realistic Chinese HSR operating departure windows in local China time (Asia/Shanghai, inclusive):
+# - Long-haul HSR (rail_minutes >= 180, e.g. SHA<->PEK/PKX): 06:30-19:30
+# - Short-haul HSR (rail_minutes < 180, e.g. SHA<->HGH/NKG): 06:00-22:30
+HSR_LONG_HAUL_MIN_MINUTES: int = 180
+HSR_LONG_HAUL_WINDOW_LOCAL: tuple[tuple[int, int], tuple[int, int]] = ((6, 30), (19, 30))
+HSR_SHORT_HAUL_WINDOW_LOCAL: tuple[tuple[int, int], tuple[int, int]] = ((6, 0), (22, 30))
+
+
+def _hsr_china_tz() -> Any:
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo("Asia/Shanghai")
+    except Exception:
+        return timezone(timedelta(hours=8))
+
+
+def _hsr_operating_hours_for_rail_minutes(rail_minutes: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """Return ((open_h, open_m), (close_h, close_m)) in Asia/Shanghai local time for Chinese HSR."""
+    if int(rail_minutes) >= HSR_LONG_HAUL_MIN_MINUTES:
+        return HSR_LONG_HAUL_WINDOW_LOCAL
+    return HSR_SHORT_HAUL_WINDOW_LOCAL
+
+
+def _hsr_boarding_window_overlaps_operating_hours(
+    earliest_board_utc: datetime,
+    latest_board_utc: datetime,
+    rail_minutes: int,
+    *,
+    strict_latest_exclusive: bool = False,
+) -> tuple[bool, str | None]:
+    """Check whether [earliest_board_local, latest_board_local] in Asia/Shanghai overlaps realistic Chinese HSR hours.
+
+    Returns:
+      - (True, None) when an operating HSR departure slot overlaps the feasible boarding window.
+      - (False, 'TIME_BUDGET_INSUFFICIENT') when the boarding window itself is empty.
+      - (False, 'RAIL_OUTSIDE_OPERATING_HOURS') when time budget is non-empty but falls entirely outside
+        realistic Chinese HSR operating hours (06:30-19:30 for rail_minutes>=180, 06:00-22:30 for <180).
+    """
+    cn_tz = _hsr_china_tz()
+    earliest_loc = earliest_board_utc.astimezone(cn_tz)
+    latest_loc = latest_board_utc.astimezone(cn_tz)
+    if strict_latest_exclusive:
+        if latest_loc <= earliest_loc:
+            return False, "TIME_BUDGET_INSUFFICIENT"
+    else:
+        if latest_loc < earliest_loc:
+            return False, "TIME_BUDGET_INSUFFICIENT"
+
+    if (latest_loc - earliest_loc) >= timedelta(hours=24):
+        return True, None
+
+    (open_h, open_m), (close_h, close_m) = _hsr_operating_hours_for_rail_minutes(rail_minutes)
+    cur_date = earliest_loc.date()
+    end_date = latest_loc.date()
+    while cur_date <= end_date:
+        slot_start = datetime(cur_date.year, cur_date.month, cur_date.day, open_h, open_m, tzinfo=cn_tz)
+        slot_end = datetime(cur_date.year, cur_date.month, cur_date.day, close_h, close_m, tzinfo=cn_tz)
+        ov_start = max(earliest_loc, slot_start)
+        ov_end = min(latest_loc, slot_end)
+        if strict_latest_exclusive:
+            if ov_start < latest_loc and ov_start <= ov_end:
+                return True, None
+        else:
+            if ov_start <= ov_end:
+                return True, None
+        cur_date += timedelta(days=1)
+
+    return False, "RAIL_OUTSIDE_OPERATING_HOURS"
+
+
 def expand_origin_gateways(origins: list[str], *, max_added: int = 8) -> tuple[list[str], list[str]]:
     """Expand origin airports with optional nearby intercontinental & HSR hubs (opt-in feeder/self-positioning)."""
     base = [str(o).strip().upper() for o in origins if str(o).strip()]
@@ -4381,7 +4453,7 @@ def _build_short_wave_session_protocol(*, is_multi_day: bool = True) -> dict[str
         ],
         "phase_conditional_wave_audit_fields": {
             "GF_L1_AND_FOLLOWUP": [
-                "gf_batch_card_counts (each item: batch_id, batch_hubs, date, direction, total_cards, card_counts_by_hub; optional no_flights_confirmed on 0-card solo requery)",
+                "gf_batch_card_counts (each item: batch_id, batch_hubs, date, direction, total_cards, card_counts_by_hub; set no_flights_confirmed: true when a solo GF follow-up genuinely returns HTTP 200 'No options matching your search' / total_cards=0 so --strict-wave-gate closes the starved hub cleanly)",
             ],
             "TRIP_L1_L2": [
                 "trip_filter_reset_confirmed (MUST be true on every executed Trip.com wave)",
@@ -4389,6 +4461,28 @@ def _build_short_wave_session_protocol(*, is_multi_day: bool = True) -> dict[str
                 "trip_hubs_checked",
             ],
         },
+        "non_blocking_hygiene_warning_codes": [
+            "TRIP_BUDGET_EXCEEDED",
+            "TIMEOUT_RETRY_LIMIT_EXCEEDED",
+            "CAPTCHA_RETRY_FORBIDDEN",
+            "CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES",
+        ],
+        "non_blocking_hygiene_note": (
+            "TRIP_BUDGET_EXCEEDED, TIMEOUT_RETRY_LIMIT_EXCEEDED, and cross-wave CAPTCHA re-run checks "
+            "(CAPTCHA_RETRY_FORBIDDEN / CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES) are non-blocking hygiene_warnings / "
+            "disclosed notices in merge-quotes so legitimate manual/IP-switch reruns never deadlock; "
+            "AI runtime still strictly obeys zero-bypass CAPTCHA circuit-breaking."
+        ),
+        "gf_tier_reclassification": {
+            "tier2_major_hubs_promoted": ["BEG", "EDI", "NAP", "OPO", "OTP", "SAW", "SOF"],
+            "tier3_secondary_lcc_hubs_sample": ["BGY", "CRL", "HHN", "LTN", "ORY", "STN", "TRF", "TSF", "WMI"],
+        },
+        "trip_com_homepage_warmup_recommended": True,
+        "trip_com_homepage_warmup_url": "https://www.trip.com/flights/",
+        "trip_com_homepage_warmup_note": (
+            "Before opening Trip.com deep-link shortlist URLs, gently warm up once on https://www.trip.com/flights/ "
+            "to establish clean homepage cookies/locale (strictly zero-bypass: immediately circuit-break on any CAPTCHA)."
+        ),
         "preserve_runner_up_candidates_per_hub_date": True,
         "pass_v_best_between_waves": True,
         "forbid_wave_reset_captcha_retry": True,
@@ -5216,6 +5310,8 @@ def build_browser_verification_plan(
         "non_captcha_timeout_backoff_retry_once": True,
         "non_captcha_timeout_backoff_seconds": [15, 30],
         "trip_com_guaranteed_core_hubs_floor": True,
+        "trip_com_homepage_warmup_recommended": True,
+        "trip_com_homepage_warmup_url": "https://www.trip.com/flights/",
         "trip_com_max_noncore_feeders_per_trunk": max_noncore_per_trunk,
         "trip_com_decouple_l1_l2_from_l3_session": True,
         "trip_com_l1_l2_max_continuous_queries_before_l3": 24,
@@ -5231,12 +5327,13 @@ def build_browser_verification_plan(
         },
         "page_load_timeout_seconds": 30,
         "note": (
-            "POST-GF TARGETED TRIP.COM (<=20 hubs AND <=70 views): execute Google Flights tiered batches FIRST (Tier 1 mega-hubs <=2/batch, Tier 2 major hubs <=3/batch, Tier 3 secondary/LCC airports <=3/batch isolated to eliminate 300-card starvation), "
+            "POST-GF TARGETED TRIP.COM (<=20 hubs AND <=70 views): execute Google Flights tiered batches FIRST (Tier 1 mega-hubs <=2/batch, Tier 2 major hubs <=3/batch incl. EDI/OTP/OPO/NAP/SOF/BEG/SAW, Tier 3 secondary/LCC airports <=3/batch incl. LTN/STN/BGY/ORY/HHN/WMI/TRF/TSF/CRL isolated to eliminate 300-card starvation), "
             "then run `plan-trip-shortlist --base <search.json> --extra wave_*_gf.json` to rank (Kiwi+GF) Top-30 hubs + remaining EUROPE_CORE China-carrier hubs into <=20 hubs / <=70 total views (3-4 hubs/wave, auto-excluding secondary pure-LCCs HHN/BGY/LTN/STN/TRF/WMI/TSF/CRL unless explicitly requested); "
+            "before opening Trip.com deep-link shortlist URLs, a gentle one-time warmup on https://www.trip.com/flights/ is recommended (strictly zero-bypass on any CAPTCHA); "
             "open each GF batch's pre-encoded google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — "
             "lands straight on the expanded Cheapest tab while keeping Best tab 1 click away for nonstop baselines; "
             "GF 300-CARD STARVATION & NEAR-STARVATION GUARD (double protection): on Google Flights 'Cheapest' expanded view, ALWAYS tally returned card counts per batch hub, and whenever total cards hit >=295 and ANY batch hub has <=10 cards (0-card full starvation OR 1-10 card near-starvation), "
-            "MUST re-query the starved/near-starved hub(s) solo or in a 2-hub follow-up; "
+            "MUST re-query the starved/near-starved hub(s) solo or in a 2-hub follow-up (if a solo follow-up genuinely returns HTTP 200 'No options matching your search' / total_cards=0, set no_flights_confirmed: true in gf_batch_card_counts so --strict-wave-gate closes it cleanly); "
             "on Trip.com, ALWAYS verify/uncheck BOTH 'Nonstop' (Stops) AND 'Checked baggage' (clear all active filters) BEFORE reading bare-fare lowest, then toggle Checked baggage ON for checked-bag lowest and immediately uncheck again; "
             "ALWAYS read/select Standard Adult unrestricted Economy fares on BOTH Trip.com AND Airline Direct websites (NEVER mix restricted Student/Youth or 55+ Senior Group / Member-only promos into adult rankings); "
             "on short multi-day windows (<=4 days), click EVERY window date on Trip.com regardless of 7-day strip numbers; "
@@ -9327,9 +9424,10 @@ def search_multi_airport(
         cutoff_utc: datetime | None = None,
         depart_after_utc: datetime | None = None,
         min_layover_min: int = 180,
-    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool, int | None]:
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool, int | None, str | None]:
         """Pick the cheapest chronologically feasible (long_haul, feeder) pair enforcing self-transfer MCT (>=180m),
-        also competing against deterministic HSR rail feeders when defined for nearby domestic hubs (HGH/NKG/PEK/PKX).
+        also competing against deterministic HSR rail feeders when defined for nearby domestic hubs (HGH/NKG/PEK/PKX),
+        including realistic Chinese HSR operating departure windows (06:30-19:30 for >=180m, 06:00-22:30 for <180m).
 
         Symmetric:
           - direction == 'ORIGIN' (forward): feeder arrives at gateway BEFORE long_haul departs (+ >=180m).
@@ -9371,6 +9469,7 @@ def search_multi_airport(
 
         # Evaluate deterministic HSR rail feeder option if configured for this (metro, gateway)
         hsr_fd_template: dict[str, Any] | None = None
+        hsr_reject_reason: str | None = None
         if hsr_ref and lh_s:
             home_code = str(hsr_ref.get("home_iata") or "").strip().upper()
             gw_u = str(gateway or lh_s[0].get("gateway") or "").strip().upper()
@@ -9387,17 +9486,41 @@ def search_multi_airport(
                 "rail_minutes": rail_m,
                 "booking_url": "https://www.12306.cn/",
             }
-            for lh in lh_s:
+            for idx_lh, lh in enumerate(lh_s):
                 hsr_ok = True
+                rej_r: str | None = None
                 if direction == "ORIGIN" and depart_after_utc is not None:
                     dep_u_h = lh.get("_dep_utc")
-                    if dep_u_h is None or (dep_u_h - timedelta(minutes=rail_m + buf_m)) < depart_after_utc:
+                    if dep_u_h is None:
                         hsr_ok = False
-                if direction == "DEST" and cutoff_utc is not None:
+                        rej_r = "TIME_BUDGET_INSUFFICIENT"
+                    else:
+                        latest_b = dep_u_h - timedelta(minutes=rail_m + buf_m)
+                        hsr_ok, rej_r = _hsr_boarding_window_overlaps_operating_hours(
+                            depart_after_utc,
+                            latest_b,
+                            rail_m,
+                            strict_latest_exclusive=False,
+                        )
+                elif direction == "DEST" and cutoff_utc is not None:
                     arr_u = lh.get("_arr_utc")
-                    if arr_u is None or (arr_u + timedelta(minutes=rail_m + buf_m)) >= cutoff_utc:
+                    if arr_u is None:
                         hsr_ok = False
+                        rej_r = "TIME_BUDGET_INSUFFICIENT"
+                    else:
+                        earliest_b = arr_u + timedelta(minutes=buf_m)
+                        latest_b = cutoff_utc - timedelta(minutes=rail_m)
+                        hsr_ok, rej_r = _hsr_boarding_window_overlaps_operating_hours(
+                            earliest_b,
+                            latest_b,
+                            rail_m,
+                            strict_latest_exclusive=True,
+                        )
                 if not hsr_ok:
+                    if idx_lh == 0 and rej_r:
+                        hsr_reject_reason = rej_r
+                    elif hsr_reject_reason is None and rej_r:
+                        hsr_reject_reason = rej_r
                     continue
                 tot_h = float(lh["approx_cny"]) + hsr_cny
                 cand_h = (tot_h, float(buf_m))
@@ -9411,6 +9534,7 @@ def search_multi_airport(
                 _strip_gw_priv(best_pair[3]),
                 True,
                 int(round(best_pair[1])),
+                hsr_reject_reason if (best_pair[3] or {}).get("mode") != "HSR" else None,
             )
         if lh_s and fd_s and hsr_fd_template is not None:
             best_infeas_fd = (
@@ -9418,22 +9542,23 @@ def search_multi_airport(
                 if float(hsr_fd_template["approx_cny"]) < float(fd_s[0]["approx_cny"])
                 else _strip_gw_priv(fd_s[0])
             )
-            return _strip_gw_priv(lh_s[0]), best_infeas_fd, False, None
+            return _strip_gw_priv(lh_s[0]), best_infeas_fd, False, None, hsr_reject_reason
         if lh_s and fd_s:
-            return _strip_gw_priv(lh_s[0]), _strip_gw_priv(fd_s[0]), False, None
+            return _strip_gw_priv(lh_s[0]), _strip_gw_priv(fd_s[0]), False, None, hsr_reject_reason
         if lh_s and hsr_fd_template is not None:
-            return _strip_gw_priv(lh_s[0]), dict(hsr_fd_template), False, None
+            return _strip_gw_priv(lh_s[0]), dict(hsr_fd_template), False, None, hsr_reject_reason
         return (
             _strip_gw_priv(lh_s[0]) if lh_s else None,
             _strip_gw_priv(fd_s[0]) if fd_s else None,
             False,
             None,
+            hsr_reject_reason,
         )
 
     nearby_gateway_summary: list[dict[str, Any]] = []
     if origin_gateways_added and (gateway_origin_cands or gateway_origin_feeder_cands):
         for gw in origin_gateways_added:
-            go, gof, conn_ok, lay_m = _select_best_gateway_pair(
+            go, gof, conn_ok, lay_m, hsr_rej = _select_best_gateway_pair(
                 gateway_origin_cands.get(gw) or [],
                 gateway_origin_feeder_cands.get(gw) or [],
                 direction="ORIGIN",
@@ -9457,12 +9582,20 @@ def search_multi_airport(
                 }
                 if lay_m is not None:
                     gw_rec["layover_minutes"] = lay_m
+                    if hsr_rej == "RAIL_OUTSIDE_OPERATING_HOURS" and (gof or {}).get("mode") != "HSR":
+                        gw_rec["hsr_excluded_reason"] = "RAIL_OUTSIDE_OPERATING_HOURS"
                 elif comb is not None:
-                    gw_rec["feasibility_note"] = "⚠参考独立最低·需核对衔接时间"
+                    if hsr_rej == "RAIL_OUTSIDE_OPERATING_HOURS" and (gof or {}).get("mode") == "HSR":
+                        gw_rec["infeasible_reason"] = "RAIL_OUTSIDE_OPERATING_HOURS"
+                        gw_rec["feasibility_note"] = "⚠参考独立最低·高铁停运时段(RAIL_OUTSIDE_OPERATING_HOURS)"
+                    else:
+                        if hsr_rej == "RAIL_OUTSIDE_OPERATING_HOURS":
+                            gw_rec["hsr_excluded_reason"] = "RAIL_OUTSIDE_OPERATING_HOURS"
+                        gw_rec["feasibility_note"] = "⚠参考独立最低·需核对衔接时间"
                 nearby_gateway_summary.append(gw_rec)
     if dest_gateways_added and (gateway_dest_cands or gateway_feeder_cands):
         for gw in dest_gateways_added:
-            gd, gf, conn_ok, lay_m = _select_best_gateway_pair(
+            gd, gf, conn_ok, lay_m, hsr_rej_d = _select_best_gateway_pair(
                 gateway_dest_cands.get(gw) or [],
                 gateway_feeder_cands.get(gw) or [],
                 direction="DEST",
@@ -9486,8 +9619,16 @@ def search_multi_airport(
                 }
                 if lay_m is not None:
                     gw_rec_d["layover_minutes"] = lay_m
+                    if hsr_rej_d == "RAIL_OUTSIDE_OPERATING_HOURS" and (gf or {}).get("mode") != "HSR":
+                        gw_rec_d["hsr_excluded_reason"] = "RAIL_OUTSIDE_OPERATING_HOURS"
                 elif comb is not None:
-                    gw_rec_d["feasibility_note"] = "⚠参考独立最低·需核对衔接时间"
+                    if hsr_rej_d == "RAIL_OUTSIDE_OPERATING_HOURS" and (gf or {}).get("mode") == "HSR":
+                        gw_rec_d["infeasible_reason"] = "RAIL_OUTSIDE_OPERATING_HOURS"
+                        gw_rec_d["feasibility_note"] = "⚠参考独立最低·高铁停运时段(RAIL_OUTSIDE_OPERATING_HOURS)"
+                    else:
+                        if hsr_rej_d == "RAIL_OUTSIDE_OPERATING_HOURS":
+                            gw_rec_d["hsr_excluded_reason"] = "RAIL_OUTSIDE_OPERATING_HOURS"
+                        gw_rec_d["feasibility_note"] = "⚠参考独立最低·需核对衔接时间"
                 nearby_gateway_summary.append(gw_rec_d)
 
     if nearby_gateway_summary:
@@ -9873,6 +10014,7 @@ def watch_upstream_interfaces(
         for item in UPSTREAM_ECOSYSTEM_REPOS:
             r_slug = item["repo"]
             r_name = item["name"]
+            prev_sha = str((base_eco.get(r_name) or {}).get("latest_sha") or "")
             try:
                 st_r, b_r, _ = _http_request(
                     f"https://api.github.com/repos/{r_slug}/commits?per_page=1",
@@ -9894,7 +10036,6 @@ def watch_upstream_interfaces(
                         "message": c_msg,
                         "url": f"https://github.com/{r_slug}/commits",
                     }
-                    prev_sha = str((base_eco.get(r_name) or {}).get("latest_sha") or "")
                     if prev_sha and sha_short and prev_sha != sha_short:
                         drifts.append(
                             {
@@ -9904,10 +10045,34 @@ def watch_upstream_interfaces(
                                 "summary_en": f"Reference repo {r_slug} ({item['focus']}) updated {prev_sha} -> {sha_short} ({c_date}): {c_msg}",
                             }
                         )
+                elif st_r in (403, 429):
+                    eco_results[r_name] = {
+                        "repo": r_slug,
+                        "focus": item["focus"],
+                        "status": "RATE_LIMITED_UNAUTHENTICATED" if not gh_tok else "RATE_LIMITED",
+                        "http_status": st_r,
+                        "soft_degraded": True,
+                        "baseline_sha": prev_sha,
+                        "latest_sha": prev_sha,
+                        "hint": "Set GITHUB_TOKEN or GH_TOKEN to raise GitHub API quota from 60 to 5000 req/hr.",
+                    }
                 else:
                     eco_results[r_name] = {"repo": r_slug, "status": f"HTTP_{st_r}"}
             except Exception as exc:
-                eco_results[r_name] = {"repo": r_slug, "status": "ERROR", "error": str(exc)}
+                exc_code = getattr(exc, "code", None)
+                if exc_code in (403, 429) or re.search(r"\b(?:403|429)\b", str(exc)):
+                    eco_results[r_name] = {
+                        "repo": r_slug,
+                        "focus": item["focus"],
+                        "status": "RATE_LIMITED_UNAUTHENTICATED" if not gh_tok else "RATE_LIMITED",
+                        "http_status": int(exc_code) if exc_code in (403, 429) else (429 if re.search(r"\b429\b", str(exc)) else 403),
+                        "soft_degraded": True,
+                        "baseline_sha": prev_sha,
+                        "latest_sha": prev_sha,
+                        "hint": "Set GITHUB_TOKEN or GH_TOKEN to raise GitHub API quota from 60 to 5000 req/hr.",
+                    }
+                else:
+                    eco_results[r_name] = {"repo": r_slug, "status": "ERROR", "error": str(exc)}
     checks["ecosystem"] = eco_results
 
     has_drift = bool(drifts)

@@ -5981,9 +5981,9 @@ class TestCLISmoke(unittest.TestCase):
             self.assertEqual(mq_res["aliases_normalized"], 1, mq_res)
             self.assertEqual(mq_res["missing_evidence_count"], 1, mq_res)
             self.assertTrue(any("flat-fru-alias" in m for m in mq_res["missing_evidence"]), mq_res)
-            # Schema warning MUST fire for bad-single-2tks and missing evidence_path on BOOKING_CHECKED, and MUST NOT fire for ok-diy2-2tks or flat-bcn-l3
+            # Schema warning MUST fire for bad-single-2tks (auto-split) and missing evidence_path on BOOKING_CHECKED, and MUST NOT fire for ok-diy2-2tks or flat-bcn-l3
             sw = mq_res.get("schema_warnings") or []
-            self.assertIn("bad-single-2tks:SINGLE_STRUCTURE_MULTIPLE_TICKETS(2)", sw, sw)
+            self.assertIn("bad-single-2tks:SINGLE_MULTI_SELLER_AUTO_SPLIT(2)", sw, sw)
             self.assertIn("flat-rt-explicit:BOOKING_CHECKED_MISSING_EVIDENCE_PATH", sw, sw)
             self.assertFalse(any("ok-diy2-2tks" in w for w in sw), sw)
             self.assertFalse(any("flat-bcn-l3" in w for w in sw), sw)
@@ -6029,8 +6029,11 @@ class TestCLISmoke(unittest.TestCase):
             self.assertEqual(rt_it["legs"][1]["segments"][0]["operating_flight_no"], "MU710")
             self.assertEqual(rt_it["legs"][1]["segments"][0]["arr_local"], "2027-02-13T07:00:00")
 
-            # Verify bad-single-2tks did NOT silently drop either ticket!
-            self.assertEqual(len(by_id["bad-single-2tks"]["tickets"]), 2)
+            # Verify bad-single-2tks auto-split into separate SINGLE seller candidates without dropping either ticket!
+            self.assertIn("bad-single-2tks-seller1", by_id)
+            self.assertIn("bad-single-2tks-seller2", by_id)
+            self.assertEqual(by_id["bad-single-2tks-seller1"]["tickets"][0]["price_orig"], "3640")
+            self.assertEqual(by_id["bad-single-2tks-seller2"]["tickets"][0]["price_orig"], "3838")
 
             # End-to-end query verification: flat-bcn-l3 & flat-prg-align rank cleanly as BOOKING_CHECKED / REFRESHED!
             cfg_18 = {
@@ -9468,8 +9471,11 @@ class TestCLISmoke(unittest.TestCase):
             self.assertIn("UNINSPECTED_DATE_BELOW_VBEST(gf:VIE:2027-02-13)", bg_joined)
             self.assertIn("UNRESOLVED_DYNAMIC_LEAD(trip:SOF:2027-02-11)", bg_joined)
             self.assertIn("WAVE_AUDIT_MISSING(wave_missing_audit.json)", bg_joined)
-            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_trip:trip:LHR:2027-02-11)", bg_joined)
+            self.assertNotIn("CAPTCHA_RETRY_FORBIDDEN", bg_joined)
             hyg_joined = "\n".join(was_bad["hygiene_warnings"])
+            dg_joined = "\n".join(was_bad["disclosed_gaps"])
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_trip:trip:LHR:2027-02-11)", hyg_joined)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_trip:trip:LHR:2027-02-11)", dg_joined)
             self.assertIn("WAVE_CAPACITY_EXCEEDED(wave_01_gf:gf_batches=4>3)", hyg_joined)
             self.assertIn("WAVE_CAPACITY_EXCEEDED(wave_02_trip:trip_hubs=7>6)", hyg_joined)
             # Duplicate itinerary_id across waves must be deterministically disambiguated
@@ -9895,9 +9901,15 @@ class TestCLISmoke(unittest.TestCase):
             self.assertEqual(p_cap.returncode, 2, p_cap.stdout + p_cap.stderr)
             was_cap = json.loads(p_cap.stdout)["wave_audit_summary"]
             bg_cap = "\n".join(was_cap["blocking_gaps"])
-            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:TRIP:LHR:2027-02-11)", bg_cap)
-            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:cdg:2027-02-11)", bg_cap)
-            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:ams:2027-02-11)", bg_cap)
+            hyg_cap = "\n".join(was_cap["hygiene_warnings"])
+            dg_cap = "\n".join(was_cap["disclosed_gaps"])
+            self.assertNotIn("CAPTCHA_RETRY_FORBIDDEN", bg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:TRIP:LHR:2027-02-11)", hyg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:cdg:2027-02-11)", hyg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:ams:2027-02-11)", hyg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:TRIP:LHR:2027-02-11)", dg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:cdg:2027-02-11)", dg_cap)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_02_retry:trip:ams:2027-02-11)", dg_cap)
             self.assertIn("SPLIT_HUB_WINDOW_INCOMPLETE(GF:BUD/OUTBOUND)", bg_cap)
             self.assertIn("TRIP_FILTER_RESET_UNCONFIRMED(w_cap1.json)", bg_cap)  # P1-2 multi-audit seller Trip check!
             self.assertTrue(any("trip:AMS:2027-02-11" in dg for dg in was_cap["disclosed_gaps"]))
@@ -10074,12 +10086,17 @@ class TestCLISmoke(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(p_r2_b.returncode, 2, p_r2_b.stdout + p_r2_b.stderr)
-            bg_r2 = "\n".join(json.loads(p_r2_b.stdout)["wave_audit_summary"]["blocking_gaps"])
+            was_r2 = json.loads(p_r2_b.stdout)["wave_audit_summary"]
+            bg_r2 = "\n".join(was_r2["blocking_gaps"])
+            hyg_r2 = "\n".join(was_r2["hygiene_warnings"])
+            dg_r2 = "\n".join(was_r2["disclosed_gaps"])
             self.assertIn("UNRESOLVED_GF_STARVED_HUB(WAW@2027-02-11/OUTBOUND)", bg_r2)
             self.assertIn("UNRESOLVED_GF_STARVED_HUB(MXP@2027-02-11/OUTBOUND)", bg_r2)
             self.assertNotIn("PVG@2027-02-11", bg_r2)
             self.assertIn("UNRESOLVED_GF_STARVED_HUB(GVA@2027-02-11/OUTBOUND)", bg_r2)
-            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_01b_retry:trip:CDG:2027-02-11)", bg_r2)
+            self.assertNotIn("CAPTCHA_RETRY_FORBIDDEN", bg_r2)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_01b_retry:trip:CDG:2027-02-11)", hyg_r2)
+            self.assertIn("CAPTCHA_RETRY_FORBIDDEN(wave_01b_retry:trip:CDG:2027-02-11)", dg_r2)
             self.assertIn("WAVE_AUDIT_INVALID_FIELD(wave_01_a:multi_day_window_complete)", bg_r2)
 
             # R2-P1-2 isolated check: fatal_schema_errors ALONE (with 100% clean wave_audit and 0 missing_evidence) flips gate_status to BLOCKED_BY_GAPS
@@ -10914,7 +10931,11 @@ class TestCLISmoke(unittest.TestCase):
             self.assertTrue(any("xroute-mu:NO_BASE_MATCH" in w for w in sbad["alignment_warnings"]), sbad["alignment_warnings"])
             self.assertTrue(any("no-ccy-sh:MISSING_TICKET_PRICE_OR_CURRENCY" in w for w in sbad["schema_warnings"]), sbad["schema_warnings"])
             bg_b = sbad["wave_audit_summary"]["blocking_gaps"]
-            self.assertTrue(any("CAPTCHA_RETRY_FORBIDDEN" in g for g in bg_b), bg_b)
+            hyg_b = sbad["wave_audit_summary"]["hygiene_warnings"]
+            dg_b = sbad["wave_audit_summary"]["disclosed_gaps"]
+            self.assertFalse(any("CAPTCHA_RETRY_FORBIDDEN" in g for g in bg_b), bg_b)
+            self.assertTrue(any("CAPTCHA_RETRY_FORBIDDEN" in g for g in hyg_b), hyg_b)
+            self.assertTrue(any("CAPTCHA_RETRY_FORBIDDEN" in g for g in dg_b), dg_b)
             self.assertTrue(any("UNRESOLVED_GF_STARVED_HUB(FRA" in g for g in bg_b), bg_b)
             self.assertTrue(any("GF_BATCH_CARD_COUNTS_MISSING(wave_04_bad_exp)" in g for g in bg_b), bg_b)
             self.assertTrue(any("UNRESOLVED_DYNAMIC_LEAD(GF:OTP: 2027-02-05)" in g for g in bg_b), bg_b)
@@ -11270,10 +11291,10 @@ class TestCLISmoke(unittest.TestCase):
             self.assertEqual(p_v.returncode, 2)
             sv = json.loads(p_v.stdout)
             bg_v = "\n".join(sv["wave_audit_summary"]["blocking_gaps"])
+            hyg_v = "\n".join(sv["wave_audit_summary"]["hygiene_warnings"])
+            dg_v = "\n".join(sv["wave_audit_summary"]["disclosed_gaps"])
             for tok in (
                 "CAPTCHA_SAME_WAVE_CONTRADICTION",
-                "CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES",
-                "TIMEOUT_RETRY_LIMIT_EXCEEDED",
                 "MULTI_DAY_WINDOW_INCOMPLETE(wave_01_v)",
                 "UNRESOLVED_DYNAMIC_LEAD(GF : OTP : 2027-02-05)",
                 "TRIP_STANDARD_ADULT_UNCONFIRMED(wave_01_v)",
@@ -11281,6 +11302,11 @@ class TestCLISmoke(unittest.TestCase):
                 "EMPTY_LEG_SEGMENTS",
             ):
                 self.assertIn(tok, bg_v, f"Missing {tok} in blocking_gaps:\n{bg_v}")
+            self.assertNotIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES", bg_v)
+            self.assertNotIn("TIMEOUT_RETRY_LIMIT_EXCEEDED", bg_v)
+            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES", hyg_v)
+            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES", dg_v)
+            self.assertIn("TIMEOUT_RETRY_LIMIT_EXCEEDED", hyg_v)
             self.assertTrue(any("sh-06:NO_BASE_MATCH" in w for w in sv["alignment_warnings"]), sv["alignment_warnings"])
 
     def test_45_r3_p0_and_severe_p1_regressions(self) -> None:
@@ -11434,10 +11460,16 @@ class TestCLISmoke(unittest.TestCase):
                 [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base_p), "--extra", str(w_t2), "--extra", str(w_l3), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_cs.json")],
                 capture_output=True, text=True, encoding="utf-8",
             )
-            self.assertEqual(p_cs.returncode, 2)
-            bg_cs = "\n".join(json.loads(p_cs.stdout)["wave_audit_summary"]["blocking_gaps"])
-            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES(wave_01_l3:TRIP:l3:MU563+VN19:2027-02-05)", bg_cs)
-            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES(wave_01_l3:TRIP:trip:OTP:2027-02-05)", bg_cs)
+            self.assertEqual(p_cs.returncode, 0, p_cs.stdout + p_cs.stderr)
+            was_cs = json.loads(p_cs.stdout)["wave_audit_summary"]
+            self.assertEqual(was_cs["gate_status"], "PASS_WITH_DISCLOSED_GAPS")
+            self.assertEqual(was_cs["blocking_gaps"], [])
+            hyg_cs = "\n".join(was_cs["hygiene_warnings"])
+            dg_cs = "\n".join(was_cs["disclosed_gaps"])
+            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES(wave_01_l3:TRIP:l3:MU563+VN19:2027-02-05)", hyg_cs)
+            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES(wave_01_l3:TRIP:trip:OTP:2027-02-05)", hyg_cs)
+            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES(wave_01_l3:TRIP:l3:MU563+VN19:2027-02-05)", dg_cs)
+            self.assertIn("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES(wave_01_l3:TRIP:trip:OTP:2027-02-05)", dg_cs)
 
             # 5b. airchina.com.cn CAPTCHA must NOT block ceair.com.cn; protected BOOKING_CHECKED segment survives approximate_intermediate_times=True; arrive_before prunes 18:00; gaps enter coverage!
             w_ok = root / "wave_01_l3_ok.json"
@@ -11784,7 +11816,10 @@ class TestCLISmoke(unittest.TestCase):
                 capture_output=True, text=True, encoding="utf-8",
             )
             self.assertEqual(p_cap.returncode, 2)
-            self.assertTrue(any("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES" in g for g in json.loads(p_cap.stdout)["wave_audit_summary"]["blocking_gaps"]))
+            was_cap46 = json.loads(p_cap.stdout)["wave_audit_summary"]
+            self.assertFalse(any("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES" in g for g in was_cap46["blocking_gaps"]))
+            self.assertTrue(any("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES" in g for g in was_cap46["hygiene_warnings"]))
+            self.assertTrue(any("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES" in g for g in was_cap46["disclosed_gaps"]))
 
     def test_47_r5_closure_regressions(self) -> None:
         """Round 5 closure regressions covering all 5 P0 + 4 P1 findings."""
@@ -12001,8 +12036,12 @@ class TestCLISmoke(unittest.TestCase):
                 [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(m_ce1), "--extra", str(w_ce2), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_ce2.json")],
                 capture_output=True, text=True, encoding="utf-8",
             )
-            self.assertEqual(p_ce2.returncode, 2)
-            self.assertTrue(any("DOMAIN:CEAIR.COM" in g for g in json.loads(p_ce2.stdout)["wave_audit_summary"]["blocking_gaps"]))
+            self.assertEqual(p_ce2.returncode, 0, p_ce2.stdout + p_ce2.stderr)
+            was_ce2 = json.loads(p_ce2.stdout)["wave_audit_summary"]
+            self.assertEqual(was_ce2["gate_status"], "PASS_WITH_DISCLOSED_GAPS")
+            self.assertEqual(was_ce2["blocking_gaps"], [])
+            self.assertTrue(any("DOMAIN:CEAIR.COM" in g for g in was_ce2["hygiene_warnings"]))
+            self.assertTrue(any("DOMAIN:CEAIR.COM" in g for g in was_ce2["disclosed_gaps"]))
 
             # Round 6 additions: single-day RT wrong date rejected; RADAR_ROUNDTRIP SYD rejected; airline:MU101 blocks airline:MU102; PVG-MAD doesn't cover NKG->MAD
             bad_fr_it = {
@@ -12039,8 +12078,12 @@ class TestCLISmoke(unittest.TestCase):
                 [sys.executable, "-B", "-X", "utf8", str(cli_path), "merge-quotes", "--base", str(base47), "--extra", str(w_mu1), "--extra", str(w_mu2), "--require-wave-audit", "--strict-wave-gate", "--output", str(root / "m_mu.json")],
                 capture_output=True, text=True, encoding="utf-8",
             )
-            self.assertEqual(p_mu.returncode, 2)
-            self.assertTrue(any("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES" in g for g in json.loads(p_mu.stdout)["wave_audit_summary"]["blocking_gaps"]))
+            self.assertEqual(p_mu.returncode, 0, p_mu.stdout + p_mu.stderr)
+            was_mu = json.loads(p_mu.stdout)["wave_audit_summary"]
+            self.assertEqual(was_mu["gate_status"], "PASS_WITH_DISCLOSED_GAPS")
+            self.assertEqual(was_mu["blocking_gaps"], [])
+            self.assertTrue(any("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES" in g for g in was_mu["hygiene_warnings"]))
+            self.assertTrue(any("CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES" in g for g in was_mu["disclosed_gaps"]))
 
 
 if __name__ == "__main__":

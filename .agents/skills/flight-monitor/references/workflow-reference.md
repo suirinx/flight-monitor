@@ -8,7 +8,7 @@
   - 默认 `--providers fast`（Kiwi / Ryanair / Wizz Air；跨洲航段自动跳过 Ryanair/Wizz Air 空跑）。
   - 区域预设：`EUROPE`（39 城含 `ORY/GVA/LTN`）、`EUROPE_CORE`（16 城速查）等；正/反向大区单程均双向对称支持 3 次全区雷达置顶、同城都市圈合并（`PVG+SHA`→`Shanghai`）、动态前 16 城往返（`--max-roundtrip-hubs 16|all`）。
   - 精确多日窗：`--depart-end` / `--return-end` **默认开启 `--per-day`**（逐日独立满配额查询，可用 `--no-per-day` 关闭）。
-  - 周边洲际与 1h 高铁门户扩展：`--expand-gateways` / `--expand-origin-gateways` / `--expand-dest-gateways`（**默认关闭**；上海覆盖 `HKG/ICN/XMN/CAN/PEK/PKX/HGH/NKG` 8 城，其中 `HGH/NKG` 走确定性高铁参考、`PEK/PKX` 高铁与航空择优，受 `depart_after_utc`/`arr_cutoff_utc` + 高铁耗时 + 缓冲约束；开启后 39 城多日海选约需 **10–15 分钟**，关闭约 4–8 分钟）。
+  - 周边洲际与 1h 高铁门户扩展：`--expand-gateways` / `--expand-origin-gateways` / `--expand-dest-gateways`（**默认关闭**；上海覆盖 `HKG/ICN/XMN/CAN/PEK/PKX/HGH/NKG` 8 城，其中 `HGH/NKG` 走确定性高铁参考、`PEK/PKX` 高铁与航空择优，受 `depart_after_utc`/`arr_cutoff_utc` + 高铁耗时 + 缓冲 + **中国高铁真实运营发车窗约束**〔长途 `rail_min ≥ 180` 为 `06:30–19:30`、短途 `< 180` 为 `06:00–22:30` `Asia/Shanghai`，停运时段标 `RAIL_OUTSIDE_OPERATING_HOURS` 而不丢弃可行航空衔接〕；开启后 39 城多日海选约需 **10–15 分钟**，关闭约 4–8 分钟）。
   - 最早出发 / 最晚抵达硬截止：传 `--depart-after <ISO> --depart-tz <IANA>` 与 `--arrive-before <ISO> --arrive-tz <IANA>`，在 `search` / `merge-quotes` / `query` 三层同步拦截并记录 `cutoff_audit`。
   - Google Flights 币种容错与 Explore 城市编码：默认 `--gf-currency auto`（省略 `&curr=` 防海外/云端 IP 触发 `"Oops"`，同步生成无 `&curr=` 的 `url_fallback`）；`build_google_explore_url()` 自动将单机场城市名（如 `Hangzhou→HGH`、`Nanjing→NKG`、`Hong Kong→HKG`）映为 3 字母 IATA 走 `tfs=`，其余未验证 MID 城市安全回退 `?q=...`，绝不静默生成无效 `type=1` Protobuf。
   - **后置精准 Trip.com 短名单规划（`.\fcli.ps1 plan-trip-shortlist`）**：在 Google Flights 全波完成后运行 `plan-trip-shortlist --base <search.json> --extra wave_*_gf.json [--max-hubs 20] [--max-views 70] [--include-hubs <IATA>] [--output trip_plan.json]`，确定性融合 Kiwi + GF 实测低价生成 `(Kiwi+GF) Top-30 → 剩余 EUROPE_CORE` 清单，大区自动剔除非显式次级纯廉航（`HHN/BGY/LTN/STN/TRF/WMI/TSF/CRL`），硬控 **`≤20 城` 且 `≤70 次视图`**（按 3–4 城/微波次分组并预生成 ≤4 天逐日直链）。
@@ -29,11 +29,11 @@
 
 ### 2.1 Google Flights 核价规则（先全量执行）
 1. **直达预编码直链**：优先打开 `google_flights_batches[].google_flights_url`（含 `tfs=` + `&tfu=EgoIABABGAAgAigB`，直达展开态 `Cheapest`；2–4 天短单程或 ≤9 组合往返同步预生成 `google_flights_urls_by_date`）。遇 `"Oops"` 切换无币种 `url_fallback`。
-2. **三档分编 + 300 卡片近饿死双保险**：按客流量严格分三档建批（**Tier 1 超大枢纽 ≤2 城/批**如 `LHR/CDG/FRA/AMS/MAD/BCN/FCO/MXP/IST/MUC`；**Tier 2 主流核心 ≤3 城/批**；**Tier 3 次级/廉航机场独立 ≤3 城/批**如 `OTP/SOF/BEG/SAW/STN/LTN/BGY/OPO/NAP/EDI`，严禁与 Tier 1/2 混编）+ 目的/出发用城市实体名，从源头避免触及 300 卡上限；同时保留双保险——读取时统计各机场卡片数，**总卡片 ≥295 且批内任一机场返回 ≤10 张卡片（含 0 卡与 1–10 卡），必须单独或两两补查该机场**。
+2. **三档分编 + 300 卡片近饿死双保险**：按客流量严格分三档建批（**Tier 1 超大枢纽 ≤2 城/批**如 `LHR/CDG/FRA/AMS/MAD/BCN/FCO/MXP/IST/MUC`；**Tier 2 主流核心 ≤3 城/批**，含 `EDI/OTP/OPO/NAP/SOF/BEG/SAW` 等中高流量枢纽；**Tier 3 次级/廉航机场独立 ≤3 城/批**，如 `LTN/STN/BGY/ORY/HHN/WMI/TRF/TSF/CRL` 等低流量纯廉航/黑马机场，严禁与 Tier 1/2 混编）+ 目的/出发用城市实体名，从源头避免触及 300 卡上限；同时保留双保险——读取时统计各机场卡片数，**总卡片 ≥295 且批内任一机场返回 ≤10 张卡片（含 0 卡与 1–10 卡），必须单独或两两补查该机场**。若单机场补查返回 HTTP 200 真实无航班（`"No options matching your search"` / `total_cards: 0`），**须在该条 `gf_batch_card_counts` 中设置 `"no_flights_confirmed": true`**，以便 `--strict-wave-gate` 干净闭环该饿死机场。
 3. **禁用外链跳转**：严禁经 Google Flights `/travel/clk/f` 跳转（易 404/卡死），L3 直访航司官网或核价目标。
 
 ### 2.2 后置精准 Trip.com 核价与防风控规则（GF 完成后执行）
-1. **后置时机与双硬上限（`≤20 城` 且 `≤70 次视图`）**：在 Kiwi + Google Flights 全波完成后运行 `.\fcli.ps1 plan-trip-shortlist --base <search.json> --extra wave_*_gf.json`，优先级为 **`(Kiwi+GF) Top-30 枢纽 → 剩余 EUROPE_CORE 中资核心门户`**（共享同一最长/跨洲主干航段的非核心接驳机场上限 **≤3 个**），大区（`>12` 城）自动剔除非用户显式指定的次级纯廉航机场（`HHN/BGY/LTN/STN/TRF/WMI/TSF/CRL`，该类机场已由 Kiwi/Ryanair/Wizz Air/GF 全覆盖），按 `min(20, floor(70 / window_days))` 动态封顶（如 1–3 天窗 ≤20 城、4 天窗 `17 城 × 4 天 = 68 次`），每波 **3–4 城**。
+1. **后置时机与双硬上限（`≤20 城` 且 `≤70 次视图`）**：在 Kiwi + Google Flights 全波完成后运行 `.\fcli.ps1 plan-trip-shortlist --base <search.json> --extra wave_*_gf.json`，优先级为 **`(Kiwi+GF) Top-30 枢纽 → 剩余 EUROPE_CORE 中资核心门户`**（共享同一最长/跨洲主干航段的非核心接驳机场上限 **≤3 个**），大区（`>12` 城）自动剔除非用户显式指定的次级纯廉航机场（`HHN/BGY/LTN/STN/TRF/WMI/TSF/CRL`，该类机场已由 Kiwi/Ryanair/Wizz Air/GF 全覆盖），按 `min(20, floor(70 / window_days))` 动态封顶（如 1–3 天窗 ≤20 城、4 天窗 `17 城 × 4 天 = 68 次`），每波 **3–4 城**。打开 Trip.com 深链短名单前，**建议先轻度访问一次 `https://www.trip.com/flights/` 首页预热会话 Cookie/语言环境**（仅轻度预热，遇任何 CAPTCHA 仍严格零绕过立即熔断）。
 2. **筛选全复位**：每次切城/切日读裸票前必须确认取消勾选 **`Nonstop`（仅直飞）** 与 **`Checked baggage`（含托运）**；读完含托运价后立即复位。
 3. **短窗全点 + 异常守卫 + 成人标准价**：
    - 窗口 **≤4 天** 一律逐日点开全部日期并下滚主列表确认本机场最低价（防 7 日条缓存过期）；
@@ -61,7 +61,8 @@
 2. **硬门禁 ① · 单机场多日窗口原子不拆**：同一机场/GF 批次的完整多日日期窗口（Valid-vs-Valid 分支定界）必须在同一波次内查完并标记 `multi_day_window_complete: true`；跨波由主代理透传当前全局合规最低价 `V_best` 与未清缺口。纯 `EXPLORE` 雷达波（只看单中心日）自动豁免 `MULTI_DAY_WINDOW_UNCONFIRMED`；全部计划单元均遭终态阻断（`BLOCKED_BY_CAPTCHA` / `BLOCKED_BY_LOGIN_WALL` / `TIMEOUT_RETRY_EXHAUSTED`）且 `checked_units == []` 的空查波自动豁免 `MULTI_DAY_WINDOW_INCOMPLETE`（杜绝与禁重试死锁）。
 3. **硬门禁 ② · 每波强制输出 `wave_audit` 并在 `merge-quotes` 做确定性缺口门禁**：
    - 通用必填字段：`wave_id`、`phase`（`GF_L1` / `GF_FOLLOWUP` / `EXPLORE` / `TRIP_L1` / `L3_CHECKOUT` 等）、`planned_units`、`checked_units`、`blocked_or_failed_units`（`{"unit": "...", "reason": "BLOCKED_BY_CAPTCHA|BLOCKED_BY_LOGIN_WALL|BLOCKED_BY_ACCESS_DENIED|RATE_LIMITED|TIMEOUT|TIMEOUT_RETRY_EXHAUSTED|..."}`）、`multi_day_window_complete`、`dynamic_leads`（**仅放机器可解析单元键**如 `"GF:OTP:2027-02-05"` 或 `{"unit": "...", "status": "OPEN"}`；自由说明文本一律放顶层 `"notes"`，误放 `dynamic_leads` 将出 `DYNAMIC_LEAD_PROSE_NOTE` 卫生告警而不阻断）；按阶段必填字段：GF 波次必带 `gf_batch_card_counts`，**已执行的 Trip.com L1/L2 波次必带 `trip_filter_reset_confirmed: true` 与 `trip_standard_adult_confirmed: true`**（全终态阻断空查波自动豁免）。
-   - `merge-quotes --align-schedule-from-base --require-wave-audit --strict-wave-gate` 自动拦截阻断缺口与致命 schema 错漏（退出码 `2`）：① 未查计划单元 `UNCHECKED_PLANNED_UNIT`；② GF 缺失/非法卡数统计或同 `(hub, date, direction)` 下 `total_cards ≥ 295` 且单机场 `≤ 10` 卡未由非饱和有效波次补齐的 `UNRESOLVED_GF_STARVED_HUB`；③ Trip.com 波次未确认清筛选或成人标准价 `TRIP_FILTER_RESET_UNCONFIRMED` / `TRIP_STANDARD_ADULT_UNCONFIRMED`；④ 多日窗未闭环 `MULTI_DAY_WINDOW_INCOMPLETE` / `MULTI_DAY_WINDOW_UNCONFIRMED` / `UNINSPECTED_DATE_BELOW_VBEST` / `SPLIT_HUB_WINDOW_INCOMPLETE`；⑤ 未跟进结构化动态线索 `UNRESOLVED_DYNAMIC_LEAD`；⑥ 缺失/空/非法审计块或字段；⑦ L3 无截图路径或 0 字节/缺失文件 `L3_MISSING_EVIDENCE_PATH` / `L3_EVIDENCE_FILE_MISSING_OR_EMPTY`；⑧ 跨波重查已熔断真 CAPTCHA 单元的 `CAPTCHA_RETRY_FORBIDDEN`（仅对真 CAPTCHA/反爬生效，`LOGIN_WALL` 切国际站 POS 放行）、未重试瞬时故障 `UNRESOLVED_FAILED_UNIT` 及 `fatal_schema_errors`。
+   - `merge-quotes --align-schedule-from-base --require-wave-audit --strict-wave-gate` 自动拦截核心零漏价阻断缺口与致命 schema 错漏（退出码 `2`）：① 未查计划单元 `UNCHECKED_PLANNED_UNIT`；② GF 缺失/非法卡数统计或同 `(hub, date, direction)` 下 `total_cards ≥ 295` 且单机场 `≤ 10` 卡未由非饱和有效波次补齐的 `UNRESOLVED_GF_STARVED_HUB`（单机场补查若真实返回 HTTP 200 `"No options matching your search"` / `total_cards: 0`，须在该条 `gf_batch_card_counts` 设置 **`"no_flights_confirmed": true`** 即可干净闭环，否则将提示未确认无票）；③ Trip.com 波次未确认清筛选或成人标准价 `TRIP_FILTER_RESET_UNCONFIRMED` / `TRIP_STANDARD_ADULT_UNCONFIRMED`；④ 多日窗未闭环 `MULTI_DAY_WINDOW_INCOMPLETE` / `MULTI_DAY_WINDOW_UNCONFIRMED` / `UNINSPECTED_DATE_BELOW_VBEST` / `SPLIT_HUB_WINDOW_INCOMPLETE`；⑤ 未跟进结构化动态线索 `UNRESOLVED_DYNAMIC_LEAD`；⑥ 缺失/空/非法审计块或字段；⑦ L3 无截图路径或 0 字节/缺失文件 `L3_MISSING_EVIDENCE_PATH` / `L3_EVIDENCE_FILE_MISSING_OR_EMPTY`；⑧ 未重试瞬时故障 `UNRESOLVED_FAILED_UNIT` 及 `fatal_schema_errors`。
+   - **非阻断卫生告警与披露提示（不死锁合账）**：`TRIP_BUDGET_EXCEEDED`（超过 20 城 / 70 视图预算）、`TIMEOUT_RETRY_LIMIT_EXCEEDED`（超时重试超限）及跨波 `CAPTCHA` 重查检查（`CAPTCHA_RETRY_FORBIDDEN` / `CAPTCHA_SOURCE_RETRIED_ACROSS_WAVES`）均记录为**非阻断 `hygiene_warnings` / `disclosed_gaps` 提示**，避免人工补查或切换网络后合账死锁；**AI 运行时仍严格遵守 CAPTCHA 零绕过熔断红线**（遇真 CAPTCHA 严禁破解、点击、等待消解或换波重试；`LOGIN_WALL` 切国际站 POS 正常放行）。
 4. **硬门禁 ③ · 控波次容量 + 保留次优合规候选**：每波容量推荐为 **多日窗 GF ≤2 批（≤8–9 页；单日 ≤3 批，卫生告警阈值保持 >3 批防单日噪音）**、**后置 Trip.com 3–4 城/波**、**L3 1–2 条/波**；每个机场/日期须保留前 N 条不同航班结构（含满足及临界硬截止/签证/非甩尾约束的次优候选）。
 5. **硬门禁 ④ · L1/L2 与 L3 彻底分波 + L3 即时收图核验**：L3 必须独立成波且每波仅 **1–2 条**，每条完成后立即校验 `BROWSER_HOST_FACTS` 截图路径非空并拷贝至 `evidence/<run_id>/`。
 6. **硬门禁 ⑤ · 跨波航司冷却账本 + 严禁换波绕过 CAPTCHA**：主代理维护跨波航司官网 L3 域名穿插与同航司 `≥8–10s` 冷却时间戳；遇真 CAPTCHA/反爬挑战立即熔断写入 `blocked_or_failed_units` 并如实披露于 `disclosed_gaps`，**严禁重开新波次短会话重试同一受阻源**。
@@ -74,7 +75,10 @@
     "planned_units": ["gf:b1:2027-02-05"],
     "checked_units": ["gf:b1:2027-02-05"],
     "blocked_or_failed_units": [],
-    "gf_batch_card_counts": [{"batch_id": "b1", "batch_hubs": ["LHR", "MAD"], "date": "2027-02-05", "direction": "OUTBOUND", "total_cards": 180, "card_counts_by_hub": {"LHR": 100, "MAD": 80}}],
+    "gf_batch_card_counts": [
+      {"batch_id": "b1", "batch_hubs": ["LHR", "MAD"], "date": "2027-02-05", "direction": "OUTBOUND", "total_cards": 180, "card_counts_by_hub": {"LHR": 100, "MAD": 80}},
+      {"batch_id": "b_solo_ory", "batch_hubs": ["ORY"], "date": "2027-02-05", "direction": "OUTBOUND", "total_cards": 0, "card_counts_by_hub": {"ORY": 0}, "no_flights_confirmed": true}
+    ],
     "multi_day_window_complete": true,
     "dynamic_leads": []
   },
