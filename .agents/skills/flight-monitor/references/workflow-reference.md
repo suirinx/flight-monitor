@@ -29,7 +29,7 @@
 
 ### 2.1 Google Flights 核价规则（先全量执行）
 1. **直达预编码直链**：优先打开 `google_flights_batches[].google_flights_url`（含 `tfs=` + `&tfu=EgoIABABGAAgAigB`，直达展开态 `Cheapest`；2–4 天短单程或 ≤9 组合往返同步预生成 `google_flights_urls_by_date`）。遇 `"Oops"` 切换无币种 `url_fallback`。
-2. **三档分编 + 300 卡片近饿死双保险**：按客流量严格分三档建批（**Tier 1 超大枢纽 ≤2 城/批**如 `LHR/CDG/FRA/AMS/MAD/BCN/FCO/MXP/IST/MUC`；**Tier 2 主流核心 ≤3 城/批**，含 `EDI/OTP/OPO/NAP/SOF/BEG/SAW` 等中高流量枢纽；**Tier 3 次级/廉航机场独立 ≤3 城/批**，如 `LTN/STN/BGY/ORY/HHN/WMI/TRF/TSF/CRL` 等低流量纯廉航/黑马机场，严禁与 Tier 1/2 混编）+ 目的/出发用城市实体名，从源头避免触及 300 卡上限；同时保留双保险——读取时统计各机场卡片数，**总卡片 ≥295 且批内任一机场返回 ≤10 张卡片（含 0 卡与 1–10 卡），必须单独或两两补查该机场**。若单机场补查返回 HTTP 200 真实无航班（`"No options matching your search"` / `total_cards: 0`），**须在该条 `gf_batch_card_counts` 中设置 `"no_flights_confirmed": true`**，以便 `--strict-wave-gate` 干净闭环该饿死机场。
+2. **三档分编 + 300 卡片近饿死双保险**：按客流量严格分三档建批（**Tier 1 超大枢纽 ≤2 城/批**如 `LHR/CDG/FRA/AMS/MAD/BCN/FCO/MXP/IST/MUC`；**Tier 2 主流核心 ≤3 城/批**，含 `EDI/OTP/OPO/NAP/BEG/SAW` 等中高流量枢纽；**Tier 3 次级/廉航机场独立 ≤3 城/批**，如 `LTN/STN/BGY/ORY/SOF/HHN/WMI/TRF/TSF/CRL` 等低流量纯廉航/黑马机场，严禁与 Tier 1/2 混编）+ 目的/出发用城市实体名，从源头避免触及 300 卡上限；同时保留双保险——读取时统计各机场卡片数，**总卡片 ≥295 且批内任一机场返回 ≤10 张卡片（含 0 卡与 1–10 卡），必须单独或两两补查该机场**。若单机场补查返回 HTTP 200 真实无航班（`"No options matching your search"` / `total_cards: 0`），**须在该条 `gf_batch_card_counts` 中设置 `"no_flights_confirmed": true`**，以便 `--strict-wave-gate` 干净闭环该饿死机场。
 3. **禁用外链跳转**：严禁经 Google Flights `/travel/clk/f` 跳转（易 404/卡死），L3 直访航司官网或核价目标。
 
 ### 2.2 后置精准 Trip.com 核价与防风控规则（GF 完成后执行）

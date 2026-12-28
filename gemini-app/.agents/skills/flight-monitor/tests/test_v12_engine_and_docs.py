@@ -46,10 +46,11 @@ class TestV12EngineAndDocsGeminiApp(unittest.TestCase):
     """Verify all 4 core-engine v1.2 deliverables on the Gemini App edition."""
 
     def test_01_gf_three_tier_reclassification(self) -> None:
-        promoted_to_t2 = ("EDI", "OTP", "OPO", "NAP", "SOF", "BEG", "SAW")
-        ultra_lcc_t3 = ("LTN", "STN", "BGY", "HHN", "WMI", "TRF", "TSF", "CRL", "ORY")
+        promoted_to_t2 = ("EDI", "OTP", "OPO", "NAP", "BEG", "SAW")
+        ultra_lcc_t3 = ("LTN", "STN", "BGY", "HHN", "WMI", "TRF", "TSF", "CRL", "ORY", "SOF")
 
         self.assertIn("ORY", se.GF_TIER3_SECONDARY_LCC_HUBS)
+        self.assertIn("SOF", se.GF_TIER3_SECONDARY_LCC_HUBS)
         for hub in promoted_to_t2:
             self.assertNotIn(hub, se.GF_TIER3_SECONDARY_LCC_HUBS, f"{hub} must leave Tier 3")
             self.assertNotIn(hub, se.GF_TIER1_MEGA_HUBS, f"{hub} must stay in Tier 2, not Tier 1")
@@ -66,7 +67,7 @@ class TestV12EngineAndDocsGeminiApp(unittest.TestCase):
         self.assertEqual(set(hub_to_tier.keys()), set(se.REGION_PRESETS["EUROPE"]))
         for hub in promoted_to_t2:
             self.assertEqual(hub_to_tier[hub], "TIER2_MAJOR", f"{hub} should be TIER2_MAJOR")
-        for hub in ("ORY", "STN", "LTN", "BGY"):
+        for hub in ("ORY", "SOF", "STN", "LTN", "BGY"):
             self.assertEqual(hub_to_tier[hub], "TIER3_SECONDARY_LCC", f"{hub} should be TIER3_SECONDARY_LCC")
 
         bvp_fwd = se.build_browser_verification_plan(
@@ -83,6 +84,7 @@ class TestV12EngineAndDocsGeminiApp(unittest.TestCase):
         )
         fwd_map = {h: b["tier"] for b in bvp_fwd["google_flights_batches"] for h in b.get("destinations") or []}
         self.assertEqual(fwd_map["ORY"], "TIER3_SECONDARY_LCC")
+        self.assertEqual(fwd_map["SOF"], "TIER3_SECONDARY_LCC")
         for hub in promoted_to_t2:
             self.assertEqual(fwd_map[hub], "TIER2_MAJOR")
 
@@ -100,6 +102,7 @@ class TestV12EngineAndDocsGeminiApp(unittest.TestCase):
         )
         rev_map = {h: b["tier"] for b in bvp_rev["google_flights_batches"] for h in b.get("origins") or []}
         self.assertEqual(rev_map["ORY"], "TIER3_SECONDARY_LCC")
+        self.assertEqual(rev_map["SOF"], "TIER3_SECONDARY_LCC")
         for hub in promoted_to_t2:
             self.assertEqual(rev_map[hub], "TIER2_MAJOR")
 
@@ -311,9 +314,10 @@ class TestV12EngineAndDocsGeminiApp(unittest.TestCase):
         tier_meta = proto.get("gf_tier_reclassification") or {}
         self.assertEqual(
             set(tier_meta.get("tier2_major_hubs_promoted") or []),
-            {"EDI", "OTP", "OPO", "NAP", "SOF", "BEG", "SAW"},
+            {"EDI", "OTP", "OPO", "NAP", "BEG", "SAW"},
         )
         self.assertIn("ORY", tier_meta.get("tier3_secondary_lcc_hubs_sample") or [])
+        self.assertIn("SOF", tier_meta.get("tier3_secondary_lcc_hubs_sample") or [])
 
         bvp = se.build_browser_verification_plan(
             origins=["PVG"],
@@ -339,8 +343,9 @@ class TestV12EngineAndDocsGeminiApp(unittest.TestCase):
             "TRIP_BUDGET_EXCEEDED",
             "TIMEOUT_RETRY_LIMIT_EXCEEDED",
             "hygiene_warnings",
-            "EDI/OTP/OPO/NAP/SOF/BEG/SAW",
+            "EDI/OTP/OPO/NAP/BEG/SAW",
             "ORY",
+            "SOF",
             "https://www.trip.com/flights/",
             "RAIL_OUTSIDE_OPERATING_HOURS",
         ):
@@ -352,7 +357,8 @@ class TestV12EngineAndDocsGeminiApp(unittest.TestCase):
         self.assertIn("TRIP_BUDGET_EXCEEDED", skill_md)
 
         agents_md = (APP_ROOT / "AGENTS.md").read_text(encoding="utf-8")
-        self.assertIn("EDI/OTP/OPO/NAP/SOF/BEG/SAW", agents_md)
+        self.assertIn("EDI/OTP/OPO/NAP/BEG/SAW", agents_md)
+        self.assertIn("SOF", agents_md)
         self.assertIn("trip.com/flights", agents_md)
 
         en_spec = (APP_ROOT / "docs" / "workflow-spec.en.md").read_text(encoding="utf-8")

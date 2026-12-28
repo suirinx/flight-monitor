@@ -284,10 +284,10 @@ GF_TIER1_MEGA_HUBS: frozenset[str] = frozenset({
     "JFK", "EWR", "LAX", "SFO", "ORD", "NRT", "HND", "ICN", "HKG", "SIN",
     "DXB", "DOH", "SYD", "MEL", "PVG", "PEK", "PKX", "CAN", "BKK",
 })
-# Tier 3 is reserved for low-volume ultra-LCC / secondary dark-horse airports (incl. ORY);
-# mid/high-volume hubs (EDI/OTP/OPO/NAP/SOF/BEG/SAW) stay in TIER2_MAJOR (3 hubs/batch).
+# Tier 3 is reserved for low-volume ultra-LCC / secondary dark-horse airports (incl. ORY, SOF);
+# mid/high-volume hubs (EDI/OTP/OPO/NAP/BEG/SAW) stay in TIER2_MAJOR (3 hubs/batch).
 GF_TIER3_SECONDARY_LCC_HUBS: frozenset[str] = frozenset({
-    "STN", "LTN", "BGY", "ORY",
+    "STN", "LTN", "BGY", "ORY", "SOF",
     "HHN", "CRL", "WMI", "TRF", "TSF", "RDO", "CIA", "BVA", "NYO", "EIN",
     "GRO", "REU", "PIK", "KRK", "GDN", "KTW", "WRO", "POZ", "SKG", "MLA",
     "LCA", "TIA", "SJJ", "TGD", "SKP", "PRN", "CLJ", "IAS", "TSR", "VAR", "BOJ",
@@ -839,6 +839,172 @@ def _google_metro_target(iatas: list[str], *, target_iata: str | None = None) ->
         return fallback
     groups = _google_metro_token_groups(clean, max_per_group=5)
     return groups[0][0] if groups else fallback
+
+
+_SHORTHAND_JOIN_CARRIER_SPACE_RE = re.compile(
+    r"(?<![A-Z0-9])((?:[A-Z]{2,3}|[A-Z]\d|\d[A-Z]))\s+(\d{1,5}[A-Z]?)(?![A-Z0-9])"
+)
+_SHORTHAND_FNO_SPLIT_RE = re.compile(
+    r"(?:->|→|—|–|(?<=\d)\s*-\s*(?=[A-Z0-9]{2}\d)|[+,/;|\s]+)"
+)
+SHORTHAND_RT_KEYS: tuple[str, ...] = (
+    "return_flights",
+    "return_flight_numbers",
+    "return_flight_no",
+    "inbound_flights",
+    "inbound_flight_numbers",
+    "inbound_flight_no",
+    "return_segments",
+    "inbound_segments",
+    "return_departure",
+    "return_departure_time",
+    "return_arrival",
+    "return_arrival_time",
+    "return_local",
+    "return_date",
+    "ret_date",
+    "inbound",
+    "return_leg",
+)
+SHORTHAND_CONNECTING_KEYS: tuple[str, ...] = (
+    "layovers",
+    "layover",
+    "via",
+    "transit",
+    "transit_airports",
+    "stop_airports",
+    "stops_airports",
+    "connections",
+    "self_transfer",
+)
+
+
+def parse_shorthand_flight_numbers(item: dict[str, Any]) -> list[str]:
+    """Parse top-level shorthand flight numbers preserving internal spaces (e.g. 'EY 867' -> 'EY867') while splitting multi-flight packs."""
+    raw_flts = (
+        item.get("flights")
+        or item.get("flight_numbers")
+        or item.get("operating_flight_no")
+        or item.get("flight_no")
+        or item.get("flight_number")
+    )
+    if not raw_flts:
+        return []
+    raw_list = raw_flts if isinstance(raw_flts, list) else [raw_flts]
+    out_fnos: list[str] = []
+    for elem in raw_list:
+        s_el = str(elem or "").strip().upper()
+        if not s_el:
+            continue
+        joined = _SHORTHAND_JOIN_CARRIER_SPACE_RE.sub(r"\1\2", s_el)
+        for part in _SHORTHAND_FNO_SPLIT_RE.split(joined):
+            tok = re.sub(r"\s+", "", part).strip()
+            if tok and tok != "-":
+                out_fnos.append(tok)
+    return out_fnos
+
+
+def is_shorthand_roundtrip(item: dict[str, Any]) -> bool:
+    """Return True if a top-level shorthand itinerary carries any round-trip or return-leg metadata."""
+    tt = str(item.get("trip_type") or "").strip().upper()
+    if tt in ("ROUND_TRIP", "ROUNDTRIP", "RT"):
+        return True
+    for k in SHORTHAND_RT_KEYS:
+        v = item.get(k)
+        if isinstance(v, list):
+            if any(str(x or "").strip() for x in v):
+                return True
+        elif isinstance(v, dict):
+            if v:
+                return True
+        elif str(v or "").strip():
+            return True
+    return False
+
+
+_SHORTHAND_NO_STOP_TOKENS: frozenset[str] = frozenset(
+    {"", "0", "-", "—", "–", "none", "null", "n/a", "na", "nil", "nonstop", "non-stop", "direct", "无", "直飞", "无中转"}
+)
+
+
+def compose_shorthand_local_iso(raw_ts: Any, base_date: str = "", iata: str = "") -> str:
+    """Normalize a top-level shorthand timestamp into airport-local ISO `YYYY-MM-DDTHH:MM:SS`.
+    When `raw_ts` carries an explicit UTC/offset suffix (`Z` or `±HH:MM`), converts to `airport_tz(iata)`
+    if `iata` resolves, or preserves the normalized offset suffix when `iata` is absent/unknown.
+    Combines bare `HH:MM[:SS]` with `base_date` (`YYYY-MM-DD`).
+    """
+    ts_s = str(raw_ts or "").strip()
+    if not ts_s:
+        return ""
+    m_iso = re.match(
+        r"^(\d{4}-\d{2}-\d{2})[T\s](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?\s*(Z|z|[+-]\d{2}:?\d{2})?$",
+        ts_s,
+    )
+    if m_iso:
+        iso_core = f"{m_iso.group(1)}T{int(m_iso.group(2)):02d}:{m_iso.group(3)}:{m_iso.group(4) or '00'}"
+        tz_suf = (m_iso.group(5) or "").strip()
+        if tz_suf:
+            tz_norm = "+00:00" if tz_suf.upper() == "Z" else (f"{tz_suf[:3]}:{tz_suf[3:]}" if len(tz_suf) == 5 else tz_suf)
+            if iata:
+                try:
+                    from time_gate import _zone, airport_tz
+
+                    ap_tz_name = airport_tz(iata)
+                    if ap_tz_name:
+                        dt_aware = datetime.fromisoformat(f"{iso_core}{tz_norm}")
+                        return dt_aware.astimezone(_zone(ap_tz_name)).strftime("%Y-%m-%dT%H:%M:%S")
+                except Exception:
+                    pass
+            return f"{iso_core}{tz_norm}"
+        return iso_core
+    m_hm = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", ts_s)
+    if m_hm and len(base_date) == 10 and re.match(r"^\d{4}-\d{2}-\d{2}$", base_date):
+        return f"{base_date}T{int(m_hm.group(1)):02d}:{m_hm.group(2)}:{m_hm.group(3) or '00'}"
+    return ""
+
+
+def shorthand_connecting_min_stops(item: dict[str, Any]) -> int:
+    """Return minimum implied stops (>=0) from top-level connecting hints (via/layovers/transit/connections)."""
+    min_stops = 0
+    for ck in SHORTHAND_CONNECTING_KEYS:
+        cv = item.get(ck)
+        if cv is None:
+            continue
+        if isinstance(cv, bool):
+            if cv:
+                min_stops = max(min_stops, 1)
+            continue
+        if isinstance(cv, list):
+            items_c = [
+                x
+                for x in cv
+                if (isinstance(x, dict) and x)
+                or (not isinstance(x, dict) and str(x or "").strip().lower() not in _SHORTHAND_NO_STOP_TOKENS)
+            ]
+            if items_c:
+                min_stops = max(min_stops, len(items_c))
+        elif isinstance(cv, dict):
+            if cv:
+                min_stops = max(min_stops, 1)
+        elif isinstance(cv, int):
+            if cv > 0:
+                min_stops = max(min_stops, cv)
+        else:
+            s_cv = str(cv).strip()
+            if s_cv and s_cv.lower() not in _SHORTHAND_NO_STOP_TOKENS:
+                parts_c = [
+                    p.strip()
+                    for p in re.split(r"[,;/]+", s_cv)
+                    if p.strip() and p.strip().lower() not in _SHORTHAND_NO_STOP_TOKENS
+                ]
+                if parts_c:
+                    # Free-text layover prose (e.g. "AUH, 1h45" or "Abu Dhabi, UAE (AUH)") proves >=1 stop;
+                    # only increase min_stops beyond 1 for explicit delimited uppercase 3-letter IATA lists ("HKG, MAD").
+                    if len(parts_c) >= 2 and all(re.fullmatch(r"[A-Z]{3}", p) for p in parts_c):
+                        min_stops = max(min_stops, len(parts_c))
+                    else:
+                        min_stops = max(min_stops, 1)
+    return min_stops
 
 
 def normalize_segment_aliases(seg: dict[str, Any]) -> dict[str, Any]:
@@ -4178,6 +4344,73 @@ def _hsr_operating_hours_for_rail_minutes(rail_minutes: int) -> tuple[tuple[int,
     return HSR_SHORT_HAUL_WINDOW_LOCAL
 
 
+def _hsr_effective_layover_minutes(
+    earliest_board_utc: datetime,
+    latest_board_utc: datetime,
+    rail_minutes: int,
+    min_buffer_minutes: int,
+    *,
+    direction: str = "ORIGIN",
+    strict_latest_exclusive: bool = False,
+) -> tuple[bool, str | None, int | None]:
+    """Compute Chinese HSR operating-window feasibility AND real minimum airport layover minutes.
+
+    When the feasible boarding window forces catching the prior day's closing train (ORIGIN) or
+    next morning's opening train (DEST), adds the unavoidable off-hours wait onto min_buffer_minutes
+    so nearby_gateway_summary reports realistic layover duration.
+    """
+    cn_tz = _hsr_china_tz()
+    earliest_loc = earliest_board_utc.astimezone(cn_tz)
+    latest_loc = latest_board_utc.astimezone(cn_tz)
+    if strict_latest_exclusive:
+        if latest_loc <= earliest_loc:
+            return False, "TIME_BUDGET_INSUFFICIENT", None
+    else:
+        if latest_loc < earliest_loc:
+            return False, "TIME_BUDGET_INSUFFICIENT", None
+
+    (open_h, open_m), (close_h, close_m) = _hsr_operating_hours_for_rail_minutes(rail_minutes)
+    dir_u = str(direction or "ORIGIN").strip().upper()
+    if (latest_loc - earliest_loc) >= timedelta(hours=24):
+        if dir_u == "DEST":
+            cur_date = earliest_loc.date()
+            end_date = earliest_loc.date() + timedelta(days=1)
+        else:
+            cur_date = latest_loc.date() - timedelta(days=1)
+            end_date = latest_loc.date()
+    else:
+        cur_date = earliest_loc.date()
+        end_date = latest_loc.date()
+
+    best_board_loc: datetime | None = None
+    while cur_date <= end_date:
+        slot_start = datetime(cur_date.year, cur_date.month, cur_date.day, open_h, open_m, tzinfo=cn_tz)
+        slot_end = datetime(cur_date.year, cur_date.month, cur_date.day, close_h, close_m, tzinfo=cn_tz)
+        ov_start = max(earliest_loc, slot_start)
+        ov_end = min(latest_loc, slot_end)
+        valid = (ov_start < latest_loc and ov_start <= ov_end) if strict_latest_exclusive else (ov_start <= ov_end)
+        if valid:
+            if dir_u == "DEST":
+                if best_board_loc is None or ov_start < best_board_loc:
+                    best_board_loc = ov_start
+            else:
+                cand_board = ov_end
+                if strict_latest_exclusive and cand_board >= latest_loc:
+                    cand_board = latest_loc - timedelta(seconds=1)
+                if best_board_loc is None or cand_board > best_board_loc:
+                    best_board_loc = cand_board
+        cur_date += timedelta(days=1)
+
+    if best_board_loc is None:
+        return False, "RAIL_OUTSIDE_OPERATING_HOURS", None
+
+    if dir_u == "DEST":
+        extra_gap_m = max(0, int(round((best_board_loc - earliest_loc).total_seconds() / 60.0)))
+    else:
+        extra_gap_m = max(0, int(round((latest_loc - best_board_loc).total_seconds() / 60.0)))
+    return True, None, int(min_buffer_minutes) + extra_gap_m
+
+
 def _hsr_boarding_window_overlaps_operating_hours(
     earliest_board_utc: datetime,
     latest_board_utc: datetime,
@@ -4185,44 +4418,16 @@ def _hsr_boarding_window_overlaps_operating_hours(
     *,
     strict_latest_exclusive: bool = False,
 ) -> tuple[bool, str | None]:
-    """Check whether [earliest_board_local, latest_board_local] in Asia/Shanghai overlaps realistic Chinese HSR hours.
-
-    Returns:
-      - (True, None) when an operating HSR departure slot overlaps the feasible boarding window.
-      - (False, 'TIME_BUDGET_INSUFFICIENT') when the boarding window itself is empty.
-      - (False, 'RAIL_OUTSIDE_OPERATING_HOURS') when time budget is non-empty but falls entirely outside
-        realistic Chinese HSR operating hours (06:30-19:30 for rail_minutes>=180, 06:00-22:30 for <180).
-    """
-    cn_tz = _hsr_china_tz()
-    earliest_loc = earliest_board_utc.astimezone(cn_tz)
-    latest_loc = latest_board_utc.astimezone(cn_tz)
-    if strict_latest_exclusive:
-        if latest_loc <= earliest_loc:
-            return False, "TIME_BUDGET_INSUFFICIENT"
-    else:
-        if latest_loc < earliest_loc:
-            return False, "TIME_BUDGET_INSUFFICIENT"
-
-    if (latest_loc - earliest_loc) >= timedelta(hours=24):
-        return True, None
-
-    (open_h, open_m), (close_h, close_m) = _hsr_operating_hours_for_rail_minutes(rail_minutes)
-    cur_date = earliest_loc.date()
-    end_date = latest_loc.date()
-    while cur_date <= end_date:
-        slot_start = datetime(cur_date.year, cur_date.month, cur_date.day, open_h, open_m, tzinfo=cn_tz)
-        slot_end = datetime(cur_date.year, cur_date.month, cur_date.day, close_h, close_m, tzinfo=cn_tz)
-        ov_start = max(earliest_loc, slot_start)
-        ov_end = min(latest_loc, slot_end)
-        if strict_latest_exclusive:
-            if ov_start < latest_loc and ov_start <= ov_end:
-                return True, None
-        else:
-            if ov_start <= ov_end:
-                return True, None
-        cur_date += timedelta(days=1)
-
-    return False, "RAIL_OUTSIDE_OPERATING_HOURS"
+    """Check whether [earliest_board_local, latest_board_local] in Asia/Shanghai overlaps realistic Chinese HSR hours."""
+    ok, reason, _ = _hsr_effective_layover_minutes(
+        earliest_board_utc,
+        latest_board_utc,
+        rail_minutes,
+        0,
+        direction="ORIGIN",
+        strict_latest_exclusive=strict_latest_exclusive,
+    )
+    return ok, reason
 
 
 def expand_origin_gateways(origins: list[str], *, max_added: int = 8) -> tuple[list[str], list[str]]:
@@ -4474,8 +4679,8 @@ def _build_short_wave_session_protocol(*, is_multi_day: bool = True) -> dict[str
             "AI runtime still strictly obeys zero-bypass CAPTCHA circuit-breaking."
         ),
         "gf_tier_reclassification": {
-            "tier2_major_hubs_promoted": ["BEG", "EDI", "NAP", "OPO", "OTP", "SAW", "SOF"],
-            "tier3_secondary_lcc_hubs_sample": ["BGY", "CRL", "HHN", "LTN", "ORY", "STN", "TRF", "TSF", "WMI"],
+            "tier2_major_hubs_promoted": ["BEG", "EDI", "NAP", "OPO", "OTP", "SAW"],
+            "tier3_secondary_lcc_hubs_sample": ["BGY", "CRL", "HHN", "LTN", "ORY", "SOF", "STN", "TRF", "TSF", "WMI"],
         },
         "trip_com_homepage_warmup_recommended": True,
         "trip_com_homepage_warmup_url": "https://www.trip.com/flights/",
@@ -5327,7 +5532,7 @@ def build_browser_verification_plan(
         },
         "page_load_timeout_seconds": 30,
         "note": (
-            "POST-GF TARGETED TRIP.COM (<=20 hubs AND <=70 views): execute Google Flights tiered batches FIRST (Tier 1 mega-hubs <=2/batch, Tier 2 major hubs <=3/batch incl. EDI/OTP/OPO/NAP/SOF/BEG/SAW, Tier 3 secondary/LCC airports <=3/batch incl. LTN/STN/BGY/ORY/HHN/WMI/TRF/TSF/CRL isolated to eliminate 300-card starvation), "
+            "POST-GF TARGETED TRIP.COM (<=20 hubs AND <=70 views): execute Google Flights tiered batches FIRST (Tier 1 mega-hubs <=2/batch, Tier 2 major hubs <=3/batch incl. EDI/OTP/OPO/NAP/BEG/SAW, Tier 3 secondary/LCC airports <=3/batch incl. LTN/STN/BGY/ORY/SOF/HHN/WMI/TRF/TSF/CRL isolated to eliminate 300-card starvation), "
             "then run `plan-trip-shortlist --base <search.json> --extra wave_*_gf.json` to rank (Kiwi+GF) Top-30 hubs + remaining EUROPE_CORE China-carrier hubs into <=20 hubs / <=70 total views (3-4 hubs/wave, auto-excluding secondary pure-LCCs HHN/BGY/LTN/STN/TRF/WMI/TSF/CRL unless explicitly requested); "
             "before opening Trip.com deep-link shortlist URLs, a gentle one-time warmup on https://www.trip.com/flights/ is recommended (strictly zero-bypass on any CAPTCHA); "
             "open each GF batch's pre-encoded google_flights_url (and every date in google_flights_urls_by_date on <=4d windows) directly — "
@@ -6016,7 +6221,80 @@ def build_post_gf_trip_shortlist(
     def _extract_all_leg_segs(it_x: dict[str, Any]) -> list[list[dict[str, Any]]]:
         lgs = it_x.get("legs") or []
         if not isinstance(lgs, list) or not lgs:
-            return []
+            # Shortlist-only top-level shorthand extractor (handles raw GF wave cards without legs[] so Top-30 hubs are never missed!)
+            if is_shorthand_roundtrip(it_x):
+                return []
+            dep_sh = normalize_airport_alias(str(it_x.get("dep_iata") or it_x.get("origin") or it_x.get("from") or "").strip().upper())
+            arr_sh = normalize_airport_alias(str(it_x.get("arr_iata") or it_x.get("destination") or it_x.get("dest") or it_x.get("to") or "").strip().upper())
+            dep_d_sh = ""
+            for v_ds in (
+                it_x.get("dep_date"),
+                it_x.get("departure_date"),
+                it_x.get("dep_local"),
+                it_x.get("departure"),
+                it_x.get("departure_time"),
+                it_x.get("dep_time"),
+            ):
+                s_ds = str(v_ds or "").strip()[:10]
+                if re.match(r"^\d{4}-\d{2}-\d{2}$", s_ds):
+                    dep_d_sh = s_ds
+                    break
+            arr_d_sh = ""
+            for v_as in (
+                it_x.get("arrival_date"),
+                it_x.get("arr_date"),
+                it_x.get("arr_local"),
+                it_x.get("arrival"),
+                it_x.get("arrival_time"),
+                it_x.get("arr_time"),
+            ):
+                s_as = str(v_as or "").strip()[:10]
+                if re.match(r"^\d{4}-\d{2}-\d{2}$", s_as):
+                    arr_d_sh = s_as
+                    break
+            raw_dep_ts_sh = (
+                it_x.get("dep_local")
+                or it_x.get("departure")
+                or it_x.get("departure_time")
+                or it_x.get("dep_time")
+            )
+            raw_arr_ts_sh = (
+                it_x.get("arr_local")
+                or it_x.get("arrival")
+                or it_x.get("arrival_time")
+                or it_x.get("arr_time")
+            )
+            dep_ts_sh = compose_shorthand_local_iso(raw_dep_ts_sh, dep_d_sh, iata=dep_sh) or dep_d_sh
+            eff_dep_d_sh = dep_ts_sh[:10] if (len(dep_ts_sh) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}$", dep_ts_sh[:10])) else dep_d_sh
+            arr_ts_sh = compose_shorthand_local_iso(raw_arr_ts_sh, arr_d_sh or eff_dep_d_sh, iata=arr_sh) or arr_d_sh
+            if not (dep_sh and arr_sh and dep_sh != arr_sh and len(dep_ts_sh) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}", dep_ts_sh)):
+                return []
+            fnos_sh = parse_shorthand_flight_numbers(it_x)
+            min_stops_sh = shorthand_connecting_min_stops(it_x)
+            raw_stops_sh = it_x.get("stops")
+            n_stops_sh: int | None = None
+            if raw_stops_sh not in (None, "") and not isinstance(raw_stops_sh, bool):
+                try:
+                    n_stops_sh = max(0, int(str(raw_stops_sh).strip()))
+                except Exception:
+                    n_stops_sh = None
+            seg_cnt_sh = max(1, (n_stops_sh + 1) if n_stops_sh is not None else 1, len(fnos_sh), min_stops_sh + 1)
+            synth_segs: list[dict[str, Any]] = []
+            for idx_sh in range(seg_cnt_sh):
+                fno_cur = fnos_sh[idx_sh] if idx_sh < len(fnos_sh) else (fnos_sh[-1] if fnos_sh else "")
+                al_cur = str(it_x.get("airline") or it_x.get("carrier") or "").strip().upper()
+                seg_sh: dict[str, Any] = {
+                    "dep_iata": dep_sh if idx_sh == 0 else "",
+                    "arr_iata": arr_sh if idx_sh == seg_cnt_sh - 1 else "",
+                    "dep_local": dep_ts_sh if idx_sh == 0 else "",
+                    "arr_local": arr_ts_sh if idx_sh == seg_cnt_sh - 1 else "",
+                }
+                if fno_cur:
+                    seg_sh["operating_flight_no"] = fno_cur
+                if al_cur:
+                    seg_sh["airline"] = al_cur
+                synth_segs.append(seg_sh)
+            return [synth_segs]
         if isinstance(lgs[0], dict) and "segments" in lgs[0]:
             out_legs: list[list[dict[str, Any]]] = []
             for lg in lgs:
@@ -6383,10 +6661,15 @@ def build_post_gf_trip_shortlist(
         final_arr_ap = normalize_airport_alias(str(s_final_last.get("arr_iata") or "").strip().upper())
         dep_ts = str(s0.get("dep_local") or "").strip()
         final_arr_ts = str(s_final_last.get("arr_local") or "").strip()
-        dep_dt = dep_ts[:10]
+        dep_ts_loc = compose_shorthand_local_iso(dep_ts, "", iata=dep_ap) or dep_ts
+        dep_dt = dep_ts_loc[:10]
         ret_dt = ""
         if len(all_leg_segs) >= 2 and all_leg_segs[1]:
-            ret_dt = str(all_leg_segs[1][0].get("dep_local") or "").strip()[:10]
+            ret_s0 = all_leg_segs[1][0]
+            ret_dep_ap = normalize_airport_alias(str(ret_s0.get("dep_iata") or "").strip().upper())
+            ret_ts_raw = str(ret_s0.get("dep_local") or "").strip()
+            ret_ts_loc = compose_shorthand_local_iso(ret_ts_raw, "", iata=ret_dep_ap) or ret_ts_raw
+            ret_dt = ret_ts_loc[:10]
         from_ow_bucket = str(it_x.get("_from_oneway_bucket") or "")
         is_inbound_ow_bucket = from_ow_bucket in ("inbound_oneways", "return_oneways")
         if is_inbound_ow_bucket:
@@ -9486,47 +9769,61 @@ def search_multi_airport(
                 "rail_minutes": rail_m,
                 "booking_url": "https://www.12306.cn/",
             }
+            best_hsr_price: float | None = None
             for idx_lh, lh in enumerate(lh_s):
+                if best_hsr_price is not None and float(lh["approx_cny"]) > best_hsr_price:
+                    break  # lh_s is sorted ascending by price; past all ties on cheapest feasible HSR long-haul
                 hsr_ok = True
                 rej_r: str | None = None
-                if direction == "ORIGIN" and depart_after_utc is not None:
+                eff_lay_m: int = int(buf_m)
+                if direction == "ORIGIN":
                     dep_u_h = lh.get("_dep_utc")
-                    if dep_u_h is None:
-                        hsr_ok = False
-                        rej_r = "TIME_BUDGET_INSUFFICIENT"
-                    else:
+                    if dep_u_h is not None:
                         latest_b = dep_u_h - timedelta(minutes=rail_m + buf_m)
-                        hsr_ok, rej_r = _hsr_boarding_window_overlaps_operating_hours(
-                            depart_after_utc,
+                        earliest_b_eff = depart_after_utc if depart_after_utc is not None else (latest_b - timedelta(hours=24))
+                        hsr_ok, rej_r, lay_opt = _hsr_effective_layover_minutes(
+                            earliest_b_eff,
                             latest_b,
                             rail_m,
+                            buf_m,
+                            direction="ORIGIN",
                             strict_latest_exclusive=False,
                         )
-                elif direction == "DEST" and cutoff_utc is not None:
-                    arr_u = lh.get("_arr_utc")
-                    if arr_u is None:
+                        if lay_opt is not None:
+                            eff_lay_m = lay_opt
+                    elif depart_after_utc is not None:
                         hsr_ok = False
                         rej_r = "TIME_BUDGET_INSUFFICIENT"
-                    else:
+                elif direction == "DEST":
+                    arr_u = lh.get("_arr_utc")
+                    if arr_u is not None:
                         earliest_b = arr_u + timedelta(minutes=buf_m)
-                        latest_b = cutoff_utc - timedelta(minutes=rail_m)
-                        hsr_ok, rej_r = _hsr_boarding_window_overlaps_operating_hours(
+                        latest_b_eff = (cutoff_utc - timedelta(minutes=rail_m)) if cutoff_utc is not None else (earliest_b + timedelta(hours=24))
+                        hsr_ok, rej_r, lay_opt = _hsr_effective_layover_minutes(
                             earliest_b,
-                            latest_b,
+                            latest_b_eff,
                             rail_m,
-                            strict_latest_exclusive=True,
+                            buf_m,
+                            direction="DEST",
+                            strict_latest_exclusive=(cutoff_utc is not None),
                         )
+                        if lay_opt is not None:
+                            eff_lay_m = lay_opt
+                    elif cutoff_utc is not None:
+                        hsr_ok = False
+                        rej_r = "TIME_BUDGET_INSUFFICIENT"
                 if not hsr_ok:
                     if idx_lh == 0 and rej_r:
                         hsr_reject_reason = rej_r
                     elif hsr_reject_reason is None and rej_r:
                         hsr_reject_reason = rej_r
                     continue
+                if best_hsr_price is None:
+                    best_hsr_price = float(lh["approx_cny"])
                 tot_h = float(lh["approx_cny"]) + hsr_cny
-                cand_h = (tot_h, float(buf_m))
+                cand_h = (tot_h, float(eff_lay_m))
                 if best_pair is None or cand_h < (best_pair[0], best_pair[1]):
-                    best_pair = (tot_h, float(buf_m), lh, hsr_fd_template)
-                break  # lh_s is sorted ascending by price; first feasible HSR match is cheapest HSR pair
+                    best_pair = (tot_h, float(eff_lay_m), lh, hsr_fd_template)
 
         if best_pair is not None:
             return (

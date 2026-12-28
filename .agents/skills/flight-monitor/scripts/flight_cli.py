@@ -3947,23 +3947,19 @@ def _audit_browser_waves(
 
     def _normalize_gf_batch_card_counts(raw_gfb: Any) -> tuple[list[dict[str, Any]], bool]:
         """Accept canonical list-of-dicts OR dict-format gf_batch_card_counts (e.g. {'b1:2027-02-05': {...}})."""
-        if raw_gfb is None:
-            return [], False
-        if isinstance(raw_gfb, list):
-            return [dict(x) for x in raw_gfb if isinstance(x, dict)], any(not isinstance(x, dict) for x in raw_gfb)
-        if isinstance(raw_gfb, dict):
-            if not raw_gfb:
-                return [], False
-            if "total_cards" in raw_gfb and not all(isinstance(v, dict) for v in raw_gfb.values()):
-                return [dict(raw_gfb)], False
-            norm_list: list[dict[str, Any]] = []
-            has_bad = False
-            for raw_k, raw_v in raw_gfb.items():
-                if not isinstance(raw_v, dict):
-                    has_bad = True
-                    continue
-                rec = dict(raw_v)
-                k_str = str(raw_k or "").strip()
+        def _norm_one_gfb_rec(raw_rec: dict[str, Any], key_hint: str = "") -> dict[str, Any]:
+            rec = dict(raw_rec)
+            bid_alias = str(
+                rec.get("batch_id")
+                or rec.get("batch")
+                or rec.get("batch_name")
+                or rec.get("batch_code")
+                or ""
+            ).strip()
+            if bid_alias:
+                rec["batch_id"] = bid_alias
+            k_str = str(key_hint or rec.get("unit") or "").strip()
+            if k_str:
                 m_dt_k = re.search(r"(?<![0-9])(20\d{2}-\d{2}-\d{2}(?:\.\.20\d{2}-\d{2}-\d{2})?)(?![0-9])", k_str)
                 if m_dt_k and not str(rec.get("date") or "").strip():
                     rec["date"] = m_dt_k.group(1)
@@ -3977,7 +3973,24 @@ def _audit_browser_waves(
                     bid_cand = re.sub(r"[:/@_\-\s]*(?:OUTBOUND|INBOUND|RETURN|ROUND_TRIP)$", "", bid_cand, flags=re.IGNORECASE)
                     bid_cand = bid_cand.strip(":/@_- ")
                     rec["batch_id"] = bid_cand or k_str
-                norm_list.append(rec)
+            return rec
+
+        if raw_gfb is None:
+            return [], False
+        if isinstance(raw_gfb, list):
+            return [_norm_one_gfb_rec(x) for x in raw_gfb if isinstance(x, dict)], any(not isinstance(x, dict) for x in raw_gfb)
+        if isinstance(raw_gfb, dict):
+            if not raw_gfb:
+                return [], False
+            if "total_cards" in raw_gfb and not all(isinstance(v, dict) for v in raw_gfb.values()):
+                return [_norm_one_gfb_rec(raw_gfb)], False
+            norm_list: list[dict[str, Any]] = []
+            has_bad = False
+            for raw_k, raw_v in raw_gfb.items():
+                if not isinstance(raw_v, dict):
+                    has_bad = True
+                    continue
+                norm_list.append(_norm_one_gfb_rec(raw_v, key_hint=str(raw_k or "")))
             return norm_list, has_bad
         return [], True
 
@@ -4320,7 +4333,7 @@ def _audit_browser_waves(
         reported_gf_batch_nums: set[str] = set()
         reported_gf_batch_num_dates: set[tuple[str, str]] = set()
         for b_idx, b_rec in enumerate(gf_batches_list, start=1):
-            bid = str(b_rec.get("batch_id") or f"batch#{b_idx}").strip()
+            bid = str(b_rec.get("batch_id") or b_rec.get("batch") or b_rec.get("batch_name") or f"batch#{b_idx}").strip()
             bid_base = re.sub(r"(?:[_-]d\d+|[_-]\d{4}-\d{2}-\d{2})$", "", bid.lower())
             bno_val = b_rec.get("batch_no")
             logical_bid = f"no:{bno_val}" if (bno_val is not None and not isinstance(bno_val, bool)) else bid_base
@@ -5254,7 +5267,7 @@ def _create_wave_itinerary_normalizer(
     schema_warnings: list[str] | None = None,
 ) -> dict[str, Any]:
     """Shared v1.2 wave-itinerary normalizer & multi-seller SINGLE auto-splitter used by BOTH merge-quotes AND plan-trip-shortlist."""
-    from datetime import date as _date_cls
+    from datetime import date as _date_cls, datetime as _dt_cls
     from ranking_engine import assign_segments_to_tickets
     from time_gate import normalize_airport_alias
 
@@ -5328,18 +5341,89 @@ def _create_wave_itinerary_normalizer(
                 inferred.append(k)
         return inferred
 
+    from search_engine import (
+        compose_shorthand_local_iso as _compose_shorthand_local_iso,
+        is_shorthand_roundtrip as _is_shorthand_roundtrip,
+        parse_shorthand_flight_numbers as _parse_shorthand_flight_numbers,
+        shorthand_connecting_min_stops as _shorthand_connecting_min_stops,
+    )
+
+    _SINGLE_FNO_VALID_RE = re.compile(r"^(?:[A-Z]{2,3}|[A-Z]\d|\d[A-Z])\d{1,5}[A-Z]?$")
+
+    def _synthesize_nonstop_shorthand(item: dict[str, Any]) -> bool:
+        """Synthesize canonical 1-segment legs[] for single-flight nonstop shorthand (rejects RT, packed multi-seg, stops>=1, layovers, dep==arr)."""
+        if item.get("legs") or _is_shorthand_roundtrip(item):
+            return False
+        fnos_1 = _parse_shorthand_flight_numbers(item)
+        if len(fnos_1) != 1 or not _SINGLE_FNO_VALID_RE.fullmatch(fnos_1[0]):
+            return False
+        stops_v = item.get("stops")
+        is_zero_stops = (not isinstance(stops_v, bool)) and (stops_v in (None, "", 0, "0"))
+        if not is_zero_stops or _shorthand_connecting_min_stops(item) > 0:
+            return False
+        raw_dep = str(item.get("dep_iata") or item.get("origin") or item.get("from") or "").strip().upper()
+        raw_arr = str(item.get("arr_iata") or item.get("destination") or item.get("dest") or item.get("to") or "").strip().upper()
+        dep_c1 = normalize_airport_alias(raw_dep) or raw_dep
+        arr_c1 = normalize_airport_alias(raw_arr) or raw_arr
+        if not (len(dep_c1) == 3 and dep_c1.isalpha() and len(arr_c1) == 3 and arr_c1.isalpha() and dep_c1 != arr_c1):
+            return False
+        dep_d1 = ""
+        for v_d1 in (item.get("dep_date"), item.get("departure_date"), item.get("dep_local"), item.get("departure"), item.get("departure_time"), item.get("dep_time")):
+            s_d1 = str(v_d1 or "").strip()[:10]
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", s_d1):
+                dep_d1 = s_d1
+                break
+        arr_d1 = ""
+        for v_a1 in (item.get("arrival_date"), item.get("arr_date"), item.get("arr_local"), item.get("arrival"), item.get("arrival_time"), item.get("arr_time")):
+            s_a1 = str(v_a1 or "").strip()[:10]
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", s_a1):
+                arr_d1 = s_a1
+                break
+        dep_t1 = _compose_shorthand_local_iso(
+            item.get("dep_local") or item.get("departure") or item.get("departure_time") or item.get("dep_time") or "",
+            dep_d1,
+            iata=dep_c1,
+        )
+        eff_dep_d1 = dep_t1[:10] if (len(dep_t1) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}$", dep_t1[:10])) else dep_d1
+        arr_t1 = _compose_shorthand_local_iso(
+            item.get("arr_local") or item.get("arrival") or item.get("arrival_time") or item.get("arr_time") or "",
+            arr_d1 or eff_dep_d1,
+            iata=arr_c1,
+        )
+        if not (re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", dep_t1) and re.match(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}", arr_t1)):
+            return False
+        if dep_c1 != raw_dep:
+            cnt["aliases_normalized"] += 1
+        if arr_c1 != raw_arr:
+            cnt["aliases_normalized"] += 1
+        item["legs"] = [
+            {
+                "leg_id": "out",
+                "segments": [
+                    {
+                        "operating_flight_no": fnos_1[0],
+                        "dep_iata": dep_c1,
+                        "arr_iata": arr_c1,
+                        "dep_local": dep_t1,
+                        "arr_local": arr_t1,
+                    }
+                ],
+            }
+        ]
+        cnt["flat_legs_normalized"] += 1
+        return True
+
     def _item_diag_label(item: dict[str, Any]) -> str:
         raw_iid = str(item.get("itinerary_id") or "").strip()
         if raw_iid:
             return raw_iid
         segs_d = [s for lg in (item.get("legs") or []) if isinstance(lg, dict) for s in (lg.get("segments") or [])]
-        dep_d = str(item.get("dep_iata") or (segs_d[0].get("dep_iata") if segs_d else "") or "").strip().upper()
-        arr_d = str(item.get("arr_iata") or (segs_d[-1].get("arr_iata") if segs_d else "") or "").strip().upper()
+        dep_d = str(item.get("dep_iata") or item.get("origin") or item.get("from") or (segs_d[0].get("dep_iata") if segs_d else "") or "").strip().upper()
+        arr_d = str(item.get("arr_iata") or item.get("destination") or item.get("dest") or item.get("to") or (segs_d[-1].get("arr_iata") if segs_d else "") or "").strip().upper()
         fnos_d = [str(s.get("operating_flight_no") or s.get("flight_no") or "").strip().upper() for s in segs_d]
         fnos_d = [f for f in fnos_d if f]
-        if not fnos_d and item.get("flights"):
-            rf = item.get("flights")
-            fnos_d = [str(x).strip().upper() for x in (rf if isinstance(rf, list) else re.split(r"[+,/\s]+", str(rf))) if str(x).strip()]
+        if not fnos_d:
+            fnos_d = _parse_shorthand_flight_numbers(item)
         rt_lbl = f"{dep_d}->{arr_d}" if (dep_d and arr_d) else (dep_d or arr_d)
         fn_lbl = "+".join(fnos_d[:4])
         if rt_lbl and fn_lbl:
@@ -5532,11 +5616,33 @@ def _create_wave_itinerary_normalizer(
         _normalize_flat_legs(item)
         # Compact wave JSON single-ticket shorthand normalization (honest: NEVER guesses currency or upgrades verification_tier!)
         if not item.get("tickets") and (item.get("price_orig") is not None or item.get("price") is not None):
+            _sh_seller = str(item.get("seller") or item.get("provider") or "").strip()
+            if not _sh_seller:
+                _src_raw = str(item.get("source") or "").strip()
+                _src_map = {
+                    "google_flights": "Google Flights",
+                    "google flights": "Google Flights",
+                    "gf": "Google Flights",
+                    "trip.com": "Trip.com",
+                    "trip": "Trip.com",
+                    "kiwi": "Kiwi.com",
+                    "kiwi.com": "Kiwi.com",
+                }
+                if _src_raw:
+                    _sh_seller = _src_map.get(_src_raw.lower(), _src_raw)
+                else:
+                    _u_low = str(item.get("unit") or "").strip().lower()
+                    if _u_low.startswith("gf:"):
+                        _sh_seller = "Google Flights"
+                    elif _u_low.startswith("trip:"):
+                        _sh_seller = "Trip.com"
+                    else:
+                        _sh_seller = "Browser"
             sh_tk: dict[str, Any] = {
-                "seller": str(item.get("seller") or item.get("provider") or "Browser").strip(),
+                "seller": _sh_seller,
                 "seller_type": str(item.get("seller_type") or "OTA").strip().upper(),
                 "verification_tier": str(item.get("verification_tier") or "DISCOVERED").strip().upper(),
-                "currency": str(item.get("currency") or "").strip().upper(),
+                "currency": str(item.get("currency") or item.get("currency_orig") or "").strip().upper(),
                 "price_orig": item.get("price_orig") if item.get("price_orig") is not None else item.get("price"),
             }
             for src_k, dst_k in (
@@ -5545,6 +5651,7 @@ def _create_wave_itinerary_normalizer(
                 ("baggage_summary", "baggage_summary"),
                 ("baggage", "baggage_summary"),
                 ("baggage_note", "baggage_summary"),
+                ("baggage_notes", "baggage_summary"),
                 ("evidence_path", "evidence_path"),
                 ("evidence", "evidence_path"),
                 ("screenshot_path", "evidence_path"),
@@ -5597,6 +5704,8 @@ def _create_wave_itinerary_normalizer(
                 continue
             if tk.get("price_orig") is None and tk.get("price") is not None:
                 tk["price_orig"] = tk["price"]
+            if not str(tk.get("currency") or "").strip() and str(tk.get("currency_orig") or "").strip():
+                tk["currency"] = str(tk["currency_orig"]).strip().upper()
             if not str(tk.get("booking_url") or "").strip() and str(tk.get("url") or "").strip():
                 tk["booking_url"] = str(tk["url"]).strip()
             raw_st = str(tk.get("seller_type") or "").strip().upper()
@@ -5606,7 +5715,7 @@ def _create_wave_itinerary_normalizer(
                 tk["verification_tier"] = "BOOKING_CHECKED"
                 cnt["tier_aliases_normalized"] += 1
             if not str(tk.get("baggage_summary") or "").strip():
-                for _bg_alias in ("baggage_note", "baggage"):
+                for _bg_alias in ("baggage_note", "baggage_notes", "baggage"):
                     if str(tk.get(_bg_alias) or "").strip():
                         tk["baggage_summary"] = str(tk[_bg_alias]).strip()
                         cnt["baggage_aliases_backfilled"] += 1
@@ -5626,7 +5735,18 @@ def _create_wave_itinerary_normalizer(
                         tk["evidence_path"] = _ev_val
                         cnt["evidence_aliases_normalized"] += 1
                         break
-        # Multi-leg top-level self_transfer & baggage_recheck_required propagation (R2-P0-10 + R3 authoritative mapping guard)
+        _propagate_top_level_recheck_and_self_transfer(item)
+        return item
+
+    def _propagate_top_level_recheck_and_self_transfer(item: dict[str, Any]) -> None:
+        """Unified multi-leg top-level self_transfer & baggage_recheck_required propagation (deferred until legs exist!).
+        Used identically by BOTH `_pre_normalize_it` (full legs) AND `_apply_aligned_leg_segments` (shorthand aligned from base).
+        Never smears auto-derived recheck airports onto tickets (segment flags carry exact leg+seg coordinates!), and never
+        clobbers a ticket's pre-existing unscoped baggage_recheck_required=True obligation.
+        """
+        lgs_all = [lg for lg in (item.get("legs") or []) if isinstance(lg, dict) and (lg.get("segments") or [])]
+        if not lgs_all:
+            return
         if item.get("self_transfer") is True:
             lgs_st = item.get("legs") or []
             tks_st = [t for t in (item.get("tickets") or []) if isinstance(t, dict)]
@@ -5678,16 +5798,132 @@ def _create_wave_itinerary_normalizer(
                             sw_list.append(f"{_item_diag_label(item)}:leg{lg_i_st}:AMBIGUOUS_SELF_TRANSFER_BOUNDARY")
                 g_off += len(sgs_st)
         if item.get("baggage_recheck_required") is True:
-            for tk_r in (item.get("tickets") or []):
-                if isinstance(tk_r, dict) and tk_r.get("baggage_recheck_required") is None:
-                    tk_r["baggage_recheck_required"] = True
-            for lg_r in (item.get("legs") or []):
-                if isinstance(lg_r, dict):
+            lgs_rc = [lg for lg in (item.get("legs") or []) if isinstance(lg, dict)]
+            tks_rc = [t for t in (item.get("tickets") or []) if isinstance(t, dict)]
+            rc_boundary_global: set[int] = set()
+            rc_seg_to_tk: dict[int, int] = {}
+            has_auth_rc = False
+            if len(tks_rc) >= 2 and lgs_rc:
+                try:
+                    seg_map_rc, is_auth_rc = assign_segments_to_tickets(lgs_rc, tks_rc, return_authoritative=True)
+                    if is_auth_rc:
+                        has_auth_rc = True
+                        for ti_rc, s_l in enumerate(seg_map_rc):
+                            for si_rc in s_l:
+                                rc_seg_to_tk[si_rc] = ti_rc
+                        g_off_rc = 0
+                        for lg_r in lgs_rc:
+                            sgs_r = lg_r.get("segments") or []
+                            for k_r in range(1, len(sgs_r)):
+                                tp_rc = rc_seg_to_tk.get(g_off_rc + k_r - 1)
+                                tc_rc = rc_seg_to_tk.get(g_off_rc + k_r)
+                                if tp_rc is not None and tc_rc is not None and tp_rc != tc_rc:
+                                    rc_boundary_global.add(g_off_rc + k_r)
+                            g_off_rc += len(sgs_r)
+                except Exception:
+                    pass
+            top_rc_aps: set[str] = set()
+            raw_top_rc = item.get("baggage_recheck_airports")
+            for ap_x in ([raw_top_rc] if isinstance(raw_top_rc, str) else list(raw_top_rc or [])):
+                ap_u = str(ap_x or "").strip().upper()
+                if ap_u:
+                    top_rc_aps.add(ap_u)
+            tk_rc_aps_map: dict[int, set[str]] = {}
+            for ti_ap, tk_ap in enumerate(tks_rc):
+                raw_t_rc = tk_ap.get("baggage_recheck_airports")
+                aps_t = {str(ap_x or "").strip().upper() for ap_x in ([raw_t_rc] if isinstance(raw_t_rc, str) else list(raw_t_rc or [])) if str(ap_x or "").strip()}
+                if aps_t:
+                    tk_rc_aps_map[ti_ap] = aps_t
+            any_leg_has_seg_rc = any(
+                sg.get("baggage_recheck_required")
+                or sg.get("baggage_recheck_after")
+                or sg.get("collect_and_recheck_baggage")
+                or sg.get("baggage_recheck_before")
+                for lg_r in lgs_rc
+                for sg in (lg_r.get("segments") or [])
+            )
+            explicit_ap_targets: list[tuple[int, int, int]] = []
+            boundary_st_targets: list[tuple[int, int, int]] = []
+            g_off_rc = 0
+            for lg_i_r, lg_r in enumerate(lgs_rc):
+                sgs_r = lg_r.get("segments") or []
+                for k_r in range(1, len(sgs_r)):
+                    a_prev = str(sgs_r[k_r - 1].get("arr_iata") or "").strip().upper()
+                    d_cur = str(sgs_r[k_r].get("dep_iata") or "").strip().upper()
+                    g_prev = g_off_rc + k_r - 1
+                    g_cur = g_off_rc + k_r
+                    j_aps_cur = {x for x in (a_prev, d_cur) if x}
+                    matched_exp_ap = bool(top_rc_aps and (j_aps_cur & top_rc_aps))
+                    if not matched_exp_ap and tk_rc_aps_map and j_aps_cur:
+                        if has_auth_rc:
+                            touch_tks = {rc_seg_to_tk.get(g_prev), rc_seg_to_tk.get(g_cur)}
+                            matched_exp_ap = any(
+                                (ti_k in touch_tks) and bool(j_aps_cur & aps_k)
+                                for ti_k, aps_k in tk_rc_aps_map.items()
+                            )
+                        else:
+                            matched_exp_ap = any(bool(j_aps_cur & aps_k) for aps_k in tk_rc_aps_map.values())
+                    if matched_exp_ap:
+                        explicit_ap_targets.append((lg_i_r, k_r - 1, g_prev))
+                    if (
+                        sgs_r[k_r].get("self_transfer") is True
+                        or sgs_r[k_r - 1].get("self_transfer_after") is True
+                        or g_cur in rc_boundary_global
+                        or (a_prev and d_cur and a_prev != d_cur)
+                    ):
+                        boundary_st_targets.append((lg_i_r, k_r - 1, g_prev))
+                g_off_rc += len(sgs_r)
+            tk_has_pre_seg_rc: dict[int, bool] = {i_t: False for i_t in range(len(tks_rc))}
+            if has_auth_rc:
+                g_off_pre = 0
+                for lg_r in lgs_rc:
                     sgs_r = lg_r.get("segments") or []
-                    if len(sgs_r) >= 2 and not any(sg.get("baggage_recheck_required") for sg in sgs_r):
+                    for k_r in range(len(sgs_r)):
+                        sg_p = sgs_r[k_r]
+                        t_own = rc_seg_to_tk.get(g_off_pre + k_r)
+                        if t_own is not None and (
+                            sg_p.get("baggage_recheck_required")
+                            or sg_p.get("baggage_recheck_after")
+                            or sg_p.get("collect_and_recheck_baggage")
+                            or sg_p.get("baggage_recheck_before")
+                        ):
+                            tk_has_pre_seg_rc[t_own] = True
+                    g_off_pre += len(sgs_r)
+            pre_existing_unscoped_tks: set[int] = (
+                {
+                    ti_u
+                    for ti_u, tk_u in enumerate(tks_rc)
+                    if tk_u.get("baggage_recheck_required") is True
+                    and not tk_u.get("baggage_recheck_airports")
+                    and not tk_has_pre_seg_rc.get(ti_u, False)
+                }
+                if has_auth_rc
+                else set()
+            )
+            chosen_targets = explicit_ap_targets or boundary_st_targets
+            if chosen_targets:
+                # Stamp exact (leg, seg) junctions (union with any pre-existing segment flags), never smearing onto
+                # tickets (so same-airport return legs stay untouched!) and never suppressing pre_existing_unscoped_tks!
+                for lg_i_r, p_idx, g_p_idx in chosen_targets:
+                    sgs_t = lgs_rc[lg_i_r]["segments"]
+                    p_own = rc_seg_to_tk.get(g_p_idx) if has_auth_rc else None
+                    n_own = rc_seg_to_tk.get(g_p_idx + 1) if has_auth_rc else None
+                    if p_own is not None and p_own in pre_existing_unscoped_tks:
+                        if n_own is not None and n_own != p_own and n_own not in pre_existing_unscoped_tks and (p_idx + 1) < len(sgs_t):
+                            sgs_t[p_idx + 1]["baggage_recheck_before"] = True
+                    else:
+                        sgs_t[p_idx]["baggage_recheck_required"] = True
+            elif not any_leg_has_seg_rc:
+                for lg_r in lgs_rc:
+                    sgs_r = lg_r.get("segments") or []
+                    if len(sgs_r) >= 2:
                         for sg_r in sgs_r[:-1]:
                             sg_r["baggage_recheck_required"] = True
-        return item
+                for tk_r in tks_rc:
+                    if tk_r.get("baggage_recheck_required") is None:
+                        tk_r["baggage_recheck_required"] = True
+                        if top_rc_aps and not tk_r.get("baggage_recheck_airports"):
+                            tk_r["baggage_recheck_airports"] = sorted(top_rc_aps)
 
     def _expand_multi_seller_single(item: dict[str, Any]) -> list[dict[str, Any]]:
         """Auto-split SINGLE itineraries containing >=2 competing full-itinerary quotes from distinct sellers so ranking_engine never sums them."""
@@ -5777,25 +6013,229 @@ def _create_wave_itinerary_normalizer(
         if any(_tk_is_subset_partition(tk) for tk in tks_all):
             return [item]
         sellers_norm = [str(tk.get("seller") or "").strip().lower() for tk in tks_all]
-        if not all(sellers_norm) or len(set(sellers_norm)) < 2:
+        if not all(sellers_norm):
+            return [item]
+        if len(set(sellers_norm)) >= 2:
+            base_id = str(item.get("itinerary_id") or "").strip() or _item_diag_label(item)
+            sw_list.append(f"{base_id}:SINGLE_MULTI_SELLER_AUTO_SPLIT({len(tks_all)})")
+            split_items: list[dict[str, Any]] = []
+            for s_idx, tk in enumerate(tks_all, start=1):
+                cloned_it = json.loads(json.dumps(item, ensure_ascii=False))
+                tk_one = json.loads(json.dumps(tk, ensure_ascii=False))
+                if "ticket_no" in tk_one:
+                    tk_one["ticket_no"] = 1
+                cloned_it["itinerary_id"] = f"{base_id}-seller{s_idx}"
+                cloned_it["tickets"] = [tk_one]
+                split_items.append(cloned_it)
+            return split_items
+
+        # Same-seller competing full-itinerary fare tiers (e.g., Etihad Economy Basic vs Economy Value):
+        # auto-split ONLY when EVERY pair of tickets differs on at least one comparable explicit fare axis
+        # where BOTH tickets populate that axis (NEVER splits on verification_tier, missing-vs-present fields, or generic baggage prose!)
+        _fare_fam_re = re.compile(
+            r"\b(?:"
+            r"(?:economy|eco|fare)\s+(?:basic|light|lite|saver|value|standard|classic|comfort|flex|flexi|deluxe|essential|choice(?:\s+plus)?|plus|super|extra)"
+            r"|(?:basic|light|lite|saver|value|standard|classic|comfort|flex|flexi|deluxe|essential)\s+(?:economy|fare)"
+            r"|bare\s+fare|choice\s+plus"
+            r")\b",
+            re.IGNORECASE,
+        )
+        fare_attrs: list[tuple[bool | None, bool | None, str, tuple[str, ...]]] = []
+        for tk in tks_all:
+            bag_f = tk.get("checked_baggage_included") if isinstance(tk.get("checked_baggage_included"), bool) else None
+            req_bag_f = tk.get("requested_baggage_included") if isinstance(tk.get("requested_baggage_included"), bool) else None
+            f_cls = str(tk.get("fare_class") or tk.get("fare_brand") or tk.get("fare_family") or "").strip().lower()
+            f_txt = " ".join(
+                str(tk.get(k) or "") for k in ("fare_class", "fare_brand", "fare_family", "baggage_summary", "note")
+            )
+            f_toks = tuple(sorted({re.sub(r"\s+", " ", m.group(0).lower()) for m in _fare_fam_re.finditer(f_txt)}))
+            fare_attrs.append((bag_f, req_bag_f, f_cls, f_toks))
+
+        def _pair_has_comparable_fare_diff(a: tuple[bool | None, bool | None, str, tuple[str, ...]], b: tuple[bool | None, bool | None, str, tuple[str, ...]]) -> bool:
+            if a[0] is not None and b[0] is not None and a[0] != b[0]:
+                return True
+            if a[1] is not None and b[1] is not None and a[1] != b[1]:
+                return True
+            if a[2] and b[2] and a[2] != b[2]:
+                return True
+            if a[3] and b[3] and a[3] != b[3]:
+                return True
+            return False
+
+        same_seller_multi_fare = all(
+            _pair_has_comparable_fare_diff(fare_attrs[i_f], fare_attrs[j_f])
+            for i_f in range(len(fare_attrs))
+            for j_f in range(i_f + 1, len(fare_attrs))
+        )
+        if not same_seller_multi_fare:
             return [item]
         base_id = str(item.get("itinerary_id") or "").strip() or _item_diag_label(item)
-        sw_list.append(f"{base_id}:SINGLE_MULTI_SELLER_AUTO_SPLIT({len(tks_all)})")
-        split_items: list[dict[str, Any]] = []
+        sw_list.append(f"{base_id}:SINGLE_MULTI_FARE_AUTO_SPLIT({len(tks_all)})")
+        split_items_f: list[dict[str, Any]] = []
         for s_idx, tk in enumerate(tks_all, start=1):
             cloned_it = json.loads(json.dumps(item, ensure_ascii=False))
             tk_one = json.loads(json.dumps(tk, ensure_ascii=False))
             if "ticket_no" in tk_one:
                 tk_one["ticket_no"] = 1
-            cloned_it["itinerary_id"] = f"{base_id}-seller{s_idx}"
+            cloned_it["itinerary_id"] = f"{base_id}-fare{s_idx}"
             cloned_it["tickets"] = [tk_one]
-            split_items.append(cloned_it)
-        return split_items
+            split_items_f.append(cloned_it)
+        return split_items_f
+
+    def _parse_wall_seconds(ts: str) -> int | None:
+        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?", str(ts or "").strip())
+        if not m:
+            return None
+        try:
+            d_obj = _dt_cls(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6) or 0))
+            return int((d_obj - _dt_cls(1970, 1, 1)).total_seconds())
+        except Exception:
+            return None
+
+    def _seg_chain_key(segs_l: list[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
+        return tuple(
+            (normalize_airport_alias(s.get("dep_iata")) or "", normalize_airport_alias(s.get("arr_iata")) or "")
+            for s in segs_l
+        )
+
+    def _pick_unique_physical_flight(
+        cands_raw: list[tuple[int, list[dict[str, Any]]]],
+        *,
+        min_rank: int = 1,
+        expected_dep: str = "",
+        expected_arr: str = "",
+        expected_chain: tuple[tuple[str, str], ...] | None = None,
+        expected_partial_chain: tuple[tuple[str, str], ...] | None = None,
+        expected_stops: int | None = None,
+        target_dep_sec: int | str | None = None,
+        target_arr_sec: int | str | None = None,
+        target_seg_times: list[tuple[int | str | None, int | str | None]] | None = None,
+        max_endpoint_drift_sec: int = 300,
+    ) -> tuple[list[dict[str, Any]] | None, int, int]:
+        """Group candidates into distinct physical flights first; returns (matched_segs, top_authority_rank, n_clusters_or_ties)."""
+        filtered: list[tuple[int, list[dict[str, Any]], tuple[str, ...], tuple[tuple[str, str], ...], list[tuple[int, int]], str]] = []
+        for r, segs in cands_raw:
+            if r < min_rank or not segs:
+                continue
+            if expected_stops is not None and (len(segs) - 1) != expected_stops:
+                continue
+            d_i = normalize_airport_alias(segs[0].get("dep_iata")) or ""
+            a_i = normalize_airport_alias(segs[-1].get("arr_iata")) or ""
+            if expected_dep and d_i != expected_dep:
+                continue
+            if expected_arr and a_i != expected_arr:
+                continue
+            chain = _seg_chain_key(segs)
+            if expected_chain is not None and chain != expected_chain:
+                continue
+            if expected_partial_chain is not None:
+                if len(chain) != len(expected_partial_chain):
+                    continue
+                if any((ed and gd != ed) or (ea and ga != ea) for (ed, ea), (gd, ga) in zip(expected_partial_chain, chain)):
+                    continue
+            seg_times: list[tuple[int, int]] = []
+            seg_airports: list[tuple[str, str]] = []
+            sig_parts: list[str] = []
+            ts_ok = True
+            for s in segs:
+                s_di = normalize_airport_alias(s.get("dep_iata")) or ""
+                s_ai = normalize_airport_alias(s.get("arr_iata")) or ""
+                s_dep_loc = _compose_shorthand_local_iso(s.get("dep_local"), "", iata=s_di) or str(s.get("dep_local") or "")
+                s_arr_loc = _compose_shorthand_local_iso(s.get("arr_local"), "", iata=s_ai) or str(s.get("arr_local") or "")
+                ds = _parse_wall_seconds(s_dep_loc)
+                as_ = _parse_wall_seconds(s_arr_loc)
+                if ds is None or as_ is None:
+                    ts_ok = False
+                    break
+                seg_times.append((ds, as_))
+                seg_airports.append((s_di, s_ai))
+                sig_parts.append(
+                    f"{_norm_fno_m(s.get('operating_flight_no') or s.get('flight_no'))}:{s_di}->{s_ai}:{s_dep_loc[:19]}:{s_arr_loc[:19]}"
+                )
+            if not ts_ok or not seg_times:
+                continue
+            d_sec, a_sec = seg_times[0][0], seg_times[-1][1]
+            eff_t_dep = (
+                _parse_wall_seconds(_compose_shorthand_local_iso(target_dep_sec, "", iata=seg_airports[0][0]) or target_dep_sec)
+                if isinstance(target_dep_sec, str)
+                else target_dep_sec
+            )
+            eff_t_arr = (
+                _parse_wall_seconds(_compose_shorthand_local_iso(target_arr_sec, "", iata=seg_airports[-1][1]) or target_arr_sec)
+                if isinstance(target_arr_sec, str)
+                else target_arr_sec
+            )
+            if eff_t_dep is not None and abs(d_sec - eff_t_dep) > max_endpoint_drift_sec:
+                continue
+            if eff_t_arr is not None and abs(a_sec - eff_t_arr) > max_endpoint_drift_sec:
+                continue
+            if target_seg_times is not None and len(target_seg_times) == len(seg_times):
+                seg_mismatch = False
+                for (td_raw, ta_raw), (cd_s, ca_s), (c_di, c_ai) in zip(target_seg_times, seg_times, seg_airports):
+                    td_s = (
+                        _parse_wall_seconds(_compose_shorthand_local_iso(td_raw, "", iata=c_di) or td_raw)
+                        if isinstance(td_raw, str)
+                        else td_raw
+                    )
+                    ta_s = (
+                        _parse_wall_seconds(_compose_shorthand_local_iso(ta_raw, "", iata=c_ai) or ta_raw)
+                        if isinstance(ta_raw, str)
+                        else ta_raw
+                    )
+                    if td_s is not None and abs(cd_s - td_s) > max_endpoint_drift_sec:
+                        seg_mismatch = True
+                        break
+                    if ta_s is not None and abs(ca_s - ta_s) > max_endpoint_drift_sec:
+                        seg_mismatch = True
+                        break
+                if seg_mismatch:
+                    continue
+            fnos_k = tuple(_norm_fno_m(s.get("operating_flight_no") or s.get("flight_no")) for s in segs)
+            sig = "|".join(sig_parts)
+            filtered.append((r, segs, fnos_k, chain, seg_times, sig))
+        if not filtered:
+            return None, 0, 0
+        clusters: list[list[tuple[int, list[dict[str, Any]], tuple[str, ...], tuple[tuple[str, str], ...], list[tuple[int, int]], str]]] = []
+        for entry in filtered:
+            placed = False
+            for cl in clusters:
+                rep = cl[0]
+                if (
+                    entry[2] == rep[2]
+                    and entry[3] == rep[3]
+                    and len(entry[4]) == len(rep[4])
+                    and all(abs(e_d - r_d) <= 300 and abs(e_a - r_a) <= 300 for (e_d, e_a), (r_d, r_a) in zip(entry[4], rep[4]))
+                ):
+                    cl.append(entry)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([entry])
+        if len(clusters) != 1:
+            return None, 0, len(clusters)
+        cl0 = clusters[0]
+        top_r = max(e[0] for e in cl0)
+        by_sig: dict[str, list[dict[str, Any]]] = {}
+        for e in cl0:
+            if e[0] == top_r:
+                by_sig[e[5]] = e[1]
+        if len(by_sig) == 1:
+            return next(iter(by_sig.values())), top_r, 1
+        return None, top_r, len(by_sig)
 
     return {
         "pre_normalize_it": _pre_normalize_it,
+        "propagate_recheck_self_transfer": _propagate_top_level_recheck_and_self_transfer,
         "expand_multi_seller_single": _expand_multi_seller_single,
         "infer_self_transfer_boundaries": _infer_self_transfer_boundaries,
+        "parse_shorthand_flight_numbers": _parse_shorthand_flight_numbers,
+        "is_shorthand_roundtrip": _is_shorthand_roundtrip,
+        "shorthand_connecting_min_stops": _shorthand_connecting_min_stops,
+        "compose_shorthand_local_iso": _compose_shorthand_local_iso,
+        "synthesize_nonstop_shorthand": _synthesize_nonstop_shorthand,
+        "parse_wall_seconds": _parse_wall_seconds,
+        "seg_chain_key": _seg_chain_key,
+        "pick_unique_physical_flight": _pick_unique_physical_flight,
         "item_diag_label": _item_diag_label,
         "norm_local_ts": _norm_local_ts,
         "norm_fno_m": _norm_fno_m,
@@ -5867,8 +6307,17 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         schema_warnings=schema_warnings,
     )
     _pre_normalize_it = _norm_kit["pre_normalize_it"]
+    _propagate_recheck_self_transfer = _norm_kit["propagate_recheck_self_transfer"]
     _expand_multi_seller_single = _norm_kit["expand_multi_seller_single"]
     _infer_self_transfer_boundaries = _norm_kit["infer_self_transfer_boundaries"]
+    _parse_shorthand_flight_numbers = _norm_kit["parse_shorthand_flight_numbers"]
+    _is_shorthand_roundtrip = _norm_kit["is_shorthand_roundtrip"]
+    _shorthand_connecting_min_stops = _norm_kit["shorthand_connecting_min_stops"]
+    _compose_shorthand_local_iso = _norm_kit["compose_shorthand_local_iso"]
+    _synthesize_nonstop_shorthand = _norm_kit["synthesize_nonstop_shorthand"]
+    _parse_wall_seconds = _norm_kit["parse_wall_seconds"]
+    _seg_chain_key = _norm_kit["seg_chain_key"]
+    _pick_unique_physical_flight = _norm_kit["pick_unique_physical_flight"]
     _item_diag_label = _norm_kit["item_diag_label"]
     _norm_local_ts = _norm_kit["norm_local_ts"]
     _norm_fno_m = _norm_kit["norm_fno_m"]
@@ -5920,16 +6369,6 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
     base_by_route_date_car: dict[tuple[str, str, str, str], dict[str, tuple[int, list[dict[str, Any]]]]] = {}
     verified_ev_ticket_ids: set[int] = set()
 
-    def _parse_wall_seconds(ts: str) -> int | None:
-        m = re.match(r"^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?", str(ts or "").strip())
-        if not m:
-            return None
-        try:
-            d_obj = datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)), int(m.group(5)), int(m.group(6) or 0))
-            return int((d_obj - datetime(1970, 1, 1)).total_seconds())
-        except Exception:
-            return None
-
     def _adjacent_iso_dates(iso_d: str) -> list[str]:
         if len(iso_d) != 10:
             return [iso_d] if iso_d else []
@@ -5938,12 +6377,6 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             return [d0.isoformat(), (d0 - _td_cls(days=1)).isoformat(), (d0 + _td_cls(days=1)).isoformat()]
         except Exception:
             return [iso_d]
-
-    def _seg_chain_key(segs_l: list[dict[str, Any]]) -> tuple[tuple[str, str], ...]:
-        return tuple(
-            (normalize_airport_alias(s.get("dep_iata")) or "", normalize_airport_alias(s.get("arr_iata")) or "")
-            for s in segs_l
-        )
 
     def _resolve_item_evidence_pass1(item: dict[str, Any], *, is_extra: bool) -> None:
         iid = _item_diag_label(item)
@@ -6033,104 +6466,6 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         ranks = [_ticket_authority_rank(tk) for tk in tks]
         return min(ranks) if ranks else 0
 
-    def _pick_unique_physical_flight(
-        cands_raw: list[tuple[int, list[dict[str, Any]]]],
-        *,
-        min_rank: int = 1,
-        expected_dep: str = "",
-        expected_arr: str = "",
-        expected_chain: tuple[tuple[str, str], ...] | None = None,
-        expected_partial_chain: tuple[tuple[str, str], ...] | None = None,
-        expected_stops: int | None = None,
-        target_dep_sec: int | None = None,
-        target_arr_sec: int | None = None,
-        target_seg_times: list[tuple[int | None, int | None]] | None = None,
-        max_endpoint_drift_sec: int = 300,
-    ) -> tuple[list[dict[str, Any]] | None, int, int]:
-        """Group candidates into distinct physical flights first; returns (matched_segs, top_authority_rank, n_clusters_or_ties)."""
-        filtered: list[tuple[int, list[dict[str, Any]], tuple[str, ...], tuple[tuple[str, str], ...], list[tuple[int, int]], str]] = []
-        for r, segs in cands_raw:
-            if r < min_rank or not segs:
-                continue
-            if expected_stops is not None and (len(segs) - 1) != expected_stops:
-                continue
-            d_i = normalize_airport_alias(segs[0].get("dep_iata")) or ""
-            a_i = normalize_airport_alias(segs[-1].get("arr_iata")) or ""
-            if expected_dep and d_i != expected_dep:
-                continue
-            if expected_arr and a_i != expected_arr:
-                continue
-            chain = _seg_chain_key(segs)
-            if expected_chain is not None and chain != expected_chain:
-                continue
-            if expected_partial_chain is not None:
-                if len(chain) != len(expected_partial_chain):
-                    continue
-                if any((ed and gd != ed) or (ea and ga != ea) for (ed, ea), (gd, ga) in zip(expected_partial_chain, chain)):
-                    continue
-            seg_times: list[tuple[int, int]] = []
-            ts_ok = True
-            for s in segs:
-                ds = _parse_wall_seconds(str(s.get("dep_local") or ""))
-                as_ = _parse_wall_seconds(str(s.get("arr_local") or ""))
-                if ds is None or as_ is None:
-                    ts_ok = False
-                    break
-                seg_times.append((ds, as_))
-            if not ts_ok or not seg_times:
-                continue
-            d_sec, a_sec = seg_times[0][0], seg_times[-1][1]
-            if target_dep_sec is not None and abs(d_sec - target_dep_sec) > max_endpoint_drift_sec:
-                continue
-            if target_arr_sec is not None and abs(a_sec - target_arr_sec) > max_endpoint_drift_sec:
-                continue
-            if target_seg_times is not None and len(target_seg_times) == len(seg_times):
-                seg_mismatch = False
-                for (td_s, ta_s), (cd_s, ca_s) in zip(target_seg_times, seg_times):
-                    if td_s is not None and abs(cd_s - td_s) > max_endpoint_drift_sec:
-                        seg_mismatch = True
-                        break
-                    if ta_s is not None and abs(ca_s - ta_s) > max_endpoint_drift_sec:
-                        seg_mismatch = True
-                        break
-                if seg_mismatch:
-                    continue
-            fnos_k = tuple(_norm_fno_m(s.get("operating_flight_no") or s.get("flight_no")) for s in segs)
-            sig = "|".join(
-                f"{_norm_fno_m(s.get('operating_flight_no') or s.get('flight_no'))}:{normalize_airport_alias(s.get('dep_iata'))}->{normalize_airport_alias(s.get('arr_iata'))}:{str(s.get('dep_local') or '')[:19]}:{str(s.get('arr_local') or '')[:19]}"
-                for s in segs
-            )
-            filtered.append((r, segs, fnos_k, chain, seg_times, sig))
-        if not filtered:
-            return None, 0, 0
-        clusters: list[list[tuple[int, list[dict[str, Any]], tuple[str, ...], tuple[tuple[str, str], ...], list[tuple[int, int]], str]]] = []
-        for entry in filtered:
-            placed = False
-            for cl in clusters:
-                rep = cl[0]
-                if (
-                    entry[2] == rep[2]
-                    and entry[3] == rep[3]
-                    and len(entry[4]) == len(rep[4])
-                    and all(abs(e_d - r_d) <= 300 and abs(e_a - r_a) <= 300 for (e_d, e_a), (r_d, r_a) in zip(entry[4], rep[4]))
-                ):
-                    cl.append(entry)
-                    placed = True
-                    break
-            if not placed:
-                clusters.append([entry])
-        if len(clusters) != 1:
-            return None, 0, len(clusters)
-        cl0 = clusters[0]
-        top_r = max(e[0] for e in cl0)
-        by_sig: dict[str, list[dict[str, Any]]] = {}
-        for e in cl0:
-            if e[0] == top_r:
-                by_sig[e[5]] = e[1]
-        if len(by_sig) == 1:
-            return next(iter(by_sig.values())), top_r, 1
-        return None, top_r, len(by_sig)
-
     def _index_schedule_item(item: dict[str, Any]) -> None:
         if not align_from_base:
             return
@@ -6149,11 +6484,12 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             if auth_r <= 0:
                 continue
             fnos = tuple(_norm_fno_m(s.get("operating_flight_no") or s.get("flight_no")) for s in segs)
-            dep_d = str(segs[0].get("dep_local") or "")[:10]
-            dep_i = normalize_airport_alias(segs[0].get("dep_iata"))
-            arr_i = normalize_airport_alias(segs[-1].get("arr_iata"))
+            dep_i = normalize_airport_alias(segs[0].get("dep_iata")) or ""
+            arr_i = normalize_airport_alias(segs[-1].get("arr_iata")) or ""
+            dep_loc_0 = _compose_shorthand_local_iso(segs[0].get("dep_local"), "", iata=dep_i) or str(segs[0].get("dep_local") or "")
+            dep_d = dep_loc_0[:10]
             sig = "|".join(
-                f"{_norm_fno_m(s.get('operating_flight_no') or s.get('flight_no'))}:{normalize_airport_alias(s.get('dep_iata'))}->{normalize_airport_alias(s.get('arr_iata'))}:{str(s.get('dep_local') or '')[:19]}:{str(s.get('arr_local') or '')[:19]}"
+                f"{_norm_fno_m(s.get('operating_flight_no') or s.get('flight_no'))}:{normalize_airport_alias(s.get('dep_iata'))}->{normalize_airport_alias(s.get('arr_iata'))}:{(_compose_shorthand_local_iso(s.get('dep_local'), '', iata=normalize_airport_alias(s.get('dep_iata')) or '') or str(s.get('dep_local') or ''))[:19]}:{(_compose_shorthand_local_iso(s.get('arr_local'), '', iata=normalize_airport_alias(s.get('arr_iata')) or '') or str(s.get('arr_local') or ''))[:19]}"
                 for s in segs
             )
             tmpl = json.loads(json.dumps(segs, ensure_ascii=False))
@@ -6176,6 +6512,21 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 for ck in car_keys:
                     _store(base_by_route_date_car, (dep_i, arr_i, dep_d, ck))
 
+    def _seg_loc_iso(seg: dict[str, Any], ts_k: str, ap_k: str, fallback_ap: str = "") -> str:
+        raw_v = str(seg.get(ts_k) or "").strip()
+        if not raw_v:
+            return ""
+        ap_v = normalize_airport_alias(seg.get(ap_k)) or fallback_ap
+        return _compose_shorthand_local_iso(raw_v, "", iata=ap_v) or raw_v
+
+    def _seg_time_spec(seg: dict[str, Any], ts_k: str, ap_k: str, fallback_ap: str = "") -> int | str | None:
+        loc_v = _seg_loc_iso(seg, ts_k, ap_k, fallback_ap)
+        if not loc_v:
+            return None
+        if re.search(r"(?:Z|[+-]\d{2}:?\d{2})$", loc_v, re.IGNORECASE):
+            return loc_v
+        return _parse_wall_seconds(loc_v)
+
     def _apply_aligned_leg_segments(
         item: dict[str, Any],
         lg_idx: int | None,
@@ -6194,26 +6545,42 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             strip_st = (item_st is False) or (ps_u == "SINGLE" and item_st is not True)
             for ms in cloned:
                 ms.pop("baggage_recheck_required", None)
+                ms.pop("baggage_recheck_after", None)
+                ms.pop("baggage_recheck_before", None)
+                ms.pop("collect_and_recheck_baggage", None)
                 if strip_st:
                     ms.pop("self_transfer", None)
                     ms.pop("self_transfer_after", None)
                 elif not ps_u.startswith("DIY") and item_st is not True:
                     ms.pop("self_transfer", None)
                     ms.pop("self_transfer_after", None)
-            if item_st is True and len(cloned) >= 2 and not any(ms.get("self_transfer") or ms.get("self_transfer_after") for ms in cloned):
-                if len(cloned) == 2:
-                    cloned[1]["self_transfer"] = True
-                else:
-                    inferred_cl = _infer_self_transfer_boundaries(cloned)
-                    if inferred_cl:
-                        for k_cl in inferred_cl:
-                            cloned[k_cl]["self_transfer"] = True
+            # When the target itinerary carries authoritative multi-ticket segment ownership, clear any template-inferred
+            # self_transfer flags that conflict with same-ticket segment pairs (e.g., Kiwi template carrier-change flag on LHR 90m!).
+            tks_cl = [t for t in (item.get("tickets") or []) if isinstance(t, dict)]
+            if len(tks_cl) >= 2 and len(cloned) >= 2:
+                try:
+                    probe_lgs = json.loads(json.dumps(item.get("legs") or [], ensure_ascii=False))
+                    leg_offset_cl = 0
+                    if lg_idx is not None and 0 <= lg_idx < len(probe_lgs) and isinstance(probe_lgs[lg_idx], dict):
+                        leg_offset_cl = sum(
+                            len((lg_p.get("segments") or []))
+                            for lg_p in probe_lgs[:lg_idx]
+                            if isinstance(lg_p, dict)
+                        )
+                        probe_lgs[lg_idx]["segments"] = cloned
                     else:
-                        for ms in cloned[1:]:
-                            ms["self_transfer"] = True
-            if item.get("baggage_recheck_required") is True and len(cloned) >= 2:
-                for ms in cloned[:-1]:
-                    ms["baggage_recheck_required"] = True
+                        probe_lgs = [{"leg_id": "out", "segments": cloned}]
+                    smap_cl, is_auth_cl = assign_segments_to_tickets(probe_lgs, tks_cl, return_authoritative=True)
+                    if is_auth_cl:
+                        s2t_cl = {si_c: ti_c for ti_c, sl_c in enumerate(smap_cl) for si_c in sl_c}
+                        for k_c in range(1, len(cloned)):
+                            o_prev_c = s2t_cl.get(leg_offset_cl + k_c - 1)
+                            o_cur_c = s2t_cl.get(leg_offset_cl + k_c)
+                            if o_prev_c is not None and o_cur_c is not None and o_prev_c == o_cur_c:
+                                cloned[k_c].pop("self_transfer", None)
+                                cloned[k_c - 1].pop("self_transfer_after", None)
+                except Exception:
+                    pass
             return cloned
 
         if lg_idx is not None:
@@ -6225,15 +6592,17 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                     for idx_s, (osg, nsg) in enumerate(zip(orig_segs, matched_segs)):
                         own_r = seg_auth_ranks[idx_s] if (seg_auth_ranks and idx_s < len(seg_auth_ranks)) else 0
                         is_protected_seg = bool(own_r >= 3 or (cand_auth > 0 and own_r >= cand_auth))
-                        for ts_k in ("dep_local", "arr_local"):
+                        for ts_k, ap_k in (("dep_local", "dep_iata"), ("arr_local", "arr_iata")):
                             cur_v = str(osg.get(ts_k) or "").strip()
                             new_v = str(nsg.get(ts_k) or "").strip()
                             if not new_v:
                                 continue
+                            cur_loc = _seg_loc_iso(osg, ts_k, ap_k, normalize_airport_alias(nsg.get(ap_k)) or "")
+                            new_loc = _seg_loc_iso(nsg, ts_k, ap_k, normalize_airport_alias(osg.get(ap_k)) or "")
                             if cur_v and is_protected_seg:
-                                if cur_v[:19] != new_v[:19]:
+                                if cur_loc[:19] != new_loc[:19]:
                                     alignment_warnings.append(f"{iid or _item_diag_label(item)}:leg{lg_idx}:seg{idx_s}:ALIGNMENT_CONFLICT_PROTECTED_SEGMENT")
-                            elif cur_v[:19] != new_v[:19]:
+                            elif (not cur_v) or (cur_loc[:19] != new_loc[:19]):
                                 osg[ts_k] = new_v
                                 mutated = True
                         for k_fill in ("dep_iata", "arr_iata", "dep_tz", "arr_tz", "airline", "operating_flight_no", "duration_min"):
@@ -6241,8 +6610,10 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                                 osg[k_fill] = nsg[k_fill]
                     return mutated
                 lgs_e[lg_idx]["segments"] = _clone_matched_respecting_semantics()
+                _propagate_recheck_self_transfer(item)
                 return True
         item["legs"] = [{"leg_id": "out", "segments": _clone_matched_respecting_semantics()}]
+        _propagate_recheck_self_transfer(item)
         return True
 
     def _try_align_extra(item: dict[str, Any]) -> None:
@@ -6252,17 +6623,39 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
         iid = _item_diag_label(item)
         lgs = item.get("legs") or []
 
-        # Case 1: Empty legs (top-level `flights` shorthand without `legs[]`)
+        # Case 1: Empty legs (top-level `flights` / `flight_numbers` / `flight_no` shorthand without `legs[]`)
         # Date-only shorthand has NO time-of-day: strictly match exact `dep_d` (NEVER shift across +/-1d!).
+        # Round-trip shorthand MUST NOT collapse into a 1-leg OW via Case 1!
         if not lgs:
-            raw_flts = item.get("flights")
-            if isinstance(raw_flts, str):
-                raw_flts = [x.strip() for x in re.split(r"[+,/\s]+", raw_flts) if x.strip()]
-            fnos = tuple(_norm_fno_m(f) for f in (raw_flts or []) if _norm_fno_m(f))
-            dep_d = str(item.get("dep_date") or "")[:10]
-            arr_d_hint = str(item.get("arrival_date") or item.get("arr_date") or "")[:10]
-            dep_i = normalize_airport_alias(item.get("dep_iata")) or ""
-            arr_i = normalize_airport_alias(item.get("arr_iata")) or ""
+            if _is_shorthand_roundtrip(item):
+                return
+            fnos = tuple(_norm_fno_m(f) for f in _parse_shorthand_flight_numbers(item) if _norm_fno_m(f))
+
+            def _extract_iso_date_prefix(*vals: Any) -> str:
+                for v in vals:
+                    s_v = str(v or "").strip()[:10]
+                    if re.match(r"^\d{4}-\d{2}-\d{2}$", s_v):
+                        return s_v
+                return ""
+
+            dep_d = _extract_iso_date_prefix(
+                item.get("dep_date"),
+                item.get("departure_date"),
+                item.get("dep_local"),
+                item.get("departure"),
+                item.get("departure_time"),
+                item.get("dep_time"),
+            )
+            arr_d_hint = _extract_iso_date_prefix(
+                item.get("arrival_date"),
+                item.get("arr_date"),
+                item.get("arr_local"),
+                item.get("arrival"),
+                item.get("arrival_time"),
+                item.get("arr_time"),
+            )
+            dep_i = normalize_airport_alias(item.get("dep_iata") or item.get("origin") or item.get("from")) or ""
+            arr_i = normalize_airport_alias(item.get("arr_iata") or item.get("destination") or item.get("dest") or item.get("to")) or ""
             car = str(item.get("airline") or item.get("carrier") or "").strip().upper()
             raw_stops = item.get("stops")
             exp_stops: int | None = None
@@ -6271,22 +6664,26 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                     exp_stops = int(str(raw_stops).strip())
                 except Exception:
                     exp_stops = None
-            is_nonstop_hint = (exp_stops in (None, 0))
+            min_stops_hint = _shorthand_connecting_min_stops(item)
+            if exp_stops is not None and exp_stops < min_stops_hint:
+                alignment_warnings.append(f"{iid}:STOPS_MISMATCH({exp_stops}<{min_stops_hint})")
+                return
+            is_nonstop_hint = (exp_stops in (None, 0)) and (min_stops_hint == 0)
 
-            def _shorthand_ts_iso(raw_t: Any, base_d: str) -> str:
-                ts_s = str(raw_t or "").strip()
-                if not ts_s:
-                    return ""
-                norm_s = _norm_local_ts(ts_s)
-                if re.match(r"^\d{4}-\d{2}-\d{2}T", norm_s):
-                    return norm_s
-                m_hm = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", ts_s)
-                if m_hm and len(base_d) == 10:
-                    return f"{base_d}T{int(m_hm.group(1)):02d}:{m_hm.group(2)}:{m_hm.group(3) or '00'}"
-                return ""
-
-            sh_dep_iso = _shorthand_ts_iso(item.get("dep_local") or item.get("dep_time") or item.get("departure_time"), dep_d)
-            sh_arr_iso = _shorthand_ts_iso(item.get("arr_local") or item.get("arr_time") or item.get("arrival_time"), arr_d_hint or dep_d)
+            sh_dep_iso = _compose_shorthand_local_iso(
+                item.get("dep_local") or item.get("departure") or item.get("dep_time") or item.get("departure_time"),
+                dep_d,
+                iata=dep_i,
+            )
+            if len(sh_dep_iso) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}$", sh_dep_iso[:10]):
+                dep_d = sh_dep_iso[:10]
+            sh_arr_iso = _compose_shorthand_local_iso(
+                item.get("arr_local") or item.get("arrival") or item.get("arr_time") or item.get("arrival_time"),
+                arr_d_hint or dep_d,
+                iata=arr_i,
+            )
+            if len(sh_arr_iso) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}$", sh_arr_iso[:10]):
+                arr_d_hint = sh_arr_iso[:10]
             sh_dep_sec = _parse_wall_seconds(sh_dep_iso) if sh_dep_iso else None
             sh_arr_sec = _parse_wall_seconds(sh_arr_iso) if sh_arr_iso else None
             raw_cands: list[tuple[int, list[dict[str, Any]]]] = []
@@ -6297,8 +6694,13 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                     raw_cands.extend((base_by_fnos_date.get((fnos, "")) or {}).values())
             elif dep_i and arr_i and len(dep_d) == 10 and car and is_nonstop_hint:
                 raw_cands.extend((base_by_route_date_car.get((dep_i, arr_i, dep_d, car)) or {}).values())
+            raw_cands_filtered = (
+                [(rk, sg_c) for (rk, sg_c) in raw_cands if (len(sg_c) - 1) >= min_stops_hint]
+                if min_stops_hint > 0
+                else raw_cands
+            )
             matched_segs, cand_auth, n_cands = _pick_unique_physical_flight(
-                raw_cands,
+                raw_cands_filtered,
                 min_rank=1,
                 expected_dep=dep_i,
                 expected_arr=arr_i,
@@ -6308,8 +6710,18 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 max_endpoint_drift_sec=300,
             )
             if matched_segs is not None and n_cands == 1:
-                got_dep_d = str(matched_segs[0].get("dep_local") or "")[:10]
-                got_arr_d = str(matched_segs[-1].get("arr_local") or "")[:10]
+                got_dep_iso = _compose_shorthand_local_iso(
+                    matched_segs[0].get("dep_local"),
+                    "",
+                    iata=normalize_airport_alias(matched_segs[0].get("dep_iata")) or dep_i,
+                ) or str(matched_segs[0].get("dep_local") or "")
+                got_arr_iso = _compose_shorthand_local_iso(
+                    matched_segs[-1].get("arr_local"),
+                    "",
+                    iata=normalize_airport_alias(matched_segs[-1].get("arr_iata")) or arr_i,
+                ) or str(matched_segs[-1].get("arr_local") or "")
+                got_dep_d = got_dep_iso[:10]
+                got_arr_d = got_arr_iso[:10]
                 if len(dep_d) == 10 and got_dep_d and got_dep_d != dep_d:
                     alignment_warnings.append(f"{iid}:DEP_DATE_MISMATCH({dep_d}!={got_dep_d})")
                     return
@@ -6322,10 +6734,20 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 sh_own_r = max((_ticket_authority_rank(t) for t in sh_tks), default=0)
                 if (sh_own_r >= 3 or (cand_auth > 0 and sh_own_r >= cand_auth)) and item.get("legs") and item["legs"][0].get("segments"):
                     al_segs0 = item["legs"][0]["segments"]
-                    if sh_dep_iso and str(al_segs0[0].get("dep_local") or "")[:19] != sh_dep_iso[:19]:
+                    al_dep_loc = _compose_shorthand_local_iso(
+                        al_segs0[0].get("dep_local"),
+                        "",
+                        iata=normalize_airport_alias(al_segs0[0].get("dep_iata")) or dep_i,
+                    ) or str(al_segs0[0].get("dep_local") or "")
+                    al_arr_loc = _compose_shorthand_local_iso(
+                        al_segs0[-1].get("arr_local"),
+                        "",
+                        iata=normalize_airport_alias(al_segs0[-1].get("arr_iata")) or arr_i,
+                    ) or str(al_segs0[-1].get("arr_local") or "")
+                    if sh_dep_iso and al_dep_loc[:19] != sh_dep_iso[:19]:
                         al_segs0[0]["dep_local"] = sh_dep_iso
                         alignment_warnings.append(f"{iid}:leg0:seg0:ALIGNMENT_CONFLICT_PROTECTED_SEGMENT")
-                    if sh_arr_iso and str(al_segs0[-1].get("arr_local") or "")[:19] != sh_arr_iso[:19]:
+                    if sh_arr_iso and al_arr_loc[:19] != sh_arr_iso[:19]:
                         al_segs0[-1]["arr_local"] = sh_arr_iso
                         alignment_warnings.append(f"{iid}:leg0:seg{len(al_segs0)-1}:ALIGNMENT_CONFLICT_PROTECTED_SEGMENT")
                 if got_dep_d and item.get("dep_date") is not None:
@@ -6335,7 +6757,41 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 aligned_count += 1
             elif n_cands > 1:
                 alignment_warnings.append(f"{iid}:AMBIGUOUS_BASE_CANDIDATES({n_cands})")
-            else:
+            elif raw_cands:
+                # Base already contains candidate(s) for this exact flight/date, but endpoint/time/stops conflicted -> NEVER fabricate a nonstop leg over a conflict!
+                unfiltered_segs, _, n_unf = _pick_unique_physical_flight(
+                    raw_cands_filtered,
+                    min_rank=1,
+                    expected_dep=dep_i,
+                    expected_arr=arr_i,
+                    expected_stops=exp_stops,
+                )
+                if unfiltered_segs is not None and n_unf == 1:
+                    u_dep_d = (
+                        _compose_shorthand_local_iso(
+                            unfiltered_segs[0].get("dep_local"),
+                            "",
+                            iata=normalize_airport_alias(unfiltered_segs[0].get("dep_iata")) or dep_i,
+                        )
+                        or str(unfiltered_segs[0].get("dep_local") or "")
+                    )[:10]
+                    u_arr_d = (
+                        _compose_shorthand_local_iso(
+                            unfiltered_segs[-1].get("arr_local"),
+                            "",
+                            iata=normalize_airport_alias(unfiltered_segs[-1].get("arr_iata")) or arr_i,
+                        )
+                        or str(unfiltered_segs[-1].get("arr_local") or "")
+                    )[:10]
+                    if len(dep_d) == 10 and u_dep_d and u_dep_d != dep_d:
+                        alignment_warnings.append(f"{iid}:DEP_DATE_MISMATCH({dep_d}!={u_dep_d})")
+                    elif len(arr_d_hint) == 10 and u_arr_d and u_arr_d != arr_d_hint:
+                        alignment_warnings.append(f"{iid}:ARR_DATE_MISMATCH({arr_d_hint}!={u_arr_d})")
+                    else:
+                        alignment_warnings.append(f"{iid}:NO_BASE_MATCH")
+                else:
+                    alignment_warnings.append(f"{iid}:NO_BASE_MATCH")
+            elif not _synthesize_nonstop_shorthand(item):
                 alignment_warnings.append(f"{iid}:NO_BASE_MATCH")
             return
 
@@ -6361,12 +6817,14 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 if min_seg_auth >= 3:
                     continue
                 fnos_c = tuple(_norm_fno_m(s.get("operating_flight_no") or s.get("flight_no")) for s in segs_cur)
-                dep_d_c = str(segs_cur[0].get("dep_local") or "")[:10]
                 dep_i_c = normalize_airport_alias(segs_cur[0].get("dep_iata")) or ""
                 arr_i_c = normalize_airport_alias(segs_cur[-1].get("arr_iata")) or ""
+                dep_loc_c = _seg_loc_iso(segs_cur[0], "dep_local", "dep_iata", dep_i_c)
+                arr_loc_c = _seg_loc_iso(segs_cur[-1], "arr_local", "arr_iata", arr_i_c)
+                dep_d_c = dep_loc_c[:10]
                 chain_c = _seg_chain_key(segs_cur)
-                d_cur_s = _parse_wall_seconds(str(segs_cur[0].get("dep_local") or ""))
-                a_cur_s = _parse_wall_seconds(str(segs_cur[-1].get("arr_local") or ""))
+                d_cur_s = _parse_wall_seconds(dep_loc_c)
+                a_cur_s = _parse_wall_seconds(arr_loc_c)
                 if not (all(fnos_c) and len(dep_d_c) == 10 and dep_i_c and arr_i_c and d_cur_s is not None and a_cur_s is not None):
                     if is_explicit_approx:
                         all_legs_complete_after = False
@@ -6390,8 +6848,11 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 if not is_explicit_approx:
                     if len(segs_cur) >= 3:
                         interm_times = [
-                            (_parse_wall_seconds(str(s.get("dep_local") or "")), _parse_wall_seconds(str(s.get("arr_local") or "")))
-                            for s in segs_cur
+                            (
+                                _seg_time_spec(s, "dep_local", "dep_iata", dep_i_c if i_sr == 0 else ""),
+                                _seg_time_spec(s, "arr_local", "arr_iata", arr_i_c if i_sr == len(segs_cur) - 1 else ""),
+                            )
+                            for i_sr, s in enumerate(segs_cur)
                         ]
                     elif len(segs_cur) == 2 and not is_gf_l1_rough_2seg:
                         # Enforce strict per-segment operating times on every REFRESHED (rank 2) or non-protected segment;
@@ -6400,7 +6861,10 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                         if max_seg_auth < 3 or any(r == 2 for r in seg_ranks):
                             interm_times = [
                                 (
-                                    (_parse_wall_seconds(str(s.get("dep_local") or "")), _parse_wall_seconds(str(s.get("arr_local") or "")))
+                                    (
+                                        _seg_time_spec(s, "dep_local", "dep_iata", dep_i_c if i_sr == 0 else ""),
+                                        _seg_time_spec(s, "arr_local", "arr_iata", arr_i_c if i_sr == len(segs_cur) - 1 else ""),
+                                    )
                                     if (max_seg_auth < 3 or (i_sr < len(seg_ranks) and seg_ranks[i_sr] == 2))
                                     else (None, None)
                                 )
@@ -6427,8 +6891,8 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                         all_legs_complete_after = False
                     continue
                 changed = any(
-                    (str(cs.get("dep_local") or "")[:19] != str(ms.get("dep_local") or "")[:19])
-                    or (str(cs.get("arr_local") or "")[:19] != str(ms.get("arr_local") or "")[:19])
+                    (_seg_loc_iso(cs, "dep_local", "dep_iata")[:19] != _seg_loc_iso(ms, "dep_local", "dep_iata")[:19])
+                    or (_seg_loc_iso(cs, "arr_local", "arr_iata")[:19] != _seg_loc_iso(ms, "arr_local", "arr_iata")[:19])
                     for cs, ms in zip(segs_cur, matched_segs)
                 )
                 if changed:
@@ -6446,17 +6910,20 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
                 all_legs_complete_after = False
                 continue
             fnos = tuple(_norm_fno_m(f) for f in fnos_raw if _norm_fno_m(f))
-            dep_d = str(
-                (segs_cur[0].get("dep_local") if segs_cur else "")
-                or (item.get("dep_date") if lg_idx == 0 else "")
-                or ""
-            )[:10]
-            dep_i = normalize_airport_alias((segs_cur[0].get("dep_iata") if segs_cur else "") or (item.get("dep_iata") if lg_idx == 0 else "")) or ""
-            arr_i = normalize_airport_alias((segs_cur[-1].get("arr_iata") if segs_cur else "") or (item.get("arr_iata") if lg_idx == 0 else "")) or ""
+            dep_i = normalize_airport_alias(
+                (segs_cur[0].get("dep_iata") if segs_cur else "")
+                or ((item.get("dep_iata") or item.get("origin") or item.get("from")) if lg_idx == 0 else "")
+            ) or ""
+            arr_i = normalize_airport_alias(
+                (segs_cur[-1].get("arr_iata") if segs_cur else "")
+                or ((item.get("arr_iata") or item.get("destination") or item.get("dest") or item.get("to")) if lg_idx == 0 else "")
+            ) or ""
+            dep_loc_p = _seg_loc_iso(segs_cur[0], "dep_local", "dep_iata", dep_i) if segs_cur else ""
+            dep_d = str(dep_loc_p or (item.get("dep_date") if lg_idx == 0 else "") or "")[:10]
             exp_chain = _seg_chain_key(segs_cur) if (segs_cur and all(s.get("dep_iata") and s.get("arr_iata") for s in segs_cur)) else None
             exp_partial = _seg_chain_key(segs_cur) if (segs_cur and exp_chain is None and any(s.get("dep_iata") or s.get("arr_iata") for s in segs_cur)) else None
-            t_dep_s = _parse_wall_seconds(str(segs_cur[0].get("dep_local") or "")) if segs_cur else None
-            t_arr_s = _parse_wall_seconds(str(segs_cur[-1].get("arr_local") or "")) if segs_cur else None
+            t_dep_s = _seg_time_spec(segs_cur[0], "dep_local", "dep_iata", dep_i) if segs_cur else None
+            t_arr_s = _seg_time_spec(segs_cur[-1], "arr_local", "arr_iata", arr_i) if segs_cur else None
             car = str((segs_cur[0].get("airline") if segs_cur else "") or (item.get("airline") or item.get("carrier") if lg_idx == 0 else "") or "").strip().upper()
             raw_stops = item.get("stops") if len(lgs) == 1 else (len(segs_cur) - 1 if segs_cur else None)
             is_nonstop_hint = (raw_stops in (None, "", 0, "0")) and (len(segs_cur) <= 1)
@@ -6475,8 +6942,11 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
             part_seg_times = None
             if not is_explicit_approx and segs_cur:
                 part_seg_times = [
-                    (_parse_wall_seconds(str(s.get("dep_local") or "")), _parse_wall_seconds(str(s.get("arr_local") or "")))
-                    for s in segs_cur
+                    (
+                        t_dep_s if i_sp == 0 else _seg_time_spec(s, "dep_local", "dep_iata"),
+                        t_arr_s if i_sp == len(segs_cur) - 1 else _seg_time_spec(s, "arr_local", "arr_iata"),
+                    )
+                    for i_sp, s in enumerate(segs_cur)
                 ]
             matched_segs, cand_auth, n_cands = _pick_unique_physical_flight(
                 raw_cands_p,
@@ -6509,6 +6979,10 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
     def _finalize_it(item: dict[str, Any], *, is_extra: bool) -> dict[str, Any]:
         if is_extra:
             _try_align_extra(item)
+        # Only synthesize directly when alignment was NOT run (or non-extra item);
+        # when align_from_base=True on extras, Case 1 handles pure NO_BASE_MATCH synthesis while keeping mismatches/ambiguities/RT blocked!
+        if (not is_extra or not align_from_base) and not item.get("legs"):
+            _synthesize_nonstop_shorthand(item)
         iid = _item_diag_label(item)
         ps_chk = str(item.get("purchase_structure") or "").strip().upper()
         tks_chk_all = item.get("tickets") or []
@@ -7120,6 +7594,163 @@ def cmd_plan_trip_shortlist(args: argparse.Namespace) -> int:
     _sl_norm = _create_wave_itinerary_normalizer(base_data)
     _sl_pre = _sl_norm["pre_normalize_it"]
     _sl_exp = _sl_norm["expand_multi_seller_single"]
+    _sl_parse_fnos = _sl_norm["parse_shorthand_flight_numbers"]
+    _sl_is_rt = _sl_norm["is_shorthand_roundtrip"]
+    _sl_min_stops = _sl_norm["shorthand_connecting_min_stops"]
+    _sl_compose_iso = _sl_norm["compose_shorthand_local_iso"]
+    _sl_synth_nonstop = _sl_norm["synthesize_nonstop_shorthand"]
+    _sl_wall_sec = _sl_norm["parse_wall_seconds"]
+    _sl_pick_unique = _sl_norm["pick_unique_physical_flight"]
+    _sl_norm_fno = _sl_norm["norm_fno_m"]
+
+    # Build base schedule index with shared physical-flight clustering + authority disambiguation (100% identical to merge-quotes!)
+    from time_gate import normalize_airport_alias as _sl_norm_ap
+
+    _SL_VALID_TIERS = {
+        "BOOKING_CHECKED", "CHECKOUT_SCREENSHOT", "VERIFIED", "REFRESHED",
+        "DISCOVERED", "API_LIVE", "LIVE_VERIFIED",
+    }
+
+    def _sl_ticket_auth_rank(tk: dict[str, Any]) -> int:
+        vt = str(tk.get("verification_tier") or "").strip().upper() or "DISCOVERED"
+        if vt not in _SL_VALID_TIERS:
+            return 0
+        st = str(tk.get("seller_type") or "").strip().upper()
+        slr = str(tk.get("seller") or "").strip().lower()
+        ev_raw = str(tk.get("evidence_path") or "").strip()
+        if vt in ("BOOKING_CHECKED", "CHECKOUT_SCREENSHOT") and ev_raw:
+            ev_p = Path(ev_raw)
+            if ev_p.is_file() and ev_p.stat().st_size > 0:
+                return 3
+        if st in ("DIRECT_AIRLINE", "AIRLINE", "AIRLINE_DIRECT") or any(tok in slr for tok in ("trip.com", "kiwi", "ryanair", "wizz")):
+            return 2
+        return 1
+
+    def _sl_base_auth_rank(b_item: dict[str, Any]) -> int:
+        if b_item.get("approximate_intermediate_times") is True or b_item.get("synthetic_schedule") is True:
+            return 0
+        tks_b = [t for t in (b_item.get("tickets") or []) if isinstance(t, dict)]
+        if not tks_b:
+            return 1
+        return min((_sl_ticket_auth_rank(t) for t in tks_b), default=0)
+
+    sl_base_by_fnos_date: dict[tuple[tuple[str, ...], str], dict[str, tuple[int, list[dict[str, Any]]]]] = {}
+    for b_src_it in list(base_data.get("itineraries") or []) + list(base_data.get("outbound_oneways") or []) + list(base_data.get("inbound_oneways") or []) + list(base_data.get("return_oneways") or []):
+        if not isinstance(b_src_it, dict):
+            continue
+        b_auth = _sl_base_auth_rank(b_src_it)
+        if b_auth < 1:
+            continue
+        b_lgs = b_src_it.get("legs") or ([{"segments": b_src_it["segments"]}] if isinstance(b_src_it.get("segments"), list) else [])
+        for b_lg in b_lgs:
+            b_sgs = (b_lg.get("segments") or []) if isinstance(b_lg, dict) else []
+            if not b_sgs:
+                continue
+            b_fnos = tuple(_sl_norm_fno(s.get("operating_flight_no") or s.get("flight_no")) for s in b_sgs)
+            if not all(b_fnos):
+                continue
+            b_dep_loc_0 = _sl_compose_iso(b_sgs[0].get("dep_local"), "", iata=_sl_norm_ap(b_sgs[0].get("dep_iata")) or "") or str(b_sgs[0].get("dep_local") or "")
+            b_dt = b_dep_loc_0[:10]
+            sig_k = "|".join(
+                f"{_sl_norm_fno(s.get('operating_flight_no') or s.get('flight_no'))}:{_sl_norm_ap(s.get('dep_iata')) or ''}@{(_sl_compose_iso(s.get('dep_local'), '', iata=_sl_norm_ap(s.get('dep_iata')) or '') or str(s.get('dep_local') or ''))[:19]}->{_sl_norm_ap(s.get('arr_iata')) or ''}@{(_sl_compose_iso(s.get('arr_local'), '', iata=_sl_norm_ap(s.get('arr_iata')) or '') or str(s.get('arr_local') or ''))[:19]}"
+                for s in b_sgs
+            )
+            for map_k in ([(b_fnos, b_dt), (b_fnos, "")] if len(b_dt) == 10 else [(b_fnos, "")]):
+                bucket = sl_base_by_fnos_date.setdefault(map_k, {})
+                prev = bucket.get(sig_k)
+                if prev is None or b_auth > prev[0]:
+                    bucket[sig_k] = (b_auth, b_sgs)
+
+    def _sl_align_or_synth_shorthand(it_c: dict[str, Any]) -> None:
+        if it_c.get("legs") or _sl_is_rt(it_c):
+            return
+        fnos_c = tuple(_sl_norm_fno(f) for f in _sl_parse_fnos(it_c) if _sl_norm_fno(f))
+        dep_d_c = ""
+        for v_d in (it_c.get("dep_date"), it_c.get("departure_date"), it_c.get("dep_local"), it_c.get("departure"), it_c.get("departure_time"), it_c.get("dep_time")):
+            s_d = str(v_d or "").strip()[:10]
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", s_d):
+                dep_d_c = s_d
+                break
+        arr_d_c = ""
+        for v_a in (it_c.get("arrival_date"), it_c.get("arr_date"), it_c.get("arr_local"), it_c.get("arrival"), it_c.get("arrival_time"), it_c.get("arr_time")):
+            s_a = str(v_a or "").strip()[:10]
+            if re.match(r"^\d{4}-\d{2}-\d{2}$", s_a):
+                arr_d_c = s_a
+                break
+        dep_i_c = _sl_norm_ap(it_c.get("dep_iata") or it_c.get("origin") or it_c.get("from")) or ""
+        arr_i_c = _sl_norm_ap(it_c.get("arr_iata") or it_c.get("destination") or it_c.get("dest") or it_c.get("to")) or ""
+        raw_st_c = it_c.get("stops")
+        exp_st_c: int | None = None
+        if raw_st_c not in (None, "") and not isinstance(raw_st_c, bool):
+            try:
+                exp_st_c = int(str(raw_st_c).strip())
+            except Exception:
+                exp_st_c = None
+        min_st_c = _sl_min_stops(it_c)
+        if exp_st_c is not None and exp_st_c < min_st_c:
+            return
+        sh_dep_iso_c = _sl_compose_iso(
+            it_c.get("dep_local") or it_c.get("departure") or it_c.get("dep_time") or it_c.get("departure_time"),
+            dep_d_c,
+            iata=dep_i_c,
+        )
+        if len(sh_dep_iso_c) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}$", sh_dep_iso_c[:10]):
+            dep_d_c = sh_dep_iso_c[:10]
+        sh_arr_iso_c = _sl_compose_iso(
+            it_c.get("arr_local") or it_c.get("arrival") or it_c.get("arr_time") or it_c.get("arrival_time"),
+            arr_d_c or dep_d_c,
+            iata=arr_i_c,
+        )
+        if len(sh_arr_iso_c) >= 10 and re.match(r"^\d{4}-\d{2}-\d{2}$", sh_arr_iso_c[:10]):
+            arr_d_c = sh_arr_iso_c[:10]
+        dep_sec_c = _sl_wall_sec(sh_dep_iso_c)
+        arr_sec_c = _sl_wall_sec(sh_arr_iso_c)
+        if fnos_c:
+            raw_map = sl_base_by_fnos_date.get((fnos_c, dep_d_c)) or ({} if dep_d_c else sl_base_by_fnos_date.get((fnos_c, "")) or {})
+            raw_cands_sl = list(raw_map.values())
+            if min_st_c > 0:
+                raw_cands_sl = [(rk, sg_c) for (rk, sg_c) in raw_cands_sl if (len(sg_c) - 1) >= min_st_c]
+            matched_segs_sl, cand_auth_sl, n_cands_sl = _sl_pick_unique(
+                raw_cands_sl,
+                min_rank=1,
+                expected_dep=dep_i_c,
+                expected_arr=arr_i_c,
+                expected_stops=exp_st_c,
+                target_dep_sec=dep_sec_c,
+                target_arr_sec=arr_sec_c,
+                max_endpoint_drift_sec=300,
+            )
+            if matched_segs_sl is not None and n_cands_sl == 1:
+                got_dep_loc_sl = _sl_compose_iso(
+                    matched_segs_sl[0].get("dep_local"),
+                    "",
+                    iata=_sl_norm_ap(matched_segs_sl[0].get("dep_iata")) or dep_i_c,
+                ) or str(matched_segs_sl[0].get("dep_local") or "")
+                got_arr_loc_sl = _sl_compose_iso(
+                    matched_segs_sl[-1].get("arr_local"),
+                    "",
+                    iata=_sl_norm_ap(matched_segs_sl[-1].get("arr_iata")) or arr_i_c,
+                ) or str(matched_segs_sl[-1].get("arr_local") or "")
+                got_dep_d = got_dep_loc_sl[:10]
+                got_arr_d = got_arr_loc_sl[:10]
+                if (len(dep_d_c) == 10 and got_dep_d and got_dep_d != dep_d_c) or (len(arr_d_c) == 10 and got_arr_d and got_arr_d != arr_d_c):
+                    return
+                al_segs_sl = json.loads(json.dumps(matched_segs_sl, ensure_ascii=False))
+                sh_tks_sl = [t for t in (it_c.get("tickets") or []) if isinstance(t, dict)]
+                sh_own_r_sl = max((_sl_ticket_auth_rank(t) for t in sh_tks_sl), default=0)
+                if sh_own_r_sl >= 3 or (cand_auth_sl > 0 and sh_own_r_sl >= cand_auth_sl):
+                    if sh_dep_iso_c and got_dep_loc_sl[:19] != sh_dep_iso_c[:19]:
+                        al_segs_sl[0]["dep_local"] = sh_dep_iso_c
+                    if sh_arr_iso_c and got_arr_loc_sl[:19] != sh_arr_iso_c[:19]:
+                        al_segs_sl[-1]["arr_local"] = sh_arr_iso_c
+                it_c["legs"] = [{"leg_id": "out", "segments": al_segs_sl}]
+                return
+            if raw_map:
+                # Base had candidates for this exact flight/date, but arrival/time/stops did not uniquely match;
+                # leave legs empty so build_post_gf_trip_shortlist uses the GF card's own verified timestamps!
+                return
+        _sl_synth_nonstop(it_c)
+
     extras: list[dict[str, Any]] = []
     for ex_raw in _expand_extra_paths(getattr(args, "extra", None)):
         ex_p = Path(ex_raw).resolve()
@@ -7130,7 +7761,9 @@ def cmd_plan_trip_shortlist(args: argparse.Namespace) -> int:
                 norm_ex_its: list[dict[str, Any]] = []
                 for raw_it in ex_obj["itineraries"]:
                     if isinstance(raw_it, dict):
-                        norm_ex_its.extend(_sl_exp(_sl_pre(raw_it)))
+                        for ex_one in _sl_exp(_sl_pre(raw_it)):
+                            _sl_align_or_synth_shorthand(ex_one)
+                            norm_ex_its.append(ex_one)
                 ex_norm["itineraries"] = norm_ex_its
             extras.append(ex_norm)
     raw_inc = str(getattr(args, "include_hubs", "") or "").strip()

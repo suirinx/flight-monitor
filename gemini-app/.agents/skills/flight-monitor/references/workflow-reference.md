@@ -29,7 +29,7 @@
 ## 2. 浏览器双源核价、甩尾票审计与 L3 终核细则
 
 ### 2.1 Google Flights（先全量三档分编）与后置精准 Trip.com 核价规则
-1. **Google Flights（先全量执行）**：直开预编码 `google_flights_url`（`tfs=` + `&tfu=EgoIABABGAAgAigB`，遇 `"Oops"` 切 `url_fallback`），按**三档分编**建批（**Tier 1 超大枢纽 ≤2 城/批**、**Tier 2 主流核心 ≤3 城/批**〔含 `EDI/OTP/OPO/NAP/SOF/BEG/SAW` 等中高流量枢纽〕、**Tier 3 次级廉航独立 ≤3 城/批**〔如 `LTN/STN/BGY/ORY/HHN/WMI/TRF/TSF/CRL`，严禁与 Tier 1/2 混编〕）+ 城市实体名从源头避免 300 卡饿死；同时保留总卡片 ≥295 且批内任一机场 ≤10 卡必须补查双保险（**单机场补查若真实返回 HTTP 200 `"No options matching your search"` / `total_cards: 0`，须在该条 `gf_batch_card_counts` 中设置 `"no_flights_confirmed": true`**，使 `--strict-wave-gate` 干净闭环该饿死机场）；严禁经 `/travel/clk/f` 跳转。
+1. **Google Flights（先全量执行）**：直开预编码 `google_flights_url`（`tfs=` + `&tfu=EgoIABABGAAgAigB`，遇 `"Oops"` 切 `url_fallback`），按**三档分编**建批（**Tier 1 超大枢纽 ≤2 城/批**、**Tier 2 主流核心 ≤3 城/批**〔含 `EDI/OTP/OPO/NAP/BEG/SAW` 等中高流量枢纽〕、**Tier 3 次级廉航独立 ≤3 城/批**〔如 `LTN/STN/BGY/ORY/SOF/HHN/WMI/TRF/TSF/CRL`，严禁与 Tier 1/2 混编〕）+ 城市实体名从源头避免 300 卡饿死；同时保留总卡片 ≥295 且批内任一机场 ≤10 卡必须补查双保险（**单机场补查若真实返回 HTTP 200 `"No options matching your search"` / `total_cards: 0`，须在该条 `gf_batch_card_counts` 中设置 `"no_flights_confirmed": true`**，使 `--strict-wave-gate` 干净闭环该饿死机场）；严禁经 `/travel/clk/f` 跳转。
 2. **后置精准 Trip.com（GF 完成后执行，硬控 `≤20 城` 且 `≤70 次视图`）**：优先级为 `(Kiwi+GF) Top-30 → 剩余 EUROPE_CORE`，大区（>12 城）自动剔除非显式次级纯廉航（`HHN/BGY/LTN/STN/TRF/WMI/TSF/CRL`），共享同一主干航段的非核心接驳 ≤3 个，每波 3–4 城；**打开 Trip.com 深链短名单前，建议先轻度访问一次 `https://www.trip.com/flights/` 首页预热会话 Cookie/语言环境**（仅轻度预热，遇任何 CAPTCHA 仍严格零绕过立即熔断）；切城/切日前复位 `Nonstop` 与 `Checked baggage`；窗口 ≤4 天逐日全点（更长窗口遇 `View` 或跨机场置顶卡同样禁止跳日）；仅取成人标准舱（禁混 `Student/Youth`）；单会话连续 >24 次 L1/L2 后严禁紧接点结算进 L3。
 3. **多日窗口 Valid-vs-Valid 分支定界**：按表面起价 `H(day)` 升序核出合规最优价 `V_best`，只要仍有未查日 `H(other) < V_best` 必须切去核查，直到全部未查日 `H(other) >= V_best`。
 

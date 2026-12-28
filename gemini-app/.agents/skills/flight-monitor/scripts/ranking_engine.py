@@ -658,6 +658,107 @@ def compute_transit_minutes(itinerary: dict[str, Any]) -> int:
     return total
 
 
+def _resolve_itinerary_baggage_recheck_junctions(
+    legs: list[dict[str, Any]],
+    tickets: list[dict[str, Any]],
+    seg_owner: dict[int, int] | None = None,
+    *,
+    allow_unmapped_fallback: bool = False,
+) -> set[tuple[int, int]]:
+    """Resolve exact (leg_idx, seg_idx) transit junctions requiring baggage re-check.
+
+    Scoping is strictly PER-TICKET so one ticket's directional segment flag never masks
+    another ticket's independent baggage_recheck_required obligation. Shared by visa check,
+    MCT check, and L3 display alerts so all three stay 100% consistent.
+    """
+    owner_map = seg_owner
+    if owner_map is None:
+        t_smap, t_auth = assign_segments_to_tickets(legs, tickets, return_authoritative=True)
+        owner_map = {}
+        if t_auth:
+            for ti_m, sl_m in enumerate(t_smap):
+                for si_m in sl_m:
+                    owner_map[si_m] = ti_m
+
+    explicit_seg_j: set[tuple[int, int]] = set()
+    all_j_meta: dict[tuple[int, int], tuple[str, str, int | None, int | None, bool, bool]] = {}
+    tk_all_j: dict[int, set[tuple[int, int]]] = {i: set() for i in range(len(tickets))}
+    tk_internal_self_j: dict[int, set[tuple[int, int]]] = {i: set() for i in range(len(tickets))}
+    tk_boundary_j: dict[int, set[tuple[int, int]]] = {i: set() for i in range(len(tickets))}
+    tk_has_explicit_seg: dict[int, bool] = {i: False for i in range(len(tickets))}
+
+    flat_off = 0
+    for l_i, lg in enumerate(legs):
+        segs = (lg.get("segments") or []) if isinstance(lg, dict) else []
+        for s_i in range(len(segs) - 1):
+            s1, s2 = segs[s_i], segs[s_i + 1]
+            a1 = str(s1.get("arr_iata") or "").strip().upper()
+            d2 = str(s2.get("dep_iata") or "").strip().upper()
+            o1 = owner_map.get(flat_off + s_i)
+            o2 = owner_map.get(flat_off + s_i + 1)
+            is_diff = o1 is not None and o2 is not None and o1 != o2
+            is_cross = bool(a1 and d2 and a1 != d2)
+            is_self = bool(s2.get("self_transfer") or s1.get("self_transfer_after") or is_diff)
+            is_s1_exp = bool(
+                s1.get("baggage_recheck_required")
+                or s1.get("baggage_recheck_after")
+                or s1.get("collect_and_recheck_baggage")
+            )
+            is_s2_exp = bool(s2.get("baggage_recheck_before"))
+            is_seg_exp = is_s1_exp or is_s2_exp
+            jk = (l_i, s_i)
+            all_j_meta[jk] = (a1, d2, o1, o2, is_self, is_cross)
+            if is_seg_exp:
+                explicit_seg_j.add(jk)
+            # Attribute directional segment recheck strictly to the side/ticket that owns that segment:
+            # s1 flags (required/after/collect) belong to o1; s2 flags (before) belong to o2!
+            if is_s1_exp and o1 is not None and 0 <= o1 < len(tickets):
+                tk_has_explicit_seg[o1] = True
+            if is_s2_exp and o2 is not None and 0 <= o2 < len(tickets):
+                tk_has_explicit_seg[o2] = True
+            for ti_m in {o1, o2}:
+                if ti_m is not None and 0 <= ti_m < len(tickets):
+                    tk_all_j[ti_m].add(jk)
+                    if is_diff:
+                        tk_boundary_j[ti_m].add(jk)
+                    elif o1 == ti_m and o2 == ti_m and (is_self or is_cross):
+                        tk_internal_self_j[ti_m].add(jk)
+        flat_off += len(segs)
+
+    recheck_j: set[tuple[int, int]] = set(explicit_seg_j)
+    for ti_m, tk_obj in enumerate(tickets):
+        if not isinstance(tk_obj, dict):
+            continue
+        raw_rc = tk_obj.get("baggage_recheck_airports")
+        rc_list = [raw_rc] if isinstance(raw_rc, str) else list(raw_rc or [])
+        rc_aps = {str(x).strip().upper() for x in rc_list if str(x).strip()}
+        scope_j = tk_all_j[ti_m]
+        used_unmapped = False
+        if not scope_j and allow_unmapped_fallback and all_j_meta:
+            scope_j = set(all_j_meta.keys())
+            used_unmapped = True
+        if not scope_j:
+            continue
+        if rc_aps:
+            for jk in scope_j:
+                a1_j, d2_j = all_j_meta[jk][0], all_j_meta[jk][1]
+                if a1_j in rc_aps or (d2_j and d2_j in rc_aps):
+                    recheck_j.add(jk)
+        elif tk_obj.get("baggage_recheck_required") is True:
+            if used_unmapped:
+                if any(jk in explicit_seg_j for jk in scope_j):
+                    continue
+                unmapped_self = {jk for jk in scope_j if all_j_meta[jk][4] or all_j_meta[jk][5]}
+                recheck_j.update(unmapped_self or scope_j)
+            elif tk_has_explicit_seg[ti_m]:
+                continue
+            elif tk_internal_self_j[ti_m]:
+                recheck_j.update(tk_internal_self_j[ti_m] | tk_boundary_j[ti_m])
+            else:
+                recheck_j.update(scope_j)
+    return recheck_j
+
+
 def evaluate_itinerary(
     itinerary: dict[str, Any],
     config: dict[str, Any],
@@ -798,10 +899,11 @@ def evaluate_itinerary(
         for t_idx, s_list in enumerate(ticket_seg_map):
             for si in s_list:
                 seg_owner[si] = t_idx
+    recheck_junctions = _resolve_itinerary_baggage_recheck_junctions(legs, tickets, seg_owner)
 
     # Layer B: Global 199-country automated transit/self-transfer/cross-airport visa checkpoints
     flat_offset = 0
-    for leg in legs:
+    for l_idx_v, leg in enumerate(legs):
         segs = leg.get("segments") or []
         if not segs:
             continue
@@ -837,26 +939,7 @@ def evaluate_itinerary(
             owner2 = seg_owner.get(flat_offset + s_idx + 1)
             is_diff_ticket = (owner1 is not None and owner2 is not None and owner1 != owner2)
             is_self = bool(s2.get("self_transfer") or s1.get("self_transfer_after") or is_diff_ticket)
-            # Directional L3 baggage re-check detection (s1 arrival / s2 pre-flight, or ticket baggage_recheck_airports)
-            tk_recheck = False
-            for o_idx in {owner1, owner2}:
-                if o_idx is not None and 0 <= o_idx < len(tickets):
-                    tk_obj = tickets[o_idx]
-                    raw_rc = tk_obj.get("baggage_recheck_airports")
-                    rc_list = [raw_rc] if isinstance(raw_rc, str) else list(raw_rc or [])
-                    rc_aps = [str(x).strip().upper() for x in rc_list if str(x).strip()]
-                    if tk_obj.get("baggage_recheck_required"):
-                        if not rc_aps or a1 in rc_aps:
-                            tk_recheck = True
-                    elif a1 in rc_aps:
-                        tk_recheck = True
-            is_bag_recheck = bool(
-                s1.get("baggage_recheck_required")
-                or s1.get("baggage_recheck_after")
-                or s1.get("collect_and_recheck_baggage")
-                or s2.get("baggage_recheck_before")
-                or tk_recheck
-            )
+            is_bag_recheck = (l_idx_v, s_idx) in recheck_junctions
             # True iff every segment up through s_idx stayed strictly inside cc1 (domestic feeder inside origin country)
             # or strictly inside Schengen (intra-Schengen feeder on a Schengen-origin leg) -> no new immigration entry at a1!
             stayed_in_origin_cc1 = bool(cc1) and all(
@@ -1249,26 +1332,7 @@ def evaluate_itinerary(
             owner2 = seg_owner.get(flat_offset + s_idx + 1)
             is_diff_ticket = (owner1 is not None and owner2 is not None and owner1 != owner2)
             is_self = bool(s2.get("self_transfer") or s1.get("self_transfer_after") or is_diff_ticket)
-            # Directional L3 baggage re-check buffer check (enforces min_self_m when checking bags; warns carry-on backpackers)
-            tk_recheck = False
-            for o_idx in {owner1, owner2}:
-                if o_idx is not None and 0 <= o_idx < len(tickets):
-                    tk_obj = tickets[o_idx]
-                    raw_rc = tk_obj.get("baggage_recheck_airports")
-                    rc_list = [raw_rc] if isinstance(raw_rc, str) else list(raw_rc or [])
-                    rc_aps = [str(x).strip().upper() for x in rc_list if str(x).strip()]
-                    if tk_obj.get("baggage_recheck_required"):
-                        if not rc_aps or a1 in rc_aps:
-                            tk_recheck = True
-                    elif a1 in rc_aps:
-                        tk_recheck = True
-            is_bag_recheck = bool(
-                s1.get("baggage_recheck_required")
-                or s1.get("baggage_recheck_after")
-                or s1.get("collect_and_recheck_baggage")
-                or s2.get("baggage_recheck_before")
-                or tk_recheck
-            )
+            is_bag_recheck = (l_idx, s_idx) in recheck_junctions
             bag_req_mct = str(config.get("baggage") or "NONE").upper() not in (
                 "UNKNOWN",
                 "NONE",
@@ -2170,73 +2234,26 @@ def _dedup_and_annotate_group(
                 note_parts.append(l3_txt)
 
     # 2b. Propagate L3-verified transit baggage re-check / extra check-in alerts (even on visa-free hubs like CIT!)
-    #     Aligns strictly with evaluate_itinerary semantics: explicit segment/ticket baggage_recheck_airports ->
-    #     else self_transfer junctions -> else ticket transit hubs.
+    #     Shares the exact per-ticket resolver used by evaluate_itinerary (visa + MCT) so all three agree 100%.
     recheck_aps_all: list[str] = []
     for g_l3 in group:
         if g_l3.get("effective_tier") != "BOOKING_CHECKED":
             continue
         l3_legs = g_l3.get("legs") or []
         l3_tks = g_l3.get("tickets") or []
-        seg_level_aps: list[str] = []
-        tk_explicit_ap_hits: list[str] = []
-        self_xfer_aps: list[str] = []
-        all_transit_aps: list[str] = []
-
-        tk_unscoped_recheck = False
-        tk_recheck_seg_idxs: set[int] = set()
-        tk_explicit_airports: set[str] = set()
-        for tk in l3_tks:
-            raw_rc = tk.get("baggage_recheck_airports")
-            rc_list = [raw_rc] if isinstance(raw_rc, str) else list(raw_rc or [])
-            rc_aps = {str(x).strip().upper() for x in rc_list if str(x).strip()}
-            if rc_aps:
-                tk_explicit_airports.update(rc_aps)
-            elif tk.get("baggage_recheck_required") is True:
-                s_idxs = tk.get("segment_indices")
-                if isinstance(s_idxs, list) and s_idxs:
-                    tk_recheck_seg_idxs.update(int(x) for x in s_idxs if isinstance(x, int) or str(x).isdigit())
-                else:
-                    tk_unscoped_recheck = True
-
-        flat_idx = 0
-        for lg in l3_legs:
-            segs_l = lg.get("segments") or []
+        l3_recheck_j = _resolve_itinerary_baggage_recheck_junctions(l3_legs, l3_tks, allow_unmapped_fallback=True)
+        for l_i, lg in enumerate(l3_legs):
+            segs_l = (lg.get("segments") or []) if isinstance(lg, dict) else []
             for s_i in range(len(segs_l) - 1):
+                if (l_i, s_i) not in l3_recheck_j:
+                    continue
                 s1 = segs_l[s_i]
                 s2 = segs_l[s_i + 1]
                 a1 = str(s1.get("arr_iata") or "").strip().upper()
                 d2 = str(s2.get("dep_iata") or "").strip().upper()
                 ap_lbl = a1 if (not d2 or a1 == d2) else f"{a1}→{d2}"
-                if not ap_lbl:
-                    flat_idx += 1
-                    continue
-                if (
-                    s1.get("baggage_recheck_required") is True
-                    or s1.get("baggage_recheck_after") is True
-                    or s1.get("collect_and_recheck_baggage") is True
-                    or s2.get("baggage_recheck_before") is True
-                ):
-                    if ap_lbl not in seg_level_aps:
-                        seg_level_aps.append(ap_lbl)
-                if tk_explicit_airports and (a1 in tk_explicit_airports or d2 in tk_explicit_airports):
-                    if ap_lbl not in tk_explicit_ap_hits:
-                        tk_explicit_ap_hits.append(ap_lbl)
-                in_tk_scope = tk_unscoped_recheck or (flat_idx in tk_recheck_seg_idxs) or ((flat_idx + 1) in tk_recheck_seg_idxs)
-                if in_tk_scope:
-                    if s2.get("self_transfer") or (a1 and d2 and a1 != d2):
-                        if ap_lbl not in self_xfer_aps:
-                            self_xfer_aps.append(ap_lbl)
-                    if ap_lbl not in all_transit_aps:
-                        all_transit_aps.append(ap_lbl)
-                flat_idx += 1
-            if segs_l:
-                flat_idx += 1
-
-        chosen_aps = seg_level_aps or tk_explicit_ap_hits or self_xfer_aps or all_transit_aps
-        for ap in chosen_aps:
-            if ap not in recheck_aps_all:
-                recheck_aps_all.append(ap)
+                if ap_lbl and ap_lbl not in recheck_aps_all:
+                    recheck_aps_all.append(ap_lbl)
 
     win_visa_str = str(winner.get("visa_note") or "")
     recheck_aps_new = [
