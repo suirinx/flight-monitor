@@ -334,8 +334,8 @@ def cmd_doctor(_args: argparse.Namespace) -> int:
         "baggage_carriers_loaded": bag_carriers,
         "uv_found": _which_fast("uv") is not None,
         "ffmpeg_found": (_which_fast("ffmpeg") or _which_fast("ffmpeg.exe")) is not None,
-        "browser_policy": "BUILTIN_BROWSER_ONLY_FLIGHT_MONITOR",
-        "recommended_browser_driver": "BUILTIN_BROWSER",
+        "browser_policy": "EXTERNAL_CHROME_DEVTOOLS_ONLY_FLIGHT_MONITOR",
+        "recommended_browser_driver": "EXTERNAL_CHROME_DEVTOOLS",
         "max_parallel_browser_workers": 2,
         "status": "OK" if (airports_loaded > 0 and len(visa_countries) >= 190) else "DEGRADED",
     }
@@ -4241,6 +4241,44 @@ def _audit_browser_waves(
     # Multi-audit file tracking (P1-2) keyed by unique (file_index, fname) to avoid cross-folder basename collisions
     file_audit_tracker: dict[tuple[int, str], dict[str, Any]] = {}
 
+    def _count_unique_l3_candidates(its_l: list[Any]) -> int:
+        seen_l3: set[tuple[Any, ...]] = set()
+        for idx_u, it in enumerate(its_l):
+            if not isinstance(it, dict):
+                continue
+            if not any(
+                str(t.get("verification_tier") or "").strip().upper() in ("BOOKING_CHECKED", "CHECKOUT_SCREENSHOT")
+                for t in (it.get("tickets") or [])
+                if isinstance(t, dict)
+            ):
+                continue
+            seg_sig = tuple(
+                (
+                    re.sub(
+                        r"^([A-Z0-9]{2})0+(\d+)$",
+                        r"\1\2",
+                        re.sub(
+                            r"[^A-Z0-9]",
+                            "",
+                            str(s.get("operating_flight_no") or s.get("flight_no") or s.get("flight_number") or "").strip().upper(),
+                        ),
+                    ),
+                    str(s.get("dep_iata") or s.get("dep_airport") or s.get("origin_iata") or s.get("origin") or "").strip().upper(),
+                    str(s.get("arr_iata") or s.get("arr_airport") or s.get("dest_iata") or s.get("destination_iata") or s.get("destination") or "").strip().upper(),
+                    str(s.get("dep_local") or s.get("departure_local") or s.get("dep_time") or "").strip()[:16],
+                )
+                for lg in (it.get("legs") or [])
+                if isinstance(lg, dict)
+                for s in (lg.get("segments") or [])
+                if isinstance(s, dict)
+            )
+            if seg_sig and any(any(x for x in tup) for tup in seg_sig):
+                seen_l3.add(("segs", seg_sig))
+            else:
+                raw_id_u = re.sub(r"-(?:seller|fare)\d+$", "", str(it.get("itinerary_id") or "").strip())
+                seen_l3.add(("id", raw_id_u or f"#{idx_u}"))
+        return len(seen_l3)
+
     for idx_w, (idx_f, fname, wa, file_its, audits_in_file) in enumerate(collected_waves, start=1):
         wid = str(wa.get("wave_id") or f"{fname}#w{idx_w}").strip()
         if wid in seen_wave_ids:
@@ -4332,6 +4370,8 @@ def _audit_browser_waves(
         logical_gf_batch_ids: set[str] = set()
         reported_gf_batch_nums: set[str] = set()
         reported_gf_batch_num_dates: set[tuple[str, str]] = set()
+        is_followup_phase = any(tok in phase_u for tok in ("FOLLOWUP", "FOLLOW_UP", "SOLO"))
+        all_gf_batches_solo = bool(gf_batches_list) and is_followup_phase
         for b_idx, b_rec in enumerate(gf_batches_list, start=1):
             bid = str(b_rec.get("batch_id") or b_rec.get("batch") or b_rec.get("batch_name") or f"batch#{b_idx}").strip()
             bid_base = re.sub(r"(?:[_-]d\d+|[_-]\d{4}-\d{2}-\d{2})$", "", bid.lower())
@@ -4364,7 +4404,7 @@ def _audit_browser_waves(
                         hn = _norm_hub_code(h_item)
                         if hn and hn not in expected_hubs:
                             expected_hubs.append(hn)
-            is_followup_or_solo = any(tok in phase_u for tok in ("FOLLOWUP", "FOLLOW_UP", "SOLO")) or any(
+            is_followup_or_solo = is_followup_phase or any(
                 tok in bid.upper() for tok in ("FOLLOWUP", "FOLLOW_UP", "SOLO")
             )
             if (not is_followup_or_solo) or (not expected_hubs):
@@ -4397,6 +4437,8 @@ def _audit_browser_waves(
                 for hn in chosen_side:
                     if hn not in expected_hubs:
                         expected_hubs.append(hn)
+            if all_gf_batches_solo and not (len(expected_hubs) <= 1 and (not isinstance(counts, dict) or len(counts) <= 1)):
+                all_gf_batches_solo = False
 
             explicit_starved: set[str] = set()
             for sh_raw in (b_rec.get("starved_hubs") or []) if isinstance(b_rec.get("starved_hubs"), list) else []:
@@ -4867,9 +4909,15 @@ def _audit_browser_waves(
             }
         )
 
-        # Short-wave capacity hygiene checks (P2-1: count distinct logical GF batches) & cumulative Trip.com budget tracking
-        if len(logical_gf_batch_ids) > 3:
-            _add_unique(hygiene_warnings, f"WAVE_CAPACITY_EXCEEDED({wid}:gf_batches={len(logical_gf_batch_ids)}>3)")
+        # Short-wave capacity hygiene checks (P2-1 / v1.2.2 P2-02: regular GF counts logical batches <=3; pure single-hub GF_FOLLOWUP caps actual solo pages <=6) & cumulative Trip.com budget tracking
+        if all_gf_batches_solo and len(gf_batches_list) > 0:
+            gf_batch_cap = 6
+            gf_batch_count = max(len(logical_gf_batch_ids), len(gf_batches_list))
+        else:
+            gf_batch_cap = 3
+            gf_batch_count = len(logical_gf_batch_ids)
+        if gf_batch_count > gf_batch_cap:
+            _add_unique(hygiene_warnings, f"WAVE_CAPACITY_EXCEEDED({wid}:gf_batches={gf_batch_count}>{gf_batch_cap})")
         wave_trip_hub_set: set[str] = set()
         if trip_hubs_raw:
             wave_trip_hub_set.update(_norm_hub_code(h) for h in trip_hubs_raw if _norm_hub_code(h))
@@ -4897,21 +4945,8 @@ def _audit_browser_waves(
             cumulative_trip_views += exec_trip_views_w
         if is_pure_l3:
             l3_explicit = _parse_nonneg_int(wa.get("l3_candidates_checked")) or 0
-            l3_file_cnt = (
-                sum(
-                    1
-                    for it in file_its
-                    if isinstance(it, dict)
-                    and any(
-                        str(t.get("verification_tier") or "").strip().upper() in ("BOOKING_CHECKED", "CHECKOUT_SCREENSHOT")
-                        for t in (it.get("tickets") or [])
-                        if isinstance(t, dict)
-                    )
-                )
-                if audits_in_file == 1
-                else 0
-            )
-            l3_n = max(l3_explicit, len(w_checked), l3_file_cnt)
+            l3_file_cnt = _count_unique_l3_candidates(file_its) if audits_in_file == 1 else 0
+            l3_n = max(l3_explicit, l3_file_cnt) if l3_file_cnt > 0 else max(l3_explicit, len(w_checked))
             if l3_n > 2:
                 _add_unique(hygiene_warnings, f"L3_WAVE_CAPACITY_EXCEEDED({wid}:l3_items={l3_n}>2)")
 
@@ -4942,16 +4977,7 @@ def _audit_browser_waves(
         )
         if has_non_l3_gf and not ft["gf_counts_present"]:
             _add_unique(blocking_gaps, f"GF_BATCH_CARD_COUNTS_MISSING({fn_m})")
-        l3_file_total = sum(
-            1
-            for it in f_its
-            if isinstance(it, dict)
-            and any(
-                str(t.get("verification_tier") or "").strip().upper() in ("BOOKING_CHECKED", "CHECKOUT_SCREENSHOT")
-                for t in (it.get("tickets") or [])
-                if isinstance(t, dict)
-            )
-        )
+        l3_file_total = _count_unique_l3_candidates(f_its)
         if ft["l3_audit_count"] > 0 and l3_file_total > 2 * ft["l3_audit_count"]:
             _add_unique(hygiene_warnings, f"L3_WAVE_CAPACITY_EXCEEDED({fn_m}:l3_items={l3_file_total}>{2 * ft['l3_audit_count']})")
 
@@ -5277,18 +5303,18 @@ def _create_wave_itinerary_normalizer(
     sw_list = schema_warnings if schema_warnings is not None else []
 
     _FLAT_SEG_KEYS = {
-        "origin", "from", "dep_iata", "dep_airport", "departure_airport",
-        "dest", "destination", "to", "arr_iata", "arr_airport", "arrival_airport",
+        "origin", "origin_iata", "from", "dep_iata", "dep_airport", "departure_airport",
+        "dest", "dest_iata", "destination", "destination_iata", "to", "arr_iata", "arr_airport", "arrival_airport",
         "flight", "flight_no", "flight_number", "operating_flight_no",
-        "dep", "dep_local", "departure", "dep_time", "departure_time",
-        "arr", "arr_local", "arrival", "arr_time", "arrival_time",
+        "dep", "dep_local", "departure", "departure_local", "dep_time", "departure_time",
+        "arr", "arr_local", "arrival", "arrival_local", "arr_time", "arrival_time",
     }
     _FLAT_ALIAS_KEYS_TO_DROP = {
-        "origin", "from", "dep_airport", "departure_airport",
-        "dest", "destination", "to", "arr_airport", "arrival_airport",
+        "origin", "origin_iata", "from", "dep_airport", "departure_airport",
+        "dest", "dest_iata", "destination", "destination_iata", "to", "arr_airport", "arrival_airport",
         "flight", "flight_no", "flight_number",
-        "dep", "departure", "dep_time", "departure_time",
-        "arr", "arrival", "arr_time", "arrival_time",
+        "dep", "departure", "departure_local", "dep_time", "departure_time",
+        "arr", "arrival", "arrival_local", "arr_time", "arrival_time",
         "carrier", "direction", "leg_id",
     }
     _RET_DIR_MARKERS = {"in", "inbound", "ret", "return", "back"}
@@ -5448,6 +5474,7 @@ def _create_wave_itinerary_normalizer(
             seg["operating_flight_no"] = fno
         dep_c = str(
             raw_seg.get("dep_iata")
+            or raw_seg.get("origin_iata")
             or raw_seg.get("origin")
             or raw_seg.get("from")
             or raw_seg.get("dep_airport")
@@ -5458,6 +5485,8 @@ def _create_wave_itinerary_normalizer(
             seg["dep_iata"] = dep_c
         arr_c = str(
             raw_seg.get("arr_iata")
+            or raw_seg.get("dest_iata")
+            or raw_seg.get("destination_iata")
             or raw_seg.get("dest")
             or raw_seg.get("destination")
             or raw_seg.get("to")
@@ -5469,6 +5498,7 @@ def _create_wave_itinerary_normalizer(
             seg["arr_iata"] = arr_c
         dep_ts = _norm_local_ts(
             raw_seg.get("dep_local")
+            or raw_seg.get("departure_local")
             or raw_seg.get("dep")
             or raw_seg.get("departure")
             or raw_seg.get("dep_time")
@@ -5478,6 +5508,7 @@ def _create_wave_itinerary_normalizer(
             seg["dep_local"] = dep_ts
         arr_ts = _norm_local_ts(
             raw_seg.get("arr_local")
+            or raw_seg.get("arrival_local")
             or raw_seg.get("arr")
             or raw_seg.get("arrival")
             or raw_seg.get("arr_time")
@@ -5602,8 +5633,19 @@ def _create_wave_itinerary_normalizer(
                 if _ps_v:
                     item["purchase_structure"] = _ps_v
                     break
-        if str(item.get("purchase_structure") or "").strip().upper() == "SINGLE_TICKET":
+        _ps_upper = str(item.get("purchase_structure") or "").strip().upper()
+        if _ps_upper == "SINGLE_TICKET":
             item["purchase_structure"] = "SINGLE"
+            cnt["aliases_normalized"] += 1
+        elif _ps_upper in ("SELF_TRANSFER", "OTA_SELF_TRANSFER", "VIRTUAL_INTERLINE", "SELF_TRANSFER_BUNDLE"):
+            item["purchase_structure"] = "DIY2"
+            _has_explicit_st_idx = isinstance(item.get("self_transfer_after_segment_indices"), list) or any(
+                isinstance(_lgx, dict) and isinstance(_lgx.get("self_transfer_after_segment_indices"), list)
+                for _lgx in (item.get("legs") or [])
+            )
+            if item.get("self_transfer") is None and not _has_explicit_st_idx:
+                item["self_transfer"] = True
+            cnt["aliases_normalized"] += 1
         if not item.get("legs") and isinstance(item.get("segments"), list) and item["segments"]:
             _raw_top_sgs = [s for s in item["segments"] if isinstance(s, dict)]
             if _raw_top_sgs:
@@ -5676,7 +5718,7 @@ def _create_wave_itinerary_normalizer(
                     sh_tk["checked_baggage_included"] = item[b_k]
                     break
             item["tickets"] = [sh_tk]
-        # Normalize nested segment aliases identically to flat legs (R2-P1-20)
+        # Normalize nested segment aliases identically to flat legs (R2-P1-20 + v1.2.2 drifted aliases)
         for lg in item.get("legs") or []:
             if not isinstance(lg, dict) or not isinstance(lg.get("segments"), list):
                 continue
@@ -5684,6 +5726,8 @@ def _create_wave_itinerary_normalizer(
             for raw_sg in lg.get("segments") or []:
                 if not isinstance(raw_sg, dict):
                     continue
+                if any(k in raw_sg for k in _FLAT_ALIAS_KEYS_TO_DROP):
+                    cnt["aliases_normalized"] += 1
                 seg = _normalize_seg_aliases(raw_sg)
                 for fld in ("dep_iata", "arr_iata"):
                     raw_c = str(seg.get(fld) or "").strip().upper()
@@ -5747,7 +5791,75 @@ def _create_wave_itinerary_normalizer(
         lgs_all = [lg for lg in (item.get("legs") or []) if isinstance(lg, dict) and (lg.get("segments") or [])]
         if not lgs_all:
             return
-        if item.get("self_transfer") is True:
+        # v1.2.2 (P1-01): honor explicit self_transfer_after_segment_indices on leg AND/OR top-level (single-leg or multi-leg global indexing),
+        # distinguishing explicit [] from omitted, warning on invalid indices without heuristic smearing, and deferring top-level self_transfer=True promotion
+        # until AFTER fallback smearing so an outbound leg's explicit index NEVER contaminates an inbound leg!
+        _lgs_all_raw = item.get("legs") or []
+        _leg_spans: list[tuple[int, dict[str, Any], list[Any], int]] = []
+        _g_cursor = 0
+        for _lg_i_s, _lg_s in enumerate(_lgs_all_raw):
+            _sgs_s = (_lg_s.get("segments") or []) if isinstance(_lg_s, dict) else []
+            if isinstance(_lg_s, dict):
+                _leg_spans.append((_lg_i_s, _lg_s, _sgs_s, _g_cursor))
+            _g_cursor += len(_sgs_s)
+        _explicit_st_legs: set[int] = set()
+        _leg_level_explicit_legs: set[int] = set()
+        _stamped_any_explicit = False
+        _has_unpopulated_leg = any(not _sgs_u for _, _, _sgs_u, _ in _leg_spans)
+        _deferred_explicit_st = False
+
+        def _append_sw_once(msg: str) -> None:
+            if msg not in sw_list:
+                sw_list.append(msg)
+
+        # 1) Leg-level explicit self_transfer_after_segment_indices (takes precedence per leg)
+        for _lg_i_e, _lg_e, _sgs_e, _ in _leg_spans:
+            _leg_st_raw = _lg_e.get("self_transfer_after_segment_indices")
+            if not isinstance(_leg_st_raw, list):
+                continue
+            _explicit_st_legs.add(_lg_i_e)
+            _leg_level_explicit_legs.add(_lg_i_e)
+            if not _sgs_e:
+                if _leg_st_raw:
+                    _deferred_explicit_st = True
+                continue
+            for _st_idx in _leg_st_raw:
+                if isinstance(_st_idx, int) and not isinstance(_st_idx, bool) and 0 <= _st_idx < len(_sgs_e) - 1:
+                    _sgs_e[_st_idx + 1]["self_transfer"] = True
+                    _stamped_any_explicit = True
+                else:
+                    _append_sw_once(f"{_item_diag_label(item)}:leg{_lg_i_e}:INVALID_SELF_TRANSFER_INDEX({_st_idx!r})")
+
+        # 2) Top-level explicit self_transfer_after_segment_indices (global segment indices across all legs)
+        # Defer until ALL legs have populated segments so pre-alignment 0-segment legs never shift global indices!
+        _top_st_after_raw = item.get("self_transfer_after_segment_indices")
+        if isinstance(_top_st_after_raw, list):
+            for _lg_i_e, _, _, _ in _leg_spans:
+                _explicit_st_legs.add(_lg_i_e)
+            if _has_unpopulated_leg:
+                _deferred_explicit_st = True
+            else:
+                for _st_idx in _top_st_after_raw:
+                    if not (isinstance(_st_idx, int) and not isinstance(_st_idx, bool) and _st_idx >= 0):
+                        _append_sw_once(f"{_item_diag_label(item)}:INVALID_SELF_TRANSFER_INDEX({_st_idx!r})")
+                        continue
+                    _matched_span = False
+                    for _lg_i_e, _lg_e, _sgs_e, _g_start in _leg_spans:
+                        if _g_start <= _st_idx < _g_start + len(_sgs_e):
+                            _matched_span = True
+                            _loc_idx = _st_idx - _g_start
+                            if 0 <= _loc_idx < len(_sgs_e) - 1:
+                                if _lg_i_e not in _leg_level_explicit_legs:
+                                    _sgs_e[_loc_idx + 1]["self_transfer"] = True
+                                    _stamped_any_explicit = True
+                            else:
+                                _append_sw_once(f"{_item_diag_label(item)}:INVALID_SELF_TRANSFER_INDEX({_st_idx!r})")
+                            break
+                    if not _matched_span:
+                        _append_sw_once(f"{_item_diag_label(item)}:INVALID_SELF_TRANSFER_INDEX({_st_idx!r})")
+
+        _skip_fallback_for_explicit = bool(_explicit_st_legs and (_stamped_any_explicit or _deferred_explicit_st))
+        if item.get("self_transfer") is True and not _skip_fallback_for_explicit and not _has_unpopulated_leg:
             lgs_st = item.get("legs") or []
             tks_st = [t for t in (item.get("tickets") or []) if isinstance(t, dict)]
             boundary_global_indices: set[int] = set()
@@ -5777,6 +5889,9 @@ def _create_wave_itinerary_normalizer(
                 if not isinstance(lg_st, dict):
                     continue
                 sgs_st = lg_st.get("segments") or []
+                if lg_i_st in _explicit_st_legs:
+                    g_off += len(sgs_st)
+                    continue
                 if len(sgs_st) >= 2 and not any(sg.get("self_transfer") or sg.get("self_transfer_after") for sg in sgs_st):
                     leg_bounds = [k_s for k_s in range(1, len(sgs_st)) if (g_off + k_s) in boundary_global_indices]
                     if leg_bounds:
@@ -5795,9 +5910,13 @@ def _create_wave_itinerary_normalizer(
                         else:
                             for k_s in range(1, len(sgs_st)):
                                 sgs_st[k_s]["self_transfer"] = True
-                            sw_list.append(f"{_item_diag_label(item)}:leg{lg_i_st}:AMBIGUOUS_SELF_TRANSFER_BOUNDARY")
+                            _append_sw_once(f"{_item_diag_label(item)}:leg{lg_i_st}:AMBIGUOUS_SELF_TRANSFER_BOUNDARY")
                 g_off += len(sgs_st)
-        if item.get("baggage_recheck_required") is True:
+        if _stamped_any_explicit:
+            if item.get("self_transfer") is False:
+                _append_sw_once(f"{_item_diag_label(item)}:SELF_TRANSFER_FLAG_CONFLICT_PROMOTED_TRUE")
+            item["self_transfer"] = True
+        if item.get("baggage_recheck_required") is True and not _deferred_explicit_st and not _has_unpopulated_leg:
             lgs_rc = [lg for lg in (item.get("legs") or []) if isinstance(lg, dict)]
             tks_rc = [t for t in (item.get("tickets") or []) if isinstance(t, dict)]
             rc_boundary_global: set[int] = set()
@@ -5913,7 +6032,7 @@ def _create_wave_itinerary_normalizer(
                             sgs_t[p_idx + 1]["baggage_recheck_before"] = True
                     else:
                         sgs_t[p_idx]["baggage_recheck_required"] = True
-            elif not any_leg_has_seg_rc:
+            elif not any_leg_has_seg_rc and not any(isinstance(_lg_u, dict) and not (_lg_u.get("segments") or []) for _lg_u in _lgs_all_raw):
                 for lg_r in lgs_rc:
                     sgs_r = lg_r.get("segments") or []
                     if len(sgs_r) >= 2:
@@ -6542,7 +6661,14 @@ def cmd_merge_quotes(args: argparse.Namespace) -> int:
 
         def _clone_matched_respecting_semantics() -> list[dict[str, Any]]:
             cloned = json.loads(json.dumps(matched_segs, ensure_ascii=False))
-            strip_st = (item_st is False) or (ps_u == "SINGLE" and item_st is not True)
+            _target_lg_has_explicit_st = (
+                lg_idx is not None
+                and 0 <= lg_idx < len(item.get("legs") or [])
+                and isinstance((item.get("legs") or [])[lg_idx], dict)
+                and isinstance((item.get("legs") or [])[lg_idx].get("self_transfer_after_segment_indices"), list)
+            )
+            _item_has_explicit_st = isinstance(item.get("self_transfer_after_segment_indices"), list) or _target_lg_has_explicit_st
+            strip_st = (item_st is False) or (ps_u == "SINGLE" and item_st is not True) or _item_has_explicit_st
             for ms in cloned:
                 ms.pop("baggage_recheck_required", None)
                 ms.pop("baggage_recheck_after", None)
@@ -7805,20 +7931,20 @@ def cmd_sidecar_template(args: argparse.Namespace) -> int:
         f"按 {PROJECT_ROOT.as_posix()}/.agents/skills/flight-monitor/SKILL.md 执行任务 {args.task_key} 本轮机票监控"
         f"（优先使用工作区根目录 .\\fcli.ps1 或 ./fcli.sh 快速启动器）。"
         f"先运行 gate 门控：若 SKIP_FAR_SLOT / COOLDOWN_SKIP / PAUSED / STOPPED 则直接按规结束；若 RUN 则按序执行："
-        f"Stage 2.0 浏览器前置探活握手门禁（先 1 路 browser 子代理探活：内置隔离 webview_browser 直接校验连通与 BROWSER_HOST_FACTS、无需 Allow 弹窗；外接 Chrome DevTools MCP 时先 list_pages 等待用户点击“允许/Allow”，确认连通后才启动全流程，绝不跳过 Google Flights 或 Trip.com）-> "
+        f"Stage 2.0 外接真 Chrome（chrome_devtools MCP）前置探活与 DOM 选择器锁盘门禁（强制固定走外接真 Chrome，不保留自动回退内置 webview_browser：先 1 路同主模型子代理调 list_pages 等待用户开启 chrome://inspect/#remote-debugging 并点击“允许/Allow”，未就绪则硬暂停等待用户开启；连通后仅做 1 次约 30s 的 GF + Trip.com DOM 选择器实测探针并锁定 dom_recipe.json 供全波单脚本批跑复用，绝不跳过 Google Flights 或 Trip.com）-> "
         f"fx -> plan-coverage -> "
         f"L0/L1 零 API Key 广域海选（search --providers fast 即 Kiwi 原生参数 / Ryanair / Wizz Air，支持往返联程混合、开口程与 Smart DIY3，不撞 Google urllib 边缘限流，自动输出 browser_verification_plan，标 DISCOVERED）+ "
-        f"浏览器慢速稳查 Google Flights（精准 tfs= 直链；Explore 探索地图仅作可选扩池雷达绝不圈定范围）+ Trip.com（亚洲/中国出发压价与免费托运主力）+ 航司官网，对入围 TOP5 完成 ≥2 独立源双源交叉认证与 L3 终核"
+        f"外接真 Chrome 慢速稳查 Google Flights（精准 tfs= 直链 + 1页=1 navigate_page + 1 聚合 evaluate_script + 全量 300 卡计数零打折 + 仅对四类必展开候选点开航班号；Explore 探索地图仅作可选扩池雷达绝不圈定范围）+ Trip.com（亚洲/中国出发压价与免费托运主力）+ 航司官网，对入围 TOP5 完成 ≥2 独立源双源交叉认证与 L3 终核"
         f"（以极致低价 TICKET_TOTAL 为最高优先级；签证按 user_visas 护照国籍/已有签证 + 全球 40+ 护照 / 199 国签证库自动全量打标，默认 ANNOTATE_ONLY，仅显式 HARD_FILTER 时剔除；"
-        f"仅使用 Antigravity browser 子代理，禁用无头 agent-browser 跑三家聚合站，并发上限 <=2，严禁触碰用户原有标签页；"
-        f"强制短波次重置子代理对话上下文（多日窗每波 GF <=2 批、单日 <=3 批 / 后置精准 Trip.com 3-4 城每波且总控 <=20 城与 <=70 次视图 / L3 <=2 条，单城多日窗原子不拆、保留次优候选、wave_audit 置顶为 JSON 首键、每波原始 JSON 由主代理立即落盘 wave_01_gf.json / wave_01_trip.json / wave_01_l3.json，严禁换波重试 CAPTCHA），"
+        f"仅使用外接真 Chrome（chrome_devtools MCP）且子代理模型严格与主模型一致（Model: inherit，严禁降级为 flash），禁用无头 agent-browser 跑三家聚合站，并发上限 <=2，严禁触碰用户原有标签页；"
+        f"强制短波次重置子代理对话上下文（多日窗每波 GF <=2 批、单日 <=3 批 / 后置精准 Trip.com 3-4 城每波且总控 <=20 城与 <=70 次视图 / L3 <=2 条，单城多日窗原子不拆、保留次优候选、wave_audit 置顶为 JSON 首键、单波精简返回体 <22KB 防 32KB 截断并由主代理立即补全长链落盘 wave_01_gf.json / wave_01_trip.json / wave_01_l3.json，严禁换波重试 CAPTCHA），"
         f"GF 全量完成后运行 plan-trip-shortlist --base <search.json> --extra wave_*_gf.json 生成后置精准 Trip.com 计划；"
         f"全部波次经 merge-quotes --base <search.json> --extra wave_*.json --evidence-dir evidence/<run_id> --align-schedule-from-base --require-wave-audit --strict-wave-gate --output <merged.json> 校验零阻断缺口后再入库；"
-        f"Trip.com L1/L2 广度扫价与 L3 结算终核解耦（单会话连查 >24 组后勿直接点结算，L3 优先走航司官网与 Kiwi 原生短链，需 Trip.com L3 时用新会话/冷却后再核）；"
+        f"Trip.com L1/L2 广度扫价与 L3 结算终核解耦（单会话连查 >24 组后勿直接点结算，L3 优先走航司官网与 Kiwi 原生短链，需 Trip.com L3 时用全新 isolatedContext/冷却会话）；"
         f"航司官网 L3 同样只认成人标准无限制经济舱（剔除 55+ 老年团/学生/青年受限价），优先交替穿插不同航司且同航司连查间隔 >=8–10s 防 Akamai WAF，遇国内站强制登录改切国际站（en-ww/global.*）并如实记录外币 POS 换算；"
         f"非验证码瞬时超时保留最多 1 次退避重试（15–30s），仍失败记 TIMEOUT_RETRY_EXHAUSTED 如实披露；Google Flights 外链 404 时直访航司官网核价；遇 CAPTCHA 立即熔断严禁绕过；"
-        f"进入 L3 核价前先关闭中间搜索标签页，顺序 L3 核价每路子代理复用单一标签页以控内存，截图同步兼容 browser_evidence/<subagent_id>/final_step_<N>.png（内置 webview_browser）与 Chrome DevTools 临时路径并拷贝至 evidence/<run_id>/ 后执行 compress-evidence evidence/<run_id> --in-place 压缩留证；"
-        f"全部查票与截图落盘完成后关闭本次自身新开标签页并按精确 ID 清理对应 browser 子代理，严禁 kill_all）-> "
+        f"进入 L3 核价前先关闭中间搜索标签页，顺序 L3 核价每路子代理复用单一标签页以控内存，调用 chrome_devtools:take_screenshot 时省略工作区外 filePath 取默认临时路径并由主代理拷贝至 evidence/<run_id>/ 后执行 compress-evidence evidence/<run_id> --in-place 压缩留证；"
+        f"全部查票与截图落盘完成后关闭本次自身新开标签页并按精确 ID 清理对应子代理，严禁 kill_all）-> "
         f"单进程合并执行 ingest {args.task_key} --run-id <run_id> --input <json> --export-excel --export-html --export-ics --render-brief [--lang zh|en] [--display-currency CNY]"
         f"（一次生成主榜 TOP10 + 零待核过境签最优 TOP5 + 含托运行李最优 TOP5 + 双源认证标牌、SQLite 购票时机建议 buy-advice、多币种已核验 Excel、离线交互 HTML 看板、.ics 航班日历及简报）。"
         f"绝不自动订票、不填付款信息、不付款。"

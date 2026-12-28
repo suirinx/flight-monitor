@@ -1015,29 +1015,29 @@ def normalize_segment_aliases(seg: dict[str, Any]) -> dict[str, Any]:
         return {}
     out = dict(seg)
     if not out.get("dep_iata"):
-        for k in ("departure_airport", "dep_airport", "origin", "from", "from_iata"):
+        for k in ("departure_airport", "dep_airport", "origin_iata", "origin", "from", "from_iata"):
             if out.get(k):
                 out["dep_iata"] = str(out[k]).strip().upper()
                 break
     if not out.get("arr_iata"):
-        for k in ("arrival_airport", "arr_airport", "dest", "destination", "to", "to_iata"):
+        for k in ("arrival_airport", "arr_airport", "dest_iata", "destination_iata", "dest", "destination", "to", "to_iata"):
             if out.get(k):
                 out["arr_iata"] = str(out[k]).strip().upper()
                 break
     if not out.get("dep_local"):
-        for k in ("departure_time", "dep_time", "dep", "depart_local", "depart_time"):
+        for k in ("departure_local", "departure_time", "dep_time", "dep", "depart_local", "depart_time"):
             if out.get(k):
                 out["dep_local"] = str(out[k]).strip()
                 break
     if not out.get("arr_local"):
-        for k in ("arrival_time", "arr_time", "arr", "arrive_local", "arrive_time"):
+        for k in ("arrival_local", "arrival_time", "arr_time", "arr", "arrive_local", "arrive_time"):
             if out.get(k):
                 out["arr_local"] = str(out[k]).strip()
                 break
     if not out.get("operating_flight_no"):
-        for k in ("flight_no", "flight", "marketing_flight_no"):
+        for k in ("flight_number", "flight_no", "flight", "marketing_flight_no"):
             if out.get(k):
-                out["operating_flight_no"] = str(out[k]).strip().upper()
+                out["operating_flight_no"] = re.sub(r"\s+", "", str(out[k]).strip().upper())
                 break
     return out
 
@@ -4693,6 +4693,34 @@ def _build_short_wave_session_protocol(*, is_multi_day: bool = True) -> dict[str
         "forbid_wave_reset_captcha_retry": True,
         "l3_separate_wave_with_immediate_screenshot_handoff": True,
         "parent_tracks_airline_l3_cooldown_seconds": 10,
+        "subagent_model_policy": "STRICT_INHERIT_MAIN_MODEL",
+        "compact_return_body_max_kb": 22,
+        "stage2_0_dom_selector_probe_once_per_task": True,
+        "dom_recipe_artifact": "dom_recipe.json",
+        "dom_selector_strategy": "TWO_TIER_SEMANTIC_BASELINE_PLUS_STAGE2_0_LIVE_LOCK",
+        "dom_selector_baselines": {
+            "google_flights": {
+                "cheapest_tab": '[role="tab"] matching /Cheapest/i (wait until !/Fetching results/i)',
+                "card_hint": "li.pIav2d (native <li>, NOT [role='listitem'])",
+                "view_more_button": "button matching /View more flights/i",
+                "expand_button": 'button[aria-label^="Flight details"]',
+            },
+            "trip_com": {
+                "list_container": ".m-result-list",
+                "card_hint": ".result-item.J_FlightItem",
+                "filter_wrapper": "div.filter-item-wrapper (verify Nonstop, Checked baggage included, Student tickets all unchecked)",
+                "cheapest_sort": ".sort-type-item matching /Cheapest/i",
+                "date_bar": ".m-lowpricecalendar .calendar-item",
+            },
+        },
+        "single_script_batch_per_page": True,
+        "gf_card_expansion_policy": "FULL_300_CARD_COUNT_PLUS_4_MANDATORY_CLASSES",
+        "gf_four_mandatory_expansion_classes": [
+            "1. price <= max(global_V_best * 1.6, zero_visa_best * 1.4): cheapest valid per each distinct carrier (no artificial carrier cap)",
+            "2. cheapest 1 valid itinerary per hub/day regardless of price (benchmark)",
+            "3. cheapest 1 valid SINGLE (non-self-transfer) itinerary per hub/day",
+            "4. cheapest 1 valid non-visa-risk itinerary per hub/day (unconditional union with classes 1-3, avoiding UK/IE self-transfer or transit-visa hubs)",
+        ],
     }
 
 
@@ -5526,9 +5554,17 @@ def build_browser_verification_plan(
         "l3_cn_login_wall_fallback_global_pos": True,
         "short_wave_session_reset_guard": True,
         "short_wave_session_protocol": _build_short_wave_session_protocol(is_multi_day=is_multi_day),
+        "primary_browser_driver": "external_chrome_devtools",
+        "forbid_webview_browser_fallback": True,
+        "pause_on_chrome_devtools_unavailable": True,
+        "stage2_0_dom_selector_probe_once_per_task": True,
+        "dom_recipe_artifact": "dom_recipe.json",
+        "subagent_model_policy": "STRICT_INHERIT_MAIN_MODEL",
+        "compact_return_body_max_kb": 22,
+        "gf_card_expansion_policy": "FULL_300_CARD_COUNT_PLUS_4_MANDATORY_CLASSES",
         "browser_driver_modes": {
-            "builtin_webview": "Primary isolated Antigravity browser subagent (webview_browser): fast page-load probe (no Allow popup), screenshots auto-saved under browser_evidence/<subagent_id>/final_step_<N>.png and host-verified via BROWSER_HOST_FACTS.",
-            "external_chrome_devtools": "Fallback external Chrome DevTools MCP: call list_pages first and wait for user to click 'Allow' on Chrome remote debugging prompt (re-probe cleanly if ~60s prompt expires); omit out-of-workspace filePath on take_screenshot and copy returned file into evidence/<run_id>/.",
+            "external_chrome_devtools": "MANDATORY & ONLY browser engine (NO automatic fallback to built-in webview_browser): connect via chrome_devtools MCP (chrome://inspect/#remote-debugging -> list_pages + user Allow handshake; HARD PAUSE and wait for user to enable/reply if unavailable). Run a one-time ~30s Stage 2.0 DOM selector probe locking dom_recipe.json, execute 1 page = 1 navigate_page + 1 aggregated evaluate_script under strict Model='inherit', keep wave returns <22KB, and omit out-of-workspace filePath on take_screenshot before copying into evidence/<run_id>/.",
+            "builtin_webview_fallback": "DISABLED (hard-pause required if external Chrome DevTools MCP is unavailable; never auto-fallback to slow screenshot-loop webview_browser).",
         },
         "page_load_timeout_seconds": 30,
         "note": (
@@ -5585,10 +5621,11 @@ def build_browser_verification_plan(
 
     return {
         "preflight_gate": (
-            "MANDATORY: Probe 1 browser subagent FIRST — for built-in isolated webview_browser, verify connectivity/page load directly "
-            "(no remote-debugging popup required; screenshots auto-saved under browser_evidence/<subagent_id>/ and verified via BROWSER_HOST_FACTS); "
-            "for external Chrome DevTools MCP, call list_pages and wait until the user clicks 'Allow' on Chrome's "
-            "remote debugging prompt before running the full workflow so Google Flights & Trip.com are never skipped."
+            "MANDATORY (v1.2.2 External Real Chrome ONLY — NO webview_browser fallback): Connect via external Chrome DevTools MCP "
+            "(chrome://inspect/#remote-debugging -> call list_pages and wait until the user clicks 'Allow'; if unavailable, "
+            "HARD PAUSE the task until the user enables remote debugging and replies). Once connected, run a one-time ~30s "
+            "Stage 2.0 DOM selector probe (1 GF + 1 Trip.com page) locking dom_recipe.json for single-script batch execution "
+            "(1 page = 1 navigate_page + 1 aggregated evaluate_script, strict Model='inherit', full 300-card count + 4 mandatory GF expansion classes, <22KB compact returns)."
         ),
         "google_flights_policy": "BROWSER_SUBAGENT_ONLY_SLOW_PACED (never bulk-hammer Google Flights via headless urllib)",
         "dual_source_rule": "Every TOP5 candidate should be cross-verified across >=2 independent sources (Kiwi + Trip.com or Google Flights / Airline Direct).",
@@ -6040,10 +6077,10 @@ def build_browser_only_plan(
             "providers": ["browser_google_flights", "browser_trip_com", "browser_airline_direct"],
         },
         "preflight_gate": (
-            "MANDATORY: Probe 1 browser subagent FIRST — for built-in isolated webview_browser, verify connectivity/page load directly "
-            "(no remote-debugging popup required; screenshots auto-saved under browser_evidence/<subagent_id>/ and verified via BROWSER_HOST_FACTS); "
-            "for external Chrome DevTools MCP, call list_pages and wait until the user clicks 'Allow' on Chrome's "
-            "remote debugging prompt before starting Rule A browser verification."
+            "MANDATORY (v1.2.2 External Real Chrome ONLY — NO webview_browser fallback): Connect via external Chrome DevTools MCP "
+            "(chrome://inspect/#remote-debugging -> call list_pages and wait until the user clicks 'Allow'; if unavailable, "
+            "HARD PAUSE until the user enables remote debugging and replies). Once connected, run a one-time ~30s Stage 2.0 "
+            "DOM selector probe locking dom_recipe.json before starting Rule A browser verification under strict Model='inherit'."
         ),
         "multi_day_strategy": (
             f"Multi-day window ({dep_win_b['window_label']}"
@@ -6112,9 +6149,9 @@ def build_browser_only_plan(
         "itineraries": [],
         "coverage": [],
         "verification_note": (
-            "Rule A pure browser-only plan generated with 0 aggregator API calls. Execute via <=2 browser subagents "
-            "(built-in isolated webview_browser probe with BROWSER_HOST_FACTS, or external Chrome DevTools list_pages + Allow handshake), "
-            "decoupling Trip.com L1/L2 sweeps from L3 checkout."
+            "Rule A pure browser-only plan generated with 0 aggregator API calls. Execute via <=2 external real Chrome workers "
+            "(chrome_devtools MCP ONLY, list_pages + Allow handshake + Stage 2.0 30s dom_recipe.json lock, strict Model='inherit', "
+            "hard pause if unavailable with NO webview_browser fallback), decoupling Trip.com L1/L2 sweeps from L3 checkout."
         ),
     }
 
@@ -7296,9 +7333,9 @@ def search_flights_concurrent(
         "browser_verification_plan": browser_plan,
         "verification_note": (
             "Fast-search results are honestly marked DISCOVERED. "
-            "Follow browser_verification_plan (built-in isolated webview_browser probe with BROWSER_HOST_FACTS, "
-            "or external Chrome DevTools list_pages + Allow handshake -> browser subagent slow-paced "
-            "Google Flights tfs= + Trip.com dual-source cross-check -> decoupled L3 checkout verification BOOKING_CHECKED)."
+            "Follow browser_verification_plan (external real Chrome chrome_devtools MCP ONLY: list_pages + Allow handshake, "
+            "hard pause if unavailable with NO webview_browser fallback -> one-time ~30s Stage 2.0 dom_recipe.json selector lock -> "
+            "slow-paced Google Flights tfs= + post-GF targeted Trip.com dual-source cross-check under Model='inherit' -> decoupled L3 checkout verification BOOKING_CHECKED)."
             + (" Note: multiple currencies returned; pass through query/ingest for unified official FX ranking." if mixed_ccy else "")
         ),
     }
@@ -10088,8 +10125,9 @@ def search_multi_airport(
         "browser_verification_plan": browser_plan,
         "verification_note": (
             "Multi-airport fast sweep uses Kiwi/Ryanair/WizzAir (DISCOVERED only; Ryanair/WizzAir automatically pruned on intercontinental pairs). "
-            "Google Flights & Trip.com MUST be checked slow-paced via browser subagent (built-in isolated webview_browser probe with BROWSER_HOST_FACTS, "
-            "or external Chrome DevTools list_pages + Allow handshake) using browser_verification_plan (decoupling Trip.com L1/L2 sweeps from L3 checkout) "
+            "Google Flights & Trip.com MUST be checked slow-paced via external real Chrome (chrome_devtools MCP ONLY: list_pages + Allow handshake + "
+            "one-time ~30s Stage 2.0 dom_recipe.json selector lock under strict Model='inherit'; hard pause if unavailable with NO webview_browser fallback) "
+            "using browser_verification_plan (decoupling Trip.com L1/L2 sweeps from L3 checkout) "
             "to achieve dual-source cross-verification (>=2 independent sources) and L3 checkout verification (BOOKING_CHECKED)."
         ),
     }

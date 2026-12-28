@@ -7274,8 +7274,8 @@ class TestCLISmoke(unittest.TestCase):
             bo_rev24["stage3_l3_verification"].get("l3_priority_order"),
             ["Airline_Direct", "Kiwi_Native_Shortlink", "Trip_Com_Fresh_Or_Cooled_Session"],
         )
-        self.assertIn("webview_browser", bo_rev24["verification_note"])
-        self.assertIn("BROWSER_HOST_FACTS", bo_rev24["verification_note"])
+        self.assertIn("chrome_devtools", bo_rev24["verification_note"])
+        self.assertIn("dom_recipe.json", bo_rev24["verification_note"])
         self.assertIn("decoupling", bo_rev24["verification_note"].lower())
 
         # Critical Regression Guard: Expanding PVG,SHA to 8 gateways (10 origins >= 8) MUST NOT misclassify forward
@@ -7372,15 +7372,18 @@ class TestCLISmoke(unittest.TestCase):
             ["2027-02-05", "2027-02-06", "2027-02-07"],
         )
 
-        # --- Item 7: Browser driver alignment (webview_browser + BROWSER_HOST_FACTS AND Chrome DevTools Allow) ---
+        # --- Item 7 (v1.2.2): External real Chrome ONLY (chrome_devtools MCP + list_pages + Allow + dom_recipe.json, NO webview_browser fallback) ---
         for pg_txt in (bvp_rev["preflight_gate"], bo_rev24["preflight_gate"]):
-            self.assertIn("webview_browser", pg_txt)
-            self.assertIn("BROWSER_HOST_FACTS", pg_txt)
+            self.assertIn("Chrome DevTools MCP", pg_txt)
+            self.assertIn("dom_recipe.json", pg_txt)
             self.assertIn("Allow", pg_txt)
             self.assertIn("list_pages", pg_txt)
+            self.assertIn("HARD PAUSE", pg_txt)
         drv_modes = rules_rev.get("browser_driver_modes") or {}
-        self.assertIn("builtin_webview", drv_modes)
         self.assertIn("external_chrome_devtools", drv_modes)
+        self.assertEqual(rules_rev.get("primary_browser_driver"), "external_chrome_devtools")
+        self.assertTrue(rules_rev.get("forbid_webview_browser_fallback"))
+        self.assertTrue(rules_rev.get("pause_on_chrome_devtools_unavailable"))
 
         # --- Item 5a: PVG/SHA extended gateways (HKG/ICN/XMN/CAN + PEK/PKX/HGH/NKG) + HSR-only feeder skip ---
         _, added_pvg = se.expand_origin_gateways(["PVG", "SHA"])
@@ -7566,8 +7569,8 @@ class TestCLISmoke(unittest.TestCase):
                 text=True, encoding="utf-8", env=env_sc,
             ))
             sc_prompt = str((sc_out.get("args") or [""])[-1])
-            self.assertIn("webview_browser", sc_prompt)
-            self.assertIn("BROWSER_HOST_FACTS", sc_prompt)
+            self.assertIn("chrome_devtools", sc_prompt)
+            self.assertIn("dom_recipe.json", sc_prompt)
             self.assertIn("Allow", sc_prompt)
             self.assertIn("解耦", sc_prompt)
 
